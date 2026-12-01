@@ -311,28 +311,79 @@ it('does not upload an overlay for a stroke wholly outside of the document', () 
   act(() => store.endStroke());
 });
 
-it('keeps preview pixels visible if document dimensions change during a stroke', () => {
+it('invalidates the in-flight stroke and clears the overlay in the resize publication, then ignores the retired gesture completion', () => {
   const store = useStore.getState();
   act(() => {
     store.setTool('brush');
     store.setPrimary({ r: 17, g: 33, b: 42, a: 255 });
   });
+
   act(() => store.beginStroke({ ...last, pressure: 0.5 }));
+
   const originalIndex = last.y * 40 + last.x;
   const coverage = getActiveStroke()!.engine.coverage[originalIndex];
   expect(coverage).toBeGreaterThan(0);
+  expect(putImageData).toHaveBeenCalled();
+  expect(compose).not.toHaveBeenCalled();
+
+  compose.mockClear();
+  drawImage.mockClear();
+  putImageData.mockClear();
+  strokeRect.mockClear();
 
   act(() => store.resizeCanvasTo(20, 40, 'top-left'));
-  const image = putImageData.mock.lastCall?.[0] as ImageData;
-  const [, left, top] = drawImage.mock.lastCall ?? [];
-  const x = originalIndex % 20 - left;
-  const y = Math.floor(originalIndex / 20) - top;
+
+  expect(drawImage).toHaveBeenCalledTimes(1);
+  const [resizeSource, left, top] = drawImage.mock.calls[0];
+  expect(resizeSource).toBeInstanceOf(HTMLCanvasElement);
+  expect((resizeSource as HTMLCanvasElement).width).toBe(20);
+  expect((resizeSource as HTMLCanvasElement).height).toBe(40);
+
+  expect(putImageData).toHaveBeenCalledTimes(1);
+  const image = putImageData.mock.calls[0][0] as ImageData;
+  expect(image.width).toBe(20);
+  expect(image.height).toBe(40);
+
+  const x = 10;
+  const y = 17;
   expect(x).toBeGreaterThanOrEqual(0);
   expect(y).toBeGreaterThanOrEqual(0);
   expect(x).toBeLessThan(image.width);
   expect(y).toBeLessThan(image.height);
   const offset = (y * image.width + x) * 4;
-  const expected = new Uint8ClampedArray([17, 33, 42, coverage * 255]);
+  const expected = new Uint8ClampedArray([255, 255, 255, 255]);
   expect(image.data.slice(offset, offset + 4)).toEqual(expected);
+
+  expect(getActiveStroke()).toBeNull();
+
+  const canvasEl = container.querySelector('canvas')!;
+  compose.mockClear();
+  drawImage.mockClear();
+  putImageData.mockClear();
+  strokeRect.mockClear();
+
+  act(() => {
+    canvasEl.dispatchEvent(
+      new MouseEvent('pointerup', { bubbles: true, clientX: last.x, clientY: last.y }),
+    );
+  });
+  expect(getActiveStroke()).toBeNull();
+  expect(drawImage).not.toHaveBeenCalled();
+  expect(putImageData).not.toHaveBeenCalled();
+  expect(compose).not.toHaveBeenCalled();
+
+  compose.mockClear();
+  drawImage.mockClear();
+  putImageData.mockClear();
+
+  act(() => store.setViewport({ panX: 11 }));
+
+  expect(drawImage).toHaveBeenCalledTimes(1);
+  const [panSource] = drawImage.mock.calls[0];
+  expect(panSource).toBeInstanceOf(HTMLCanvasElement);
+  expect(panSource).not.toBe(canvasEl);
+  expect(putImageData).not.toHaveBeenCalled();
+  expect(compose).not.toHaveBeenCalled();
+
   act(() => store.endStroke());
 });

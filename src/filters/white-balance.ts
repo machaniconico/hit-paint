@@ -1,9 +1,9 @@
+import { maskCoverage } from './pixel-utils';
+
 export interface WhiteBalanceOptions {
   strength?: number;
   mask?: Uint8ClampedArray | null;
 }
-
-type Mask = Uint8ClampedArray | null | undefined;
 
 const clamp255 = (value: number): number => {
   if (!Number.isFinite(value) || value < 0) return 0;
@@ -21,10 +21,6 @@ function clampStrength(value: number | undefined): number {
 function pixelCount(px: Uint8ClampedArray, w: number, h: number): number {
   if (w <= 0 || h <= 0) return 0;
   return Math.max(0, Math.min(Math.floor(w * h), Math.floor(px.length / 4)));
-}
-
-function maskCoverage(mask: Mask, pixel: number): number {
-  return mask ? (mask[pixel] ?? 0) / 255 : 1;
 }
 
 function blendChannel(original: number, filtered: number, coverage: number): number {

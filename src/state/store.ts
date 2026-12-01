@@ -25,7 +25,7 @@ import {
   findLayer, activeLayer, layerIndex, uid,
 } from '../core/document';
 import { addToGroup, removeFromGroup } from '../core/group-ops';
-import { History, pixelDiffCommand, pixelSnapshotCommand } from '../core/history';
+import { HISTORY_CONFLICT, SOURCE_DIMS_DECLINED, History, HistoryPublication, pixelDiffCommand, type Command, type HistoryDecline } from '../core/history';
 import { BLACK, WHITE } from '../color/color';
 import { floodFill, fillRegion } from '../tools/fill';
 import { fillLinearGradient } from '../tools/gradient';
@@ -45,13 +45,15 @@ import {
 import { moveLayerPixels } from '../tools/transform';
 import { blurDab, burnDab, dodgeDab, sharpenDab } from '../engine/effect-brush';
 import { flipHorizontal, flipVertical, rotate180, rotate90CCW, rotate90CW } from '../tools/layer-transform';
-import { cropDocument, resizeCanvas, type ResizeCanvasOptions } from '../core/doc-ops';
+import type { ResizeCanvasOptions } from '../core/doc-ops';
+import { applyResizeEntry, createResizeEntry } from '../core/resize-entry';
 import { alignOffset, opaqueBounds, translatePixels, type AlignMode } from '../core/layer-bounds';
-import type { BlendMode, Selection } from '../types';
+import type { Selection } from '../types';
+import { blendBuffer } from '../core/compositor';
 import { documentToSvg } from '../io/svg';
 import { renderText } from '../text';
 import { createTextLayerData, rasterizeTextLayer, updateTextLayerData } from '../text/text-layer';
-import { createShapeData, rasterizeShape, updateShapeData, type ShapeData } from '../vector/shape';
+import { createShapeData, fitsShapeVertexBudget, rasterizeShape, updateShapeData, type ShapeData } from '../vector/shape';
 import {
   createVectorLayerData,
   rasterizeVectorLayer,
@@ -139,7 +141,7 @@ import {
   type OuterGlowOptions,
   type StrokeOutlineOptions,
 } from '../core/layer-effects';
-import { serializeProject, deserializeProject } from '../io/project';
+import { serializeProject, deserializeProject, type ShapeSideRepair } from '../io/project';
 import { createPaintBook, deserializePaintBook, isValidPageSize, serializePaintBook } from '../io/book';
 import { extractPalette, type Swatch } from '../color/swatches';
 import { kaleidoscope, type KaleidoscopeOptions } from '../tools/kaleidoscope';
@@ -231,9 +233,11 @@ export type LayerEffectOptions = LayerEffectOptionMap[LayerEffectKind];
 
 /** Transient, non-reactive stroke state (kept out of the reactive store). */
 interface StrokeContext {
+  owner: FrameOwner;
   engine: StoreStrokeEngine;
   layerId: LayerId;
   before: Uint8ClampedArray; // snapshot for undo
+  pixelsAtStart: Uint8ClampedArray;
   color: RGBA;
   /**
    * 外部(getActiveStroke 経由)へ可変な engine.coverage を露出したか。
@@ -242,6 +246,7 @@ interface StrokeContext {
   coverageExposed: boolean;
 }
 interface LiquifyStrokeContext {
+  owner: FrameOwner;
   layerId: LayerId;
   before: Uint8ClampedArray;
   lastX: number;
@@ -249,7 +254,20 @@ interface LiquifyStrokeContext {
 }
 let activeStroke: StrokeContext | null = null;
 let activeLiquifyStroke: LiquifyStrokeContext | null = null;
-let activeMaskStroke: LayerId | null = null;
+// false records an invalidated gesture without keeping its history or buffers alive.
+let activeMaskStroke: MaskStroke | false | null = null;
+// Shared owner identity survives canonical buffer copies, but never retains history.
+interface MaskIdentity { key: string; deleted?: true }
+const maskViews = new WeakMap<Uint8ClampedArray, {
+  mask: Layer['mask']; width: number; height: number; owner: MaskIdentity;
+}>();
+type PageHistory = History & { maskOwners: Record<string, MaskIdentity> };
+function createPageHistory(): PageHistory {
+  const pageHistory = new History(60) as PageHistory;
+  pageHistory.maskOwners = {};
+  return pageHistory;
+}
+let maskSource: { doc: PaintDocument; project: PaintBook; state?: AppState } | undefined;
 let animFrameCounter = 0;
 /** 可変なライブストローク状態を返す。呼び出し時点で現ストロークを露出済みとして扱う。 */
 export const getActiveStroke = () => {
@@ -262,7 +280,7 @@ export const getActiveStrokeForPreview = (): { engine: StoreStrokeEngine; color:
   return { engine: activeStroke.engine, color: activeStroke.color };
 };
 
-const history = new History(60);
+let history = createPageHistory();
 
 /**
  * Undo-snapshot scratch parking. A finished normal brush/eraser stroke can hand its
@@ -307,26 +325,6 @@ function captureStrokeSnapshot(pixels: Uint8ClampedArray): Uint8ClampedArray {
   }
   return pixels.slice();
 }
-
-const BLENDS: Record<BlendMode, (b: number, s: number) => number> = {
-  normal: (_b, s) => s,
-  multiply: (b, s) => b * s,
-  screen: (b, s) => b + s - b * s,
-  overlay: (b, s) => (b <= 0.5 ? 2 * b * s : 1 - 2 * (1 - b) * (1 - s)),
-  darken: (b, s) => Math.min(b, s),
-  lighten: (b, s) => Math.max(b, s),
-  'color-dodge': (b, s) => (s >= 1 ? 1 : Math.min(1, b / (1 - s))),
-  'color-burn': (b, s) => (s <= 0 ? 0 : 1 - Math.min(1, (1 - b) / s)),
-  'hard-light': (b, s) => (s <= 0.5 ? 2 * b * s : 1 - 2 * (1 - b) * (1 - s)),
-  'soft-light': (b, s) =>
-    s <= 0.5
-      ? b - (1 - 2 * s) * b * (1 - b)
-      : b + (2 * s - 1) * ((b <= 0.25 ? ((16 * b - 12) * b + 4) * b : Math.sqrt(b)) - b),
-  difference: (b, s) => Math.abs(b - s),
-  exclusion: (b, s) => b + s - 2 * b * s,
-  add: (b, s) => Math.min(1, b + s),
-  subtract: (b, s) => Math.max(0, b - s),
-};
 
 function defaultSymmetry(width: number, height: number): SymmetryConfig {
   return {
@@ -859,49 +857,13 @@ export class StoreStrokeEngine {
   }
 }
 
-function compositeLayerPixelsIntoBottom(bottom: Uint8ClampedArray, top: Layer): void {
-  if (!top.pixels) return;
-  const src = top.pixels;
-  const blend = BLENDS[top.blendMode] ?? BLENDS.normal;
-
-  for (let i = 0, p = 0; i < src.length; i += 4, p += 1) {
-    let sa = (src[i + 3] / 255) * top.opacity;
-    if (sa <= 0) continue;
-    if (top.mask) sa *= top.mask[p] / 255;
-    if (sa <= 0) continue;
-
-    const da = bottom[i + 3] / 255;
-    const sr = src[i] / 255;
-    const sg = src[i + 1] / 255;
-    const sb = src[i + 2] / 255;
-    const dr = bottom[i] / 255;
-    const dg = bottom[i + 1] / 255;
-    const db = bottom[i + 2] / 255;
-    const br = da > 0 ? blend(dr, sr) : sr;
-    const bg = da > 0 ? blend(dg, sg) : sg;
-    const bb = da > 0 ? blend(db, sb) : sb;
-    const mr = (1 - da) * sr + da * br;
-    const mg = (1 - da) * sg + da * bg;
-    const mb = (1 - da) * sb + da * bb;
-    const oa = sa + da * (1 - sa);
-    if (oa <= 0) continue;
-
-    bottom[i] = ((mr * sa + dr * da * (1 - sa)) / oa) * 255;
-    bottom[i + 1] = ((mg * sa + dg * da * (1 - sa)) / oa) * 255;
-    bottom[i + 2] = ((mb * sa + db * da * (1 - sa)) / oa) * 255;
-    bottom[i + 3] = oa * 255;
-  }
+function editableRasterLayer(doc: PaintDocument): (Layer & { pixels: Uint8ClampedArray }) | undefined {
+  const layer = activeLayer(doc);
+  if (!layer?.pixels || layer.kind !== 'raster' || layer.locked) return;
+  return layer as Layer & { pixels: Uint8ClampedArray };
 }
 
-function pixelsEqual(a: Uint8ClampedArray, b: Uint8ClampedArray): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
-function maskEquals(a: Uint8ClampedArray | undefined, b: Uint8ClampedArray | undefined): boolean {
+function pixelsEqual(a: Uint8ClampedArray | undefined, b: Uint8ClampedArray | undefined): boolean {
   if (a === undefined || b === undefined) return a === b;
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
@@ -1085,6 +1047,8 @@ export function mirrorVectorData(
 }
 
 interface LayerEditDataSnapshot {
+  /** Source geometry for callers that hold a pixel snapshot across updates. */
+  sourceDims?: { width: number; height: number };
   shapeData?: ShapeData;
   vectorData?: VectorLayerData;
 }
@@ -1233,89 +1197,526 @@ function textLayerDataEquals(a: TextLayerData, b: TextLayerData): boolean {
   );
 }
 
-function shapeDataEquals(a: ShapeData, b: ShapeData): boolean {
+function shapeOrVectorDataEquals(a: ShapeData | VectorLayerData, b: ShapeData | VectorLayerData): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
-function vectorLayerDataEquals(a: VectorLayerData, b: VectorLayerData): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
+interface FrameOwner {
+  pageId: string;
+  frameId: string;
+  pageHistory: PageHistory;
+  width: number;
+  height: number;
 }
 
-function cloneDocumentSnapshot(doc: PaintDocument): PaintDocument {
-  return {
-    ...doc,
-    layers: cloneLayerSnapshots(doc.layers),
-    selection: doc.selection
-      ? { ...doc.selection, mask: doc.selection.mask.slice() }
-      : null,
+interface MaskStroke extends FrameOwner {
+  pageSession: number;
+  layerId: LayerId;
+  mask: Layer['mask'];
+  pending?: { mask: Uint8ClampedArray; commands: Command[] };
+}
+
+type GetAppState = StoreApi<AppState>['getState'];
+type SetAppState = (
+  update: Parameters<StoreApi<AppState>['setState']>[0],
+  replace?: boolean,
+  stage?: { pageHistory?: PageHistory; commit?: () => void; mask?: MaskStroke | null },
+) => void;
+
+function committedMaskState(state: AppState): AppState {
+  if (!maskSource) return state;
+  return maskSource.state ??= { ...state, doc: maskSource.doc, project: maskSource.project };
+}
+
+function focusedFrameId(timeline: Timeline): string | undefined {
+  return timeline.frames[timeline.currentIndex]?.id;
+}
+
+function historyFlags(pageHistory: History, timeline: Timeline) {
+  const frameId = focusedFrameId(timeline);
+  return { canUndo: frameId !== undefined && pageHistory.canUndo(frameId), canRedo: pageHistory.canRedo() };
+}
+
+function frameOwner(state: AppState): FrameOwner | undefined {
+  const { doc, timeline } = state;
+  const frame = timeline.frames[timeline.currentIndex];
+  if (!frame) return undefined;
+  return { pageId: doc.id, frameId: frame.id, pageHistory: history, width: doc.width, height: doc.height };
+}
+
+function sameDimensions(a: { width: number; height: number }, b: { width: number; height: number }): boolean {
+  return a.width === b.width && a.height === b.height;
+}
+
+function matchesFrame(doc: PaintDocument, timeline: Timeline, owner: FrameOwner, pageHistory = history): boolean {
+  return doc.id === owner.pageId && pageHistory === owner.pageHistory
+    && focusedFrameId(timeline) === owner.frameId
+    && sameDimensions(doc, owner);
+}
+
+function activeStrokeMatches(state: Pick<AppState, 'doc' | 'timeline'>): boolean {
+  const owner = activeStroke?.owner ?? activeLiquifyStroke?.owner ?? activeMaskStroke;
+  return !owner || matchesFrame(state.doc, state.timeline, owner);
+}
+
+function strokeBlocksEdits(state: AppState): boolean {
+  return state.isStroking && activeStrokeMatches(state);
+}
+
+function setWithStrokeRecovery(set: SetAppState, patch: Partial<AppState>): void {
+  const state = useStore.getState();
+  const closing = patch.isStroking === false;
+  if (!closing && (!state.isStroking || (
+    activeStrokeMatches(state)
+    && activeStrokeMatches({ doc: patch.doc ?? state.doc, timeline: patch.timeline ?? state.timeline })
+  ))) {
+    set(patch);
+    return;
+  }
+  const strokes = [activeStroke, activeLiquifyStroke] as const;
+  activeStroke = activeLiquifyStroke = null;
+  try {
+    set({ ...patch, isStroking: false, previewRev: closing ? state.previewRev : state.previewRev + 1 });
+  } catch (error) {
+    if (useStore.getState() === state) {
+      [activeStroke, activeLiquifyStroke] = strokes;
+    }
+    throw error;
+  }
+}
+
+function paintLiquifyDab(
+  get: GetAppState, set: SetAppState, x: number, y: number, dx = 0, dy = 0, begin = false,
+): void {
+  const { doc, brush, liquifyMode, previewRev, rev } = get();
+  const layer = editableRasterLayer(doc);
+  const preview = begin ? { isStroking: true, previewRev: previewRev + 1 } : undefined;
+  if (!layer?.visible) {
+    if (preview) set(preview, undefined, { mask: null });
+    return;
+  }
+
+  const before = layer.pixels.slice();
+  const radius = Math.max(0.5, brush.size / 2);
+  const strength = Math.max(0, Math.min(1, brush.opacity * brush.flow));
+
+  switch (liquifyMode) {
+    case 'push':
+      pushDab(layer.pixels, doc.width, doc.height, {
+        x,
+        y,
+        radius,
+        dx,
+        dy,
+        strength,
+      });
+      break;
+    case 'bloat':
+      bloatDab(layer.pixels, doc.width, doc.height, { x, y, radius, strength });
+      break;
+    case 'pinch':
+      pinchDab(layer.pixels, doc.width, doc.height, { x, y, radius, strength });
+      break;
+  }
+
+  if (doc.selection) {
+    for (let pi = 0; pi < doc.selection.mask.length; pi += 1) {
+      const coverage = doc.selection.mask[pi] / 255;
+      if (coverage >= 1) continue;
+      const start = pi * 4;
+      for (let i = start; i < start + 4; i += 1) {
+        layer.pixels[i] = before[i] + (layer.pixels[i] - before[i]) * coverage;
+      }
+    }
+  }
+
+  set({ ...preview, rev: rev + 1 }, undefined, begin ? { mask: null } : undefined);
+}
+
+// Keep missing (-1) and duplicated (-2) IDs distinct for replay preconditions.
+function uniqueOwnerIndex(items: { id: string }[], id: string): number {
+  const index = items.findIndex((item) => item.id === id);
+  return items.some((item, i) => i > index && item.id === id) ? -2 : index;
+}
+
+function resolveOwnedFrame(state: AppState, owner: FrameOwner) {
+  const { doc, timeline } = state;
+  if (history !== owner.pageHistory || doc.id !== owner.pageId) return HISTORY_CONFLICT;
+  const index = uniqueOwnerIndex(timeline.frames, owner.frameId);
+  if (index < 0) return HISTORY_CONFLICT;
+  if (!sameDimensions(doc, owner)) return SOURCE_DIMS_DECLINED;
+  const active = index === timeline.currentIndex;
+  return { index, active, layers: active ? doc.layers : timeline.frames[index].layers };
+}
+
+interface FrameChange {
+  layers: Layer[];
+  activeLayerId?: LayerId | null;
+  stage?: () => () => void;
+}
+
+function prepareHistoryPublication(
+  set: SetAppState,
+  ownerHistory: History,
+  patch: Partial<AppState>,
+  stage?: () => () => void,
+): HistoryPublication {
+  const state = useStore.getState();
+  // Zustand assigns the new state before invoking synchronous subscribers.
+  return new HistoryPublication(() => {
+    const rollback = stage?.();
+    try {
+      setWithStrokeRecovery(set, { ...patch, ...historyFlags(ownerHistory, patch.timeline ?? state.timeline) });
+    } catch (error) {
+      if (useStore.getState() === state) rollback?.();
+      throw error;
+    }
+  }, () => useStore.getState() !== state);
+}
+
+function prepareOwnedFrame(
+  get: GetAppState,
+  set: SetAppState,
+  owner: FrameOwner,
+  prepare: (layers: Layer[], doc: PaintDocument, active: boolean) => FrameChange | null | typeof HISTORY_CONFLICT,
+): HistoryPublication | typeof HISTORY_CONFLICT | typeof SOURCE_DIMS_DECLINED {
+  const state = get();
+  const target = resolveOwnedFrame(state, owner);
+  if (typeof target !== 'object') return target;
+  const change = prepare(target.layers, state.doc, target.active);
+  if (change === HISTORY_CONFLICT) return HISTORY_CONFLICT;
+  const historyNotice = target.active ? null : { pageId: owner.pageId, frameId: owner.frameId };
+  const patch: Partial<AppState> = { rev: state.rev + 1, historyNotice };
+  if (change) {
+    if (target.active) {
+      const { layers, activeLayerId = state.doc.activeLayerId } = change;
+      patch.doc = { ...state.doc, layers, activeLayerId };
+    } else {
+      const frames = [...state.timeline.frames];
+      frames[target.index] = { ...frames[target.index], layers: change.layers };
+      patch.timeline = { ...state.timeline, frames };
+    }
+  }
+  return prepareHistoryPublication(set, owner.pageHistory, patch, change?.stage);
+}
+
+function metadataEquals(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length
+      && a.every((value, index) => metadataEquals(value, b[index]));
+  }
+  const first = a as Record<string, unknown>;
+  const second = b as Record<string, unknown>;
+  const firstKeys = Object.keys(first).filter((key) => first[key] !== undefined);
+  const secondKeys = Object.keys(second).filter((key) => second[key] !== undefined);
+  return firstKeys.length === secondKeys.length && firstKeys.every((key) =>
+    Object.prototype.hasOwnProperty.call(second, key) && metadataEquals(first[key], second[key]),
+  );
+}
+
+function layerContentEquals(a: Layer, b: Layer): boolean {
+  const { pixels: pixelsA, mask: maskA, ...metadataA } = a;
+  const { pixels: pixelsB, mask: maskB, ...metadataB } = b;
+  return pixelsEqual(pixelsA, pixelsB) && pixelsEqual(maskA, maskB) && metadataEquals(metadataA, metadataB);
+}
+
+function saveRemovedLayer(previous: Layer, removed: Layer, save: (snapshot: Layer) => void): () => () => void {
+  const snapshot = cloneLayerSnapshot(removed);
+  return () => {
+    save(snapshot);
+    return () => { save(previous); };
   };
+}
+
+function publishLayerChange(
+  owner: FrameOwner,
+  label: string,
+  apply: (undo: boolean) => ReturnType<typeof prepareOwnedFrame>,
+): void {
+  const publication = apply(false);
+  if (typeof publication !== 'object') return;
+  owner.pageHistory.push({ label, ownerFrame: owner.frameId, undo: () => apply(true), redo: () => apply(false) }, publication);
+}
+
+/** Initial application and history replay use the same ID-addressed patch. */
+function insertLayer(get: GetAppState, set: SetAppState, label: string, layer: Layer, owner: FrameOwner): void {
+  const { doc } = get();
+  const previousActiveLayerId = doc.activeLayerId;
+  const anchorIndex = previousActiveLayerId === null ? -1 : layerIndex(doc, previousActiveLayerId);
+  const insertAt = anchorIndex >= 0 ? anchorIndex + 1 : doc.layers.length;
+  let snapshot = cloneLayerSnapshot(layer);
+
+  const apply = (undo: boolean) => prepareOwnedFrame(get, set, owner, (layers, currentDoc, active) => {
+    const index = uniqueOwnerIndex(layers, snapshot.id);
+    if (index === -2) return HISTORY_CONFLICT;
+    if (index >= 0) {
+      if (!undo) return layerContentEquals(layers[index], snapshot) ? null : HISTORY_CONFLICT;
+      const next = layers.filter((_, itemIndex) => itemIndex !== index);
+      const activeLayerId = active && currentDoc.activeLayerId === snapshot.id
+        ? previousActiveLayerId === null ? null : validActiveLayerId(next, previousActiveLayerId)
+        : undefined;
+      return {
+        layers: next,
+        activeLayerId,
+        stage: saveRemovedLayer(snapshot, layers[index], (saved) => { snapshot = saved; }),
+      };
+    }
+    if (undo) return HISTORY_CONFLICT;
+    const anchor = layers.findIndex((item) => item.id === previousActiveLayerId);
+    const next = [...layers];
+    next.splice(anchor >= 0 ? anchor + 1 : Math.min(insertAt, layers.length), 0, cloneLayerSnapshot(snapshot));
+    return { layers: next, activeLayerId: snapshot.id };
+  });
+
+  publishLayerChange(owner, label, apply);
+}
+
+function replaceOwnedLayer(
+  get: GetAppState,
+  set: SetAppState,
+  owner: FrameOwner,
+  layerId: LayerId,
+  prepare: (layer: Layer) => Layer | undefined,
+): HistoryPublication | typeof HISTORY_CONFLICT | typeof SOURCE_DIMS_DECLINED {
+  return prepareOwnedFrame(get, set, owner, (layers) => {
+    const index = uniqueOwnerIndex(layers, layerId);
+    if (index < 0) return HISTORY_CONFLICT;
+    const layer = prepare(layers[index]);
+    if (!layer) return HISTORY_CONFLICT;
+    const next = [...layers];
+    next[index] = layer;
+    return { layers: next };
+  });
+}
+
+function paintLayerMaskDab(get: GetAppState, set: SetAppState, x: number, y: number, begin?: boolean): void {
+  const state = get();
+  const { doc, brush, tool } = state;
+  if (begin === undefined && activeMaskStroke && activeMaskStroke.pending
+    && activeMaskStroke.layerId === doc.activeLayerId && state.pageSession === activeMaskStroke.pageSession
+    && matchesFrame(doc, state.timeline, activeMaskStroke)) begin = false;
+  const continuing = begin === false && activeMaskStroke ? activeMaskStroke : undefined;
+  const owner = continuing || frameOwner(state);
+  const layer = continuing ? findLayer(doc, continuing.layerId) : activeLayer(doc);
+  if (!owner || !layer?.pixels || layer.kind !== 'raster' || layer.locked || !layer.visible) return;
+
+  const stroke = continuing ?? { ...owner, pageSession: state.pageSession, layerId: layer.id, mask: layer.mask };
+  const { pageHistory, layerId } = stroke;
+  const beforeMask = stroke.pending?.mask ?? layer.mask;
+  const nextMask = beforeMask ? beforeMask.slice() : createLayerMask(doc.width, doc.height, 255);
+  paintMaskDab(nextMask, doc.width, doc.height, {
+    x, y,
+    radius: Math.max(0.5, brush.size / 2),
+    hardness: brush.hardness,
+    value: tool === 'eraser' ? 0 : 255,
+  });
+
+  const preview = begin ? { isStroking: true, previewRev: state.previewRev + 1 } : undefined;
+  if (pixelsEqual(beforeMask, nextMask)) {
+    if (preview) set(preview, undefined, { mask: stroke });
+    return;
+  }
+
+  const apply = (mask: Uint8ClampedArray | undefined) => replaceOwnedLayer(
+    get, set, owner, layerId, (target) => ({ ...target, mask: mask?.slice() }),
+  );
+  const command = {
+    label: 'マスク描画',
+    ownerFrame: owner.frameId,
+    undo: () => apply(beforeMask),
+    redo: () => apply(nextMask),
+  };
+  if (begin === undefined) {
+    const publication = apply(nextMask);
+    if (typeof publication === 'object') pageHistory.push(command, publication);
+    return;
+  }
+  const mask = nextMask.slice();
+
+  // Nested samples share one batch and enter history in sample order when its
+  // outermost notification finishes. The setter installs preview and batch together.
+  const commands = stroke.pending?.commands ?? [];
+  try {
+    set({ ...preview, rev: state.rev + 1 }, undefined, {
+      mask: { ...stroke, pending: { mask, commands } },
+      commit: () => { commands.push(command); },
+    });
+  } finally {
+    const current = activeMaskStroke;
+    if (!stroke.pending && current && current.pending?.commands === commands) {
+      for (const entry of commands) pageHistory.push(entry);
+      const live = useStore.getState();
+      maskViews.delete(current.pending.mask);
+      activeMaskStroke = live.isStroking ? { ...current, mask: current.pending.mask, pending: undefined } : null;
+      maskSource = undefined;
+      workspaceRevision += 1;
+      // The pixels have already notified. Publish the history flags on that state.
+      Object.assign(live, historyFlags(pageHistory, live.timeline));
+    }
+  }
+}
+
+// Build replay separately from publication so bounded diffs retain only their changed bytes.
+function rasterStrokeCommand(
+  get: GetAppState,
+  set: SetAppState,
+  owner: FrameOwner,
+  layerId: LayerId,
+  label: string,
+  before: Uint8ClampedArray,
+  after: Uint8ClampedArray,
+  reuseBefore: boolean,
+) {
+  const pixelLength = after.length;
+  let replayPixels: Uint8ClampedArray | undefined;
+  const command = pixelDiffCommand(label, () => replayPixels, before, after, reuseBefore ? parkSnapshot : undefined);
+  const replay = (apply: () => unknown) => replaceOwnedLayer(get, set, owner, layerId, (target) => {
+    if (target.pixels?.length !== pixelLength) return undefined;
+    replayPixels = target.pixels.slice();
+    try {
+      apply();
+      return { ...target, pixels: replayPixels };
+    } finally {
+      replayPixels = undefined;
+    }
+  });
+  return {
+    label,
+    ownerFrame: owner.frameId,
+    undo: () => replay(command.undo),
+    redo: () => replay(command.redo),
+  };
+}
+
+function recordLayerEdit(
+  get: GetAppState,
+  set: SetAppState,
+  label: string,
+  layerId: LayerId,
+  before: LayerEditDataSnapshot & { pixels?: Uint8ClampedArray; textData?: TextLayerData },
+  changed?: Pick<Layer, 'pixels' | 'textData' | 'shapeData' | 'vectorData'>,
+  finishStroke?: boolean,
+): void {
+  const state = get();
+  const owner = frameOwner(state);
+  const layer = changed ?? findLayer(state.doc, layerId);
+  const source = before.sourceDims;
+  if (
+    !owner || !layer?.pixels || before.pixels?.length !== layer.pixels.length
+    || (source && !sameDimensions(source, owner))
+  ) return;
+
+  const hasText = !!(before.textData && layer.textData);
+  const hasShape = !!(before.shapeData && layer.shapeData);
+  const hasVector = !!(before.vectorData && layer.vectorData);
+  const snapshot = (pixels: Uint8ClampedArray, data: LayerEditDataSnapshot & { textData?: TextLayerData }) => ({
+    pixels: pixels.slice(),
+    textData: hasText && data.textData ? cloneTextLayerData(data.textData) : undefined,
+    shapeData: hasShape && data.shapeData ? cloneShapeData(data.shapeData) : undefined,
+    vectorData: hasVector && data.vectorData ? cloneVectorLayerData(data.vectorData) : undefined,
+  });
+  const old = snapshot(before.pixels, before);
+  const updated = snapshot(layer.pixels, layer);
+  const apply = (saved: typeof updated) => replaceOwnedLayer(get, set, owner, layerId, (target) => {
+    if (target.pixels?.length !== saved.pixels.length) return undefined;
+    const next = { ...target, pixels: saved.pixels.slice() };
+    if (saved.textData) next.textData = cloneTextLayerData(saved.textData);
+    if (saved.shapeData) next.shapeData = cloneShapeData(saved.shapeData);
+    if (saved.vectorData) next.vectorData = cloneVectorLayerData(saved.vectorData);
+    return next;
+  });
+  const publication = changed ? apply(updated) : prepareHistoryPublication(set, owner.pageHistory, {
+    rev: state.rev + 1,
+    ...(finishStroke && { isStroking: false }),
+  });
+  if (typeof publication !== 'object') return;
+  owner.pageHistory.push({
+    label,
+    ownerFrame: owner.frameId,
+    undo: () => apply(old),
+    redo: () => apply(updated),
+  }, publication);
 }
 
 function changeDocumentDimensions(
-  get: StoreApi<AppState>['getState'],
-  set: StoreApi<AppState>['setState'],
+  get: GetAppState,
+  set: SetAppState,
   label: string,
-  transform: (doc: PaintDocument) => PaintDocument,
-  inverse: (doc: PaintDocument) => PaintDocument,
+  width: number,
+  height: number,
+  dx: number,
+  dy: number,
 ): void {
-  const { doc, timeline } = get();
-  const beforeTimeline = snapshotCurrentTimelineFrame(timeline, doc);
-  const currentIndex = beforeTimeline.currentIndex;
-  const beforeDoc: PaintDocument = {
-    ...doc,
-    layers: beforeTimeline.frames[currentIndex].layers,
-    selection: doc.selection && { ...doc.selection, mask: doc.selection.mask.slice() },
-  };
-  const afterDoc = transform(beforeDoc);
-  const afterTimeline: Timeline = {
-    ...beforeTimeline,
-    frames: beforeTimeline.frames.map((frame, index) => ({
-      ...frame,
-      layers: index === currentIndex
-        ? afterDoc.layers
-        : transform({ ...beforeDoc, layers: frame.layers, selection: null }).layers,
-    })),
-  };
-  const restore = (document: PaintDocument, timeline: Timeline) => ({
-    doc: cloneDocumentSnapshot(document), timeline, rev: get().rev + 1,
-  });
-  const layersByFrame = (timeline: Timeline) => new Map(timeline.frames.map((frame) => [frame.id, frame.layers]));
-  let beforeLayers = layersByFrame(beforeTimeline);
-  let afterLayers = layersByFrame(afterTimeline);
+  const state = get();
+  const owner = frameOwner(state);
+  if (!owner) return;
+  let entry = createResizeEntry(state.doc, { width, height }, dx, dy);
 
-  const restoreDimensions = (undo: boolean) => {
-    const { doc, timeline } = get();
-    const live = snapshotCurrentTimelineFrame(timeline, doc);
-    const target = undo ? beforeDoc : afterDoc;
-    const snapshots = undo ? beforeLayers : afterLayers;
-    const remap = undo ? inverse : transform;
-    const resized: Timeline = {
-      ...live,
-      frames: live.frames.map((frame) => ({
-        ...frame,
-        layers: snapshots.get(frame.id) ?? remap({ ...doc, layers: frame.layers, selection: null }).layers,
-      })),
+  const prepare = (undo: boolean) => {
+    const state = get();
+    const { doc, timeline } = state;
+    if (doc.id !== owner.pageId || history !== owner.pageHistory) return HISTORY_CONFLICT;
+    // Liquify samples write their in-progress preview into the layer cache.
+    const liquify = strokeBlocksEdits(state) ? activeLiquifyStroke : null;
+    const source = liquify ? {
+      ...doc,
+      layers: doc.layers.map((layer) => layer.id === liquify.layerId ? { ...layer, pixels: liquify.before } : layer),
+    } : doc;
+    const result = applyResizeEntry(entry, source, timeline, clampTimelineIndex(timeline, timeline.currentIndex), undo);
+    if (!result || result === SOURCE_DIMS_DECLINED) return result ?? HISTORY_CONFLICT;
+    // The live document has independently mutable pixel/mask buffers.
+    const changed = {
+      doc: { ...result.doc, layers: cloneLayerSnapshots(result.doc.layers) },
+      timeline: result.timeline,
+      rev: state.rev + 1,
     };
-    const layers = resized.frames[resized.currentIndex].layers;
-    const changed = restore({
-      ...doc, width: target.width, height: target.height, layers, selection: target.selection,
-      activeLayerId: doc.activeLayerId === null ? null : validActiveLayerId(layers, doc.activeLayerId),
-    }, resized);
-
-    // Keep only live frame IDs, and remember both sides of later additions so
-    // a resize or crop can round-trip pixels outside the overlapping rectangle.
-    beforeLayers = layersByFrame(undo ? resized : live);
-    afterLayers = layersByFrame(undo ? live : resized);
-    set(changed);
+    return prepareHistoryPublication(set, owner.pageHistory, changed, () => {
+      const previous = entry;
+      entry = result.entry;
+      return () => { entry = previous; };
+    });
   };
-  // Finish constructing the new state before changing the history or store.
-  const changed = restore(afterDoc, afterTimeline);
-  history.push({
+
+  const publication = prepare(false);
+  if (typeof publication !== 'object') return;
+  owner.pageHistory.push({
     label,
-    undo: () => restoreDimensions(true),
-    redo: () => restoreDimensions(false),
-  });
-  set({ ...changed, canUndo: history.canUndo(), canRedo: history.canRedo() });
+    ownerFrame: owner.frameId,
+    pageWide: true,
+    forgetFrame: (frameId) => {
+      entry.outsideFrom.frames.delete(frameId);
+      entry.outsideTo.frames.delete(frameId);
+    },
+    undo: () => prepare(true),
+    redo: () => prepare(false),
+  }, publication);
+}
+
+function warpActiveRaster<T>(
+  get: GetAppState,
+  set: SetAppState,
+  label: string,
+  warp: (pixels: Uint8ClampedArray, width: number, height: number, target: T) => Uint8ClampedArray,
+  target: T,
+): void {
+  const { doc } = get();
+  const layer = editableRasterLayer(doc);
+  if (!layer) return;
+
+  const before = layer.pixels.slice();
+  const pixels = warp(layer.pixels, doc.width, doc.height, target);
+  if (pixels.length !== before.length) return;
+
+  const layerId = layer.id;
+  set({ doc: withLayerPatch(doc, layer, { pixels }) });
+
+  if (!pixelsEqual(before, pixels)) {
+    get().commitEdit(label, layerId, before);
+  } else {
+    set({ rev: get().rev + 1 });
+  }
 }
 
 function selectionBounds(selection: Selection): { x: number; y: number; w: number; h: number } | null {
@@ -1473,6 +1874,7 @@ export interface AppState {
   currentLut: Lut3D | null;
 
   // document lifecycle
+  loadRepairs: readonly ShapeSideRepair[];
   newDocument: (w?: number, h?: number, name?: string) => void;
   loadDocument: (doc: PaintDocument) => void;
   loadDocumentAsync: (pending: Promise<PaintDocument | null>) => Promise<boolean>;
@@ -1529,8 +1931,8 @@ export interface AppState {
 
   // painting
   beginStroke: (s: PointerSample) => void;
-  extendStroke: (s: PointerSample) => void;
-  endStroke: () => void;
+  extendStroke: (s: PointerSample) => void | 'ignored:staleGesture';
+  endStroke: () => void | 'ignored:staleGesture';
   paintActiveLayerMaskDab: (x: number, y: number) => void;
   liquifyDab: (x: number, y: number, dx?: number, dy?: number) => void;
   pickColorAt: (x: number, y: number) => void;
@@ -1627,8 +2029,9 @@ export interface AppState {
   exportCubeLut: (title?: string) => void;
 
   // history
-  undo: () => void;
-  redo: () => void;
+  historyNotice: { pageId: string; frameId: string } | null;
+  undo: () => void | HistoryDecline;
+  redo: () => void | HistoryDecline;
   /** record an externally-applied edit (tools/io) for undo */
   commitEdit: (
     label: string,
@@ -1643,34 +2046,24 @@ export interface AppState {
 const initialDocument = createDocument();
 let loadRequest = 0;
 let workspaceRevision = 0;
-const inactiveTimelines = new Map<string, { timeline: Timeline; onionSkinEnabled: boolean }>();
+const inactiveTimelines = new Map<string, {
+  timeline: Timeline;
+  onionSkinEnabled: boolean;
+  history: PageHistory;
+}>();
 
 function switchActivePage(
+  set: SetAppState,
   state: AppState,
   doc: PaintDocument,
   project: PaintBook,
   preserveTimelines = false,
-): Partial<AppState> {
+  loadRepairs?: ShapeSideRepair[],
+): void {
   const pageState = preserveTimelines ? inactiveTimelines.get(doc.id) : undefined;
   const timeline = pageState?.timeline ?? timelineFromLayers(doc.layers);
-
-  if (preserveTimelines) {
-    if (project.pages.some((page) => page.id === state.doc.id)) {
-      inactiveTimelines.set(state.doc.id, {
-        timeline: state.timeline,
-        onionSkinEnabled: state.onionSkinEnabled,
-      });
-    }
-    inactiveTimelines.delete(doc.id);
-  } else {
-    inactiveTimelines.clear();
-  }
-  history.clear();
-  clearParkedSnapshot();
-  activeStroke = null;
-  activeLiquifyStroke = null;
-  activeMaskStroke = null;
-  return {
+  const pageHistory = pageState?.history ?? createPageHistory();
+  set({
     doc,
     project,
     pageSession: state.pageSession + 1,
@@ -1679,13 +2072,30 @@ function switchActivePage(
     symmetry: defaultSymmetry(doc.width, doc.height),
     rev: state.rev + 1,
     isStroking: false,
-    canUndo: false,
-    canRedo: false,
+    historyNotice: null,
     cloneSourceX: null,
     cloneSourceY: null,
     maskEditMode: false,
     penPath: null,
-  };
+    ...(loadRepairs && { loadRepairs }),
+  }, undefined, {
+    pageHistory,
+    commit: () => {
+      if (preserveTimelines) {
+        if (project.pages.some((page) => page.id === state.doc.id)) {
+          inactiveTimelines.set(state.doc.id, {
+            timeline: state.timeline, onionSkinEnabled: state.onionSkinEnabled, history,
+          });
+        }
+        inactiveTimelines.delete(doc.id);
+      } else {
+        inactiveTimelines.clear();
+      }
+      history = pageHistory;
+      clearParkedSnapshot();
+      activeStroke = activeLiquifyStroke = null;
+    },
+  });
 }
 
 async function applyLatestLoad<T>(pending: Promise<T | null>, apply: (value: T) => void): Promise<boolean> {
@@ -1706,46 +2116,128 @@ async function applyLatestLoad<T>(pending: Promise<T | null>, apply: (value: T) 
 
 // Keep the legacy document field and the active book page in sync in one
 // update, including changes made through the public Zustand setter.
-function setActiveDocument(baseSet: StoreApi<AppState>['setState']): StoreApi<AppState>['setState'] {
-  return (update, replace) => baseSet((state) => {
-    const patch = typeof update === 'function' ? update(state) : update;
-    if (patch === state) return state;
+const WORKSPACE_REVISION_KEYS = ['rev', 'previewRev', 'isStroking', 'timeline', 'penPath'] as const;
 
-    let next = patch;
-    if (patch.doc !== undefined || patch.project !== undefined) {
-      let project = patch.project ?? state.project;
-      const activePage = project.pages.find((page) => page.id === project.activePageId);
-      const doc = patch.doc ?? activePage;
-      if (!activePage || !doc) throw new Error('Missing active page');
-      if (doc !== activePage) {
-        if (doc.id !== activePage.id && project.pages.some((page) => page.id === doc.id)) {
-          throw new Error('Duplicate page ID');
-        }
-        project = {
-          ...project,
-          pages: project.pages.map((page) => page === activePage ? doc : page),
-          activePageId: doc.id,
-        };
-      }
-      if (doc.id !== state.doc.id || project.id !== state.project.id) clearParkedSnapshot();
-      next = { ...patch, doc, project };
-    }
-    if (
-      (next.doc !== undefined && next.doc !== state.doc)
-      || (next.project !== undefined && next.project !== state.project)
-      || (next.rev !== undefined && next.rev !== state.rev)
-      || (next.previewRev !== undefined && next.previewRev !== state.previewRev)
-      || (next.isStroking !== undefined && next.isStroking !== state.isStroking)
-      || (next.timeline !== undefined && next.timeline !== state.timeline)
-      || (next.penPath !== undefined && next.penPath !== state.penPath)
-    ) {
-      workspaceRevision += 1;
-    }
-    return next;
-  }, replace);
+function withLayerPatch(doc: PaintDocument, layer: Layer | undefined, patch: Partial<Layer>): PaintDocument {
+  return { ...doc, layers: doc.layers.map((item) => item === layer ? { ...item, ...patch } : item) };
 }
 
-const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppState>['getState']): AppState => ({
+function withBookPage(project: PaintBook, previous: PaintDocument, doc: PaintDocument): PaintBook {
+  return { ...project, pages: project.pages.map((page) => page === previous ? doc : page) };
+}
+
+// Frame IDs survive page round trips; an inactive page keeps its focused frame.
+function maskOwner(state: AppState, doc: PaintDocument, layerId: LayerId): string {
+  const timeline = doc === state.doc ? state.timeline : inactiveTimelines.get(doc.id)?.timeline;
+  return JSON.stringify([state.project.id, doc.id, timeline && focusedFrameId(timeline), layerId]);
+}
+
+// Raw replacement honors the captured geometry, but keeps intentional deletion
+// and genuine current-owner masks. Explicit loads restore the snapshot itself.
+function committedMaskDocument(doc: PaintDocument, state?: AppState, bookId?: string): PaintDocument {
+  const source = state && state.project.id === bookId && state.project.pages.find((page) => page.id === doc.id);
+  if (doc === source) return doc;
+  let clean = doc;
+  for (const layer of doc.layers) {
+    const view = layer.mask && maskViews.get(layer.mask);
+    if (view) {
+      const { mask: original, owner } = view;
+      const deleted = state && owner.deleted;
+      const current = state && source && sameDimensions(source, view)
+        && maskOwner(state, source, layer.id) === owner.key && findLayer(source, layer.id);
+      const mask = !deleted && sameDimensions(doc, view)
+        ? current ? current.mask : original : undefined;
+      clean = withLayerPatch(clean, layer, { mask });
+    }
+  }
+  return clean;
+}
+
+function setActiveDocument(baseSet: StoreApi<AppState>['setState']): SetAppState {
+  return (update, replace, stage) => baseSet((raw) => {
+    const state = committedMaskState(raw);
+    const patch = typeof update === 'function' ? update(state) : update;
+    if (patch === state || patch === raw) return raw;
+
+    const stamped = stage?.mask;
+    let mask = stamped === undefined ? activeMaskStroke : stamped;
+    let next = patch;
+    let project = patch.project ?? state.project;
+    let doc = patch.doc;
+    // Store actions can also receive rendered previews, including retired references.
+    // Normalize replacements before staging the next preview, leaving preview-only updates alone.
+    if (doc) doc = committedMaskDocument(doc, state, project.id);
+    if (patch.project) {
+      for (const page of project.pages) {
+        const clean = committedMaskDocument(page, state, project.id);
+        if (clean !== page) project = withBookPage(project, page, clean);
+      }
+    }
+    if (doc || patch.project || maskSource || (mask && mask.pending)) {
+      const activePage = project.pages.find((page) => page.id === project.activePageId);
+      if (!activePage) throw new Error('Missing active page');
+      doc ??= activePage;
+      if (doc !== activePage) {
+        const { id } = doc;
+        if (id !== activePage.id && project.pages.some((page) => page.id === id)) {
+          throw new Error('Duplicate page ID');
+        }
+        project = { ...withBookPage(project, activePage, doc), activePageId: id };
+      }
+      next = { ...patch, doc, project };
+    }
+    doc ??= state.doc;
+
+    const pageHistory = stage?.pageHistory ?? history;
+    const timeline = next.timeline ?? state.timeline;
+    let source: typeof maskSource;
+    if (mask) {
+      const layer = findLayer(doc, mask.layerId);
+      if ((next.pageSession ?? state.pageSession) !== mask.pageSession || project.id !== state.project.id
+        || !matchesFrame(doc, timeline, mask, pageHistory) || !layer || layer.mask !== mask.mask) {
+        mask = false;
+        next = { ...next, isStroking: false, previewRev: state.previewRev + 1 };
+      } else if (mask.pending) {
+        const pendingMask = mask.pending.mask;
+        source = { doc, project };
+        if (mask === activeMaskStroke && doc === state.doc && project === state.project) {
+          next = { ...next, doc: raw.doc, project: raw.project };
+        } else {
+          const preview = withLayerPatch(doc, layer, { mask: pendingMask });
+          next = { ...next, doc: preview, project: withBookPage(project, doc, preview) };
+        }
+      } else if (next.isStroking === false) {
+        mask = null;
+      }
+    }
+    if (next.timeline !== undefined) next = { ...next, ...historyFlags(pageHistory, timeline) };
+    // Complete the Zustand merge before changing any sidecars. The underlying
+    // setter receives a full replacement, then assigns it and notifies.
+    const assigned = replace ? next : Object.assign({}, raw, next);
+    if (!stamped && (doc !== state.doc || project !== state.project
+      || WORKSPACE_REVISION_KEYS.some((key) => next[key] !== undefined && next[key] !== state[key]))) {
+      workspaceRevision += 1;
+    }
+
+    // Assignment is next. Install sidecars first so nested subscribers can use the same owner.
+    if (doc.id !== state.doc.id || project.id !== state.project.id) clearParkedSnapshot();
+    stage?.commit?.();
+    // Canonical masks are copy-on-write. Record each new preview once, without
+    // retaining its owner/history or allocating another full mask per sample.
+    if (stamped?.pending) {
+      const owners = stamped.pageHistory.maskOwners;
+      const key = maskOwner(state, state.doc, stamped.layerId);
+      const owner = owners[key] ??= { key };
+      maskViews.set(stamped.pending.mask, { mask: stamped.mask, width: stamped.width, height: stamped.height, owner });
+    }
+    if (stamped) activeStroke = activeLiquifyStroke = null;
+    activeMaskStroke = mask;
+    maskSource = source;
+    return assigned;
+  }, true);
+}
+
+const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
   doc: initialDocument,
   project: createPaintBook(initialDocument),
   pageSession: 0,
@@ -1769,31 +2261,37 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
   isStroking: false,
   canUndo: false,
   canRedo: false,
+  historyNotice: null,
   maskEditMode: false,
   penPath: null,
   playbackMode: 'loop',
   currentLut: null,
+  loadRepairs: [],
 
   newDocument: (w = 1280, h = 720, name = '無題') => {
     get().loadDocument(createDocument(w, h, name));
   },
   loadDocument: (doc) => {
-    set(switchActivePage(get(), doc, createPaintBook(doc)));
+    const state = get();
+    doc = committedMaskDocument(doc);
+    switchActivePage(set, state, doc, createPaintBook(doc), false, []);
   },
   loadDocumentAsync: (pending) => applyLatestLoad(pending, get().loadDocument),
   saveProjectJson: () => serializeProject(get().doc),
   loadProjectJson: (json) => {
     loadRequest += 1;
-    const doc = deserializeProject(json);
-    get().loadDocument(doc);
+    const loadRepairs: ShapeSideRepair[] = [];
+    const doc = deserializeProject(json, (repair) => loadRepairs.push(repair));
+    switchActivePage(set, get(), doc, createPaintBook(doc), false, loadRepairs);
   },
   saveBookJson: () => serializePaintBook(get().project),
   loadBookJson: (json) => {
     loadRequest += 1;
-    const project = deserializePaintBook(json);
+    const loadRepairs: ShapeSideRepair[] = [];
+    const project = deserializePaintBook(json, (repair) => loadRepairs.push(repair));
     const doc = project.pages.find((page) => page.id === project.activePageId);
     if (!doc) throw new Error('Missing active page');
-    set(switchActivePage(get(), doc, project));
+    switchActivePage(set, get(), doc, project, false, loadRepairs);
   },
   loadBookJsonAsync: (pending) => applyLatestLoad(pending, get().loadBookJson),
   addPage: (options) => {
@@ -1808,7 +2306,7 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
     const doc = createDocument(width, height, name, state.doc.dpi);
     while (project.pages.some((page) => page.id === doc.id)) doc.id = uid('doc');
     const nextProject = { ...project, pages: [...project.pages, doc], activePageId: doc.id };
-    set(switchActivePage(state, doc, nextProject, true));
+    switchActivePage(set, state, doc, nextProject, true);
     return doc.id;
   },
   selectPage: (pageId) => {
@@ -1817,7 +2315,7 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
     const doc = project.pages.find((page) => page.id === pageId);
     if (!doc) return false;
     if (pageId !== project.activePageId) {
-      set(switchActivePage(state, doc, { ...project, activePageId: pageId }, true));
+      switchActivePage(set, state, doc, { ...project, activePageId: pageId }, true);
     }
     return true;
   },
@@ -1840,10 +2338,9 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
     const pages = project.pages.filter((page) => page.id !== pageId);
     if (pageId === project.activePageId) {
       const doc = pages[Math.min(pageIndex, pages.length - 1)];
-      set(switchActivePage(state, doc, { ...project, pages, activePageId: doc.id }, true));
+      switchActivePage(set, state, doc, { ...project, pages, activePageId: doc.id }, true);
     } else {
-      inactiveTimelines.delete(pageId);
-      set({ project: { ...project, pages } });
+      set({ project: { ...project, pages } }, undefined, { commit: () => { inactiveTimelines.delete(pageId); } });
     }
     return true;
   },
@@ -1853,12 +2350,14 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
     set({ timeline: snapshotCurrentTimelineFrame(timeline, doc) });
   },
   addAnimFrame: () => {
-    const { doc, timeline } = get();
+    const state = get();
+    if (strokeBlocksEdits(state)) return;
+    const { doc, timeline } = state;
     const savedTimeline = snapshotCurrentTimelineFrame(timeline, doc);
     const sourceFrame = savedTimeline.frames[savedTimeline.currentIndex];
     const nextFrame = cloneFrame(sourceFrame);
     const frames = [...savedTimeline.frames, nextFrame];
-    set({
+    setWithStrokeRecovery(set, {
       timeline: {
         ...savedTimeline,
         frames,
@@ -1867,11 +2366,13 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
     });
   },
   gotoAnimFrame: (index) => {
-    const { doc, timeline } = get();
+    const state = get();
+    if (strokeBlocksEdits(state)) return;
+    const { doc, timeline } = state;
     const savedTimeline = snapshotCurrentTimelineFrame(timeline, doc);
     const currentIndex = clampTimelineIndex(savedTimeline, index);
     const layers = cloneLayerSnapshots(savedTimeline.frames[currentIndex].layers);
-    set({
+    setWithStrokeRecovery(set, {
       doc: {
         ...doc,
         layers,
@@ -1885,28 +2386,39 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
     });
   },
   removeAnimFrame: (index) => {
-    const { doc, timeline } = get();
-    const savedTimeline = snapshotCurrentTimelineFrame(timeline, doc);
+    const state = get();
+    const { doc, timeline } = state;
+    const removingCurrentFrame = index === timeline.currentIndex;
+    if (
+      (!removingCurrentFrame && strokeBlocksEdits(state)) || timeline.frames.length <= 1
+      || !Number.isInteger(index) || index < 0 || index >= timeline.frames.length
+    ) return;
+    const removedFrameId = timeline.frames[index].id;
+    const savedTimeline = removingCurrentFrame ? timeline : snapshotCurrentTimelineFrame(timeline, doc);
     const nextTimeline = removeTimelineFrame(savedTimeline, index);
     const activeFrame = nextTimeline.frames[nextTimeline.currentIndex];
     const layers = cloneLayerSnapshots(activeFrame.layers);
-    set({
+    const publication = prepareHistoryPublication(set, history, {
       doc: {
         ...doc,
         layers,
         activeLayerId: validActiveLayerId(layers, doc.activeLayerId),
       },
       timeline: nextTimeline,
-      rev: get().rev + 1,
+      rev: state.rev + 1,
+      historyNotice: state.historyNotice?.frameId === removedFrameId ? null : state.historyNotice,
     });
+    history.retireFrame(removedFrameId, publication, activeFrame.id);
   },
   insertTweenFrames: (index, count, easing) => {
-    const { doc, timeline } = get();
+    const state = get();
+    if (strokeBlocksEdits(state)) return;
+    const { doc, timeline } = state;
     const savedTimeline = snapshotCurrentTimelineFrame(timeline, doc);
     const previousFrames = new Set(savedTimeline.frames);
     const inserted = buildTweenInsertion(savedTimeline, index, count, easing);
     const frames = inserted.frames.map((frame) => previousFrames.has(frame) ? frame : { ...frame, id: nextAnimFrameId() });
-    set({ timeline: { ...inserted, frames } });
+    setWithStrokeRecovery(set, { timeline: { ...inserted, frames } });
   },
   exportGif: () => {
     const { doc, timeline } = get();
@@ -2008,25 +2520,29 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
   resetViewport: () => set({ viewport: { ...IDENTITY_VIEWPORT } }),
 
   beginStroke: (s) => {
-    const { doc, brush, tool, primary, maskEditMode, symmetry, dynamics } = get();
+    const state = get();
+    const { doc, brush, tool, primary, maskEditMode, symmetry, dynamics } = state;
+    const owner = frameOwner(state);
     const layer = activeLayer(doc);
-    if (!layer || !layer.pixels || layer.locked || !layer.visible) return;
-    if (maskEditMode) {
-      if (layer.kind !== 'raster') return;
-      get().paintActiveLayerMaskDab(s.x, s.y);
-      activeMaskStroke = layer.id;
-      set({ isStroking: true });
+    if (!owner || !layer?.pixels || layer.locked || !layer.visible || (maskEditMode && layer.kind !== 'raster')) {
+      if (state.isStroking && !activeStrokeMatches(state)) setWithStrokeRecovery(set, {});
       return;
     }
+
+    // A new gesture on the current canvas can replace a stale preview.
+    if (maskEditMode) {
+      return paintLayerMaskDab(get, set, s.x, s.y, true);
+    }
+    activeStroke = activeLiquifyStroke = null;
     if (tool === 'liquify') {
       activeLiquifyStroke = {
+        owner,
         layerId: layer.id,
         before: layer.pixels.slice(),
         lastX: s.x,
         lastY: s.y,
       };
-      get().liquifyDab(s.x, s.y, 0, 0);
-      set({ isStroking: true });
+      paintLiquifyDab(get, set, s.x, s.y, 0, 0, true);
       return;
     }
     const erase = tool === 'eraser';
@@ -2042,18 +2558,22 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
     );
     engine.addSample(s);
     activeStroke = {
+      owner,
       engine,
       layerId: layer.id,
       before: captureStrokeSnapshot(layer.pixels),
+      pixelsAtStart: layer.pixels,
       color: primary,
       coverageExposed: false,
     };
-    set({ isStroking: true, previewRev: get().previewRev + 1 });
+    set({ isStroking: true, previewRev: get().previewRev + 1 }, undefined, { mask: null });
   },
   extendStroke: (s) => {
+    if (activeMaskStroke === false) return 'ignored:staleGesture';
+    if (!activeStrokeMatches(get())) return;
     if (activeMaskStroke) {
-      get().paintActiveLayerMaskDab(s.x, s.y);
-      return;
+      if (!get().isStroking) return 'ignored:staleGesture';
+      return paintLayerMaskDab(get, set, s.x, s.y, false);
     }
     if (activeLiquifyStroke) {
       const dx = s.x - activeLiquifyStroke.lastX;
@@ -2068,132 +2588,43 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
     set({ previewRev: get().previewRev + 1 });
   },
   endStroke: () => {
-    if (activeMaskStroke) {
-      activeMaskStroke = null;
-      set({ isStroking: false, canUndo: history.canUndo(), canRedo: history.canRedo() });
-      return;
-    }
+    const state = get();
+    if (activeMaskStroke === false || !activeStrokeMatches(state)) return 'ignored:staleGesture';
+    const { doc, rev } = state;
+    const closeStroke = (nextRev = rev) => setWithStrokeRecovery(set, { isStroking: false, rev: nextRev });
+    if (activeMaskStroke) return state.isStroking ? closeStroke() : 'ignored:staleGesture';
     if (activeLiquifyStroke) {
       const st = activeLiquifyStroke;
-      activeLiquifyStroke = null;
-      const layer = findLayer(get().doc, st.layerId);
-      if (layer?.pixels && !pixelsEqual(st.before, layer.pixels)) {
-        set({ isStroking: false });
-        get().commitEdit('液状化', st.layerId, st.before);
-      } else {
-        set({ isStroking: false, canUndo: history.canUndo(), canRedo: history.canRedo() });
-      }
-      return;
+      const layer = findLayer(doc, st.layerId);
+      if (!layer?.pixels || pixelsEqual(st.before, layer.pixels)) return closeStroke();
+      return recordLayerEdit(get, set, '液状化', st.layerId, { pixels: st.before, sourceDims: st.owner }, undefined, true);
     }
     const st = activeStroke;
-    if (!st) { set({ isStroking: false }); return; }
-    const { doc } = get();
-    const layer = findLayer(doc, st.layerId);
+    if (!st) return 'ignored:staleGesture';
+    const { owner, layerId } = st;
+    const { pageHistory } = owner;
+    const layer = findLayer(doc, layerId);
     if (layer?.pixels) {
-      // バウンデッドコミットはエンジンがドキュメント寸法と一致し、かつ coverage が
-      // 外部へ露出していない(スタンプ外への直接書き込みがあり得ない)ときのみ安全。
-      const stampBounds = !st.coverageExposed
-        && doc.width === st.engine.width && doc.height === st.engine.height;
-      st.engine.commit(layer.pixels, st.color, doc.selection?.mask ?? null, stampBounds);
-      const before = st.before;
-      const lid = st.layerId;
-      history.push(pixelDiffCommand(
-        st.engine.isErase() ? '消しゴム' : 'ブラシ',
-        () => findLayer(get().doc, lid)?.pixels,
-        before, layer.pixels,
-        st.coverageExposed ? undefined : parkSnapshot,
-      ));
+      // A bounded commit is safe while the coverage buffer stays private.
+      const before = layer.pixels === st.pixelsAtStart ? st.before : layer.pixels.slice();
+      const pixels = layer.pixels.slice();
+      st.engine.commit(pixels, st.color, doc.selection?.mask ?? null, !st.coverageExposed);
+      const command = rasterStrokeCommand(
+        get, set, owner, layerId, st.engine.isErase() ? '消しゴム' : 'ブラシ',
+        before, pixels, !st.coverageExposed,
+      );
+      const publication = prepareHistoryPublication(set, pageHistory, {
+        doc: withLayerPatch(doc, layer, { pixels }),
+        isStroking: false,
+        rev: rev + 1,
+      });
+      pageHistory.push(command, publication);
+      return;
     }
-    activeStroke = null;
-    set({ isStroking: false, rev: get().rev + 1, canUndo: history.canUndo(), canRedo: history.canRedo() });
+    closeStroke(rev + 1);
   },
-  paintActiveLayerMaskDab: (x, y) => {
-    const { doc, brush, tool } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.kind !== 'raster' || layer.locked || !layer.visible) return;
-
-    const beforeMask = layer.mask?.slice();
-    const nextMask = beforeMask ? beforeMask.slice() : createLayerMask(doc.width, doc.height, 255);
-    paintMaskDab(nextMask, doc.width, doc.height, {
-      x,
-      y,
-      radius: Math.max(0.5, brush.size / 2),
-      hardness: brush.hardness,
-      value: tool === 'eraser' ? 0 : 255,
-    });
-    if (maskEquals(beforeMask, nextMask)) return;
-
-    const layerId = layer.id;
-    get().setLayerProps(layerId, { mask: nextMask });
-    const afterMask = nextMask.slice();
-    history.push({
-      label: 'マスク描画',
-      undo: () => {
-        const currentDoc = get().doc;
-        const layers = currentDoc.layers.map((item) => (
-          item.id === layerId ? { ...item, mask: beforeMask ? beforeMask.slice() : undefined } : item
-        ));
-        set({ doc: { ...currentDoc, layers }, rev: get().rev + 1 });
-      },
-      redo: () => {
-        const currentDoc = get().doc;
-        const layers = currentDoc.layers.map((item) => (
-          item.id === layerId ? { ...item, mask: afterMask.slice() } : item
-        ));
-        set({ doc: { ...currentDoc, layers }, rev: get().rev + 1 });
-      },
-    });
-    set({ canUndo: history.canUndo(), canRedo: history.canRedo() });
-  },
-  liquifyDab: (x, y, dx, dy) => {
-    const { doc, brush, liquifyMode } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.kind !== 'raster' || layer.locked || !layer.visible) return;
-
-    const before = layer.pixels.slice();
-    const radius = Math.max(0.5, brush.size / 2);
-    const strength = Math.max(0, Math.min(1, brush.opacity * brush.flow));
-
-    switch (liquifyMode) {
-      case 'push':
-        pushDab(layer.pixels, doc.width, doc.height, {
-          x,
-          y,
-          radius,
-          dx: dx ?? 0,
-          dy: dy ?? 0,
-          strength,
-        });
-        break;
-      case 'bloat':
-        bloatDab(layer.pixels, doc.width, doc.height, { x, y, radius, strength });
-        break;
-      case 'pinch':
-        pinchDab(layer.pixels, doc.width, doc.height, { x, y, radius, strength });
-        break;
-    }
-
-    if (doc.selection) {
-      for (let pi = 0; pi < doc.selection.mask.length; pi += 1) {
-        const coverage = doc.selection.mask[pi] / 255;
-        if (coverage >= 1) continue;
-        const o = pi * 4;
-        if (coverage <= 0) {
-          layer.pixels[o] = before[o];
-          layer.pixels[o + 1] = before[o + 1];
-          layer.pixels[o + 2] = before[o + 2];
-          layer.pixels[o + 3] = before[o + 3];
-        } else {
-          layer.pixels[o] = before[o] + (layer.pixels[o] - before[o]) * coverage;
-          layer.pixels[o + 1] = before[o + 1] + (layer.pixels[o + 1] - before[o + 1]) * coverage;
-          layer.pixels[o + 2] = before[o + 2] + (layer.pixels[o + 2] - before[o + 2]) * coverage;
-          layer.pixels[o + 3] = before[o + 3] + (layer.pixels[o + 3] - before[o + 3]) * coverage;
-        }
-      }
-    }
-
-    set({ rev: get().rev + 1 });
-  },
+  paintActiveLayerMaskDab: (x, y) => paintLayerMaskDab(get, set, x, y),
+  liquifyDab: (x, y, dx, dy) => paintLiquifyDab(get, set, x, y, dx, dy),
   pickColorAt: (x, y) => {
     const { doc } = get();
     const layer = activeLayer(doc);
@@ -2211,18 +2642,15 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
     if (!layer?.pixels || layer.locked) return;
     const ix = Math.floor(x), iy = Math.floor(y);
     if (ix < 0 || iy < 0 || ix >= doc.width || iy >= doc.height) return;
-    const before = layer.pixels.slice();
-    const changed = floodFill(
-      layer.pixels, doc.width, doc.height, ix, iy, primary, fillTolerance,
-      doc.selection?.mask ?? null,
-    );
-    if (!changed) return;
-    get().commitEdit('塗りつぶし', layer.id, before);
+    const pixels = layer.pixels.slice();
+    if (floodFill(pixels, doc.width, doc.height, ix, iy, primary, fillTolerance, doc.selection?.mask ?? null)) {
+      recordLayerEdit(get, set, '塗りつぶし', layer.id, layer, { pixels });
+    }
   },
   applyGradient: (x0, y0, x1, y1) => {
     const { doc, primary, secondary } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.kind !== 'raster' || layer.locked || !layer.visible) return;
+    const layer = editableRasterLayer(doc);
+    if (!layer?.visible) return;
 
     const before = layer.pixels.slice();
     const endColor = secondary.a > 0 ? secondary : { ...primary, a: 0 };
@@ -2260,8 +2688,8 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
     const { doc, penPath, primary } = get();
     if (!penPath) return;
 
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.kind !== 'raster' || layer.locked || !layer.visible) {
+    const layer = editableRasterLayer(doc);
+    if (!layer?.visible) {
       set({ penPath: null });
       return;
     }
@@ -2282,8 +2710,8 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
   cancelPenPath: () => set({ penPath: null }),
   effectBrushDab: (kind, x, y) => {
     const { doc, brush } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.kind !== 'raster' || layer.locked || !layer.visible) return;
+    const layer = editableRasterLayer(doc);
+    if (!layer?.visible) return;
 
     const before = layer.pixels.slice();
     const opts = {
@@ -2339,8 +2767,8 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
     const { doc, cloneSourceX, cloneSourceY } = get();
     if (cloneSourceX === null || cloneSourceY === null) return;
 
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.kind !== 'raster' || layer.locked || !layer.visible) return;
+    const layer = editableRasterLayer(doc);
+    if (!layer?.visible) return;
 
     const before = layer.pixels.slice();
     const opts: CloneStampOptions = {
@@ -2367,8 +2795,8 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
   },
   placeTextAt: (x, y, text) => {
     const { doc, primary } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.kind !== 'raster' || layer.locked || !layer.visible) return;
+    const layer = editableRasterLayer(doc);
+    if (!layer?.visible) return;
     if (text.length === 0) return;
 
     const before = layer.pixels.slice();
@@ -2386,202 +2814,95 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
     }
   },
   createTextLayerAt: (x, y, text) => {
-    const { doc, primary } = get();
-    if (text.length === 0) return;
-
+    const state = get();
+    const { doc, primary } = state;
+    const owner = frameOwner(state);
+    if (!owner || text.length === 0) return;
     const data = createTextLayerData({ text, x, y, color: { ...primary }, scale: 2 });
     const layer = createTextLayer(doc.width, doc.height, data, 'テキスト');
-    const activeIndex = doc.activeLayerId ? layerIndex(doc, doc.activeLayerId) : -1;
-    const insertAt = activeIndex >= 0 ? activeIndex + 1 : doc.layers.length;
-    const layers = [...doc.layers];
-    layers.splice(insertAt, 0, layer);
-    const previousActiveLayerId = doc.activeLayerId;
-
-    set({ doc: { ...doc, layers, activeLayerId: layer.id }, rev: get().rev + 1 });
-    history.push({
-      label: 'テキストレイヤー作成',
-      undo: () => {
-        const currentDoc = get().doc;
-        const layers = currentDoc.layers.filter((item) => item.id !== layer.id);
-        set({
-          doc: {
-            ...currentDoc,
-            layers,
-            activeLayerId: previousActiveLayerId === null ? null : validActiveLayerId(layers, previousActiveLayerId),
-          },
-        });
-      },
-      redo: () => {
-        const currentDoc = get().doc;
-        const nextLayers = [...currentDoc.layers];
-        const nextIndex = Math.min(insertAt, nextLayers.length);
-        nextLayers.splice(nextIndex, 0, layer);
-        set({ doc: { ...currentDoc, layers: nextLayers, activeLayerId: layer.id } });
-      },
-    });
-    set({ canUndo: history.canUndo(), canRedo: history.canRedo() });
+    insertLayer(get, set, 'テキストレイヤー作成', layer, owner);
   },
   updateActiveTextLayer: (patch) => {
     const { doc } = get();
     const layer = activeLayer(doc);
     if (!layer?.pixels || !layer.textData) return;
 
-    const beforePixels = layer.pixels.slice();
-    const beforeTextData = cloneTextLayerData(layer.textData);
     const textData = updateTextLayerData(layer.textData, patch);
     const pixels = rasterizeTextLayer(textData, doc.width, doc.height);
-    if (textLayerDataEquals(beforeTextData, textData) && pixelsEqual(beforePixels, pixels)) return;
+    if (textLayerDataEquals(layer.textData, textData) && pixelsEqual(layer.pixels, pixels)) return;
 
-    const layers = doc.layers.map((item) => (
-      item.id === layer.id ? { ...item, textData, pixels } : item
-    ));
-    set({ doc: { ...doc, layers } });
-    get().commitEdit('テキスト編集', layer.id, beforePixels, beforeTextData);
+    recordLayerEdit(get, set, 'テキスト編集', layer.id, layer, { textData, pixels });
   },
   setActiveTextLayout: (patch) => {
     const { doc } = get();
     const layer = activeLayer(doc);
     if (!layer?.pixels || !layer.textData) return;
 
-    const beforePixels = layer.pixels.slice();
-    const beforeTextData = cloneTextLayerData(layer.textData);
     // 純粋部分(TextLayerData 構築)を buildTextLayoutData に分離。
     const textData = buildTextLayoutData(layer.textData, patch);
     const pixels = rasterizeTextLayer(textData, doc.width, doc.height);
-    if (textLayerDataEquals(beforeTextData, textData) && pixelsEqual(beforePixels, pixels)) return;
+    if (textLayerDataEquals(layer.textData, textData) && pixelsEqual(layer.pixels, pixels)) return;
 
-    const layers = doc.layers.map((item) => (
-      item.id === layer.id ? { ...item, textData, pixels } : item
-    ));
-    set({ doc: { ...doc, layers } });
-    get().commitEdit('テキストレイアウト', layer.id, beforePixels, beforeTextData);
+    recordLayerEdit(get, set, 'テキストレイアウト', layer.id, layer, { textData, pixels });
   },
   addShapeLayer: (data) => {
-    const { doc } = get();
+    const state = get();
+    const { doc } = state;
+    const owner = frameOwner(state);
+    if (!owner) return;
     const shapeData = createShapeData(data);
+    if (!fitsShapeVertexBudget(shapeData, doc.height)) return;
     const layer = createShapeLayer(doc.width, doc.height, shapeData, 'シェイプ');
-    const activeIndex = doc.activeLayerId ? layerIndex(doc, doc.activeLayerId) : -1;
-    const insertAt = activeIndex >= 0 ? activeIndex + 1 : doc.layers.length;
-    const layers = [...doc.layers];
-    layers.splice(insertAt, 0, layer);
-    const previousActiveLayerId = doc.activeLayerId;
-
-    set({ doc: { ...doc, layers, activeLayerId: layer.id }, rev: get().rev + 1 });
-    history.push({
-      label: 'シェイプレイヤー作成',
-      undo: () => {
-        const currentDoc = get().doc;
-        const layers = currentDoc.layers.filter((item) => item.id !== layer.id);
-        set({
-          doc: {
-            ...currentDoc,
-            layers,
-            activeLayerId: previousActiveLayerId === null ? null : validActiveLayerId(layers, previousActiveLayerId),
-          },
-        });
-      },
-      redo: () => {
-        const currentDoc = get().doc;
-        const nextLayers = [...currentDoc.layers];
-        const nextIndex = Math.min(insertAt, nextLayers.length);
-        nextLayers.splice(nextIndex, 0, layer);
-        set({ doc: { ...currentDoc, layers: nextLayers, activeLayerId: layer.id } });
-      },
-    });
-    set({ canUndo: history.canUndo(), canRedo: history.canRedo() });
+    insertLayer(get, set, 'シェイプレイヤー作成', layer, owner);
   },
   addVectorLayer: (data) => {
-    const { doc } = get();
+    const state = get();
+    const { doc } = state;
+    const owner = frameOwner(state);
+    if (!owner) return;
     const vectorData = createVectorLayerData(data);
     const layer = createVectorLayer(doc.width, doc.height, vectorData, 'ベクター');
-    const activeIndex = doc.activeLayerId ? layerIndex(doc, doc.activeLayerId) : -1;
-    const insertAt = activeIndex >= 0 ? activeIndex + 1 : doc.layers.length;
-    const layers = [...doc.layers];
-    layers.splice(insertAt, 0, layer);
-    const previousActiveLayerId = doc.activeLayerId;
-
-    set({ doc: { ...doc, layers, activeLayerId: layer.id }, rev: get().rev + 1 });
-    history.push({
-      label: 'ベクターレイヤー作成',
-      undo: () => {
-        const currentDoc = get().doc;
-        const layers = currentDoc.layers.filter((item) => item.id !== layer.id);
-        set({
-          doc: {
-            ...currentDoc,
-            layers,
-            activeLayerId: previousActiveLayerId === null ? null : validActiveLayerId(layers, previousActiveLayerId),
-          },
-        });
-      },
-      redo: () => {
-        const currentDoc = get().doc;
-        const nextLayers = [...currentDoc.layers];
-        const nextIndex = Math.min(insertAt, nextLayers.length);
-        nextLayers.splice(nextIndex, 0, layer);
-        set({ doc: { ...currentDoc, layers: nextLayers, activeLayerId: layer.id } });
-      },
-    });
-    set({ canUndo: history.canUndo(), canRedo: history.canRedo() });
+    insertLayer(get, set, 'ベクターレイヤー作成', layer, owner);
   },
   updateActiveShapeLayer: (patch) => {
     const { doc } = get();
     const layer = activeLayer(doc);
     if (!layer?.pixels || !layer.shapeData) return;
 
-    const beforePixels = layer.pixels.slice();
-    const beforeShapeData = cloneShapeData(layer.shapeData);
     const shapeData = updateShapeData(layer.shapeData, patch);
+    if (!fitsShapeVertexBudget(shapeData, doc.height)) return;
     const pixels = rasterizeShape(shapeData, doc.width, doc.height);
-    if (shapeDataEquals(beforeShapeData, shapeData) && pixelsEqual(beforePixels, pixels)) return;
+    if (shapeOrVectorDataEquals(layer.shapeData, shapeData) && pixelsEqual(layer.pixels, pixels)) return;
 
-    const layers = doc.layers.map((item) => (
-      item.id === layer.id ? { ...item, shapeData, pixels } : item
-    ));
-    set({ doc: { ...doc, layers } });
-    get().commitEdit('シェイプ編集', layer.id, beforePixels, undefined, { shapeData: beforeShapeData });
+    recordLayerEdit(get, set, 'シェイプ編集', layer.id, layer, { shapeData, pixels });
   },
   updateActiveVectorLayer: (patch) => {
     const { doc } = get();
     const layer = activeLayer(doc);
     if (!layer?.pixels || !layer.vectorData) return;
 
-    const beforePixels = layer.pixels.slice();
-    const beforeVectorData = cloneVectorLayerData(layer.vectorData);
     const vectorData = updateVectorLayerData(layer.vectorData, patch);
     const pixels = rasterizeVectorLayer(vectorData, doc.width, doc.height);
-    if (vectorLayerDataEquals(beforeVectorData, vectorData) && pixelsEqual(beforePixels, pixels)) return;
+    if (shapeOrVectorDataEquals(layer.vectorData, vectorData) && pixelsEqual(layer.pixels, pixels)) return;
 
-    const layers = doc.layers.map((item) => (
-      item.id === layer.id ? { ...item, vectorData, pixels } : item
-    ));
-    set({ doc: { ...doc, layers } });
-    get().commitEdit('ベクター編集', layer.id, beforePixels, undefined, { vectorData: beforeVectorData });
+    recordLayerEdit(get, set, 'ベクター編集', layer.id, layer, { vectorData, pixels });
   },
   outlineActiveVectorLayer: (opts) => {
     const { doc } = get();
     const layer = activeLayer(doc);
     if (!layer?.pixels || !layer.vectorData) return;
 
-    const beforePixels = layer.pixels.slice();
-    const beforeVectorData = cloneVectorLayerData(layer.vectorData);
     const vectorData = outlineVectorData(layer.vectorData, opts);
     const pixels = rasterizeVectorLayer(vectorData, doc.width, doc.height);
-    if (vectorLayerDataEquals(beforeVectorData, vectorData) && pixelsEqual(beforePixels, pixels)) return;
+    if (shapeOrVectorDataEquals(layer.vectorData, vectorData) && pixelsEqual(layer.pixels, pixels)) return;
 
-    const layers = doc.layers.map((item) => (
-      item.id === layer.id ? { ...item, vectorData, pixels } : item
-    ));
-    set({ doc: { ...doc, layers } });
-    get().commitEdit('アウトライン化', layer.id, beforePixels, undefined, { vectorData: beforeVectorData });
+    recordLayerEdit(get, set, 'アウトライン化', layer.id, layer, { vectorData, pixels });
   },
   transformActiveVectorLayer: (op) => {
     const { doc } = get();
     const layer = activeLayer(doc);
     if (!layer?.pixels || !layer.vectorData) return;
 
-    const beforePixels = layer.pixels.slice();
-    const beforeVectorData = cloneVectorLayerData(layer.vectorData);
     let vectorData: VectorLayerData;
     let label: string;
     if (op.kind === 'rotate') {
@@ -2595,13 +2916,9 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
       label = 'ベクター鏡映';
     }
     const pixels = rasterizeVectorLayer(vectorData, doc.width, doc.height);
-    if (vectorLayerDataEquals(beforeVectorData, vectorData) && pixelsEqual(beforePixels, pixels)) return;
+    if (shapeOrVectorDataEquals(layer.vectorData, vectorData) && pixelsEqual(layer.pixels, pixels)) return;
 
-    const layers = doc.layers.map((item) => (
-      item.id === layer.id ? { ...item, vectorData, pixels } : item
-    ));
-    set({ doc: { ...doc, layers } });
-    get().commitEdit(label, layer.id, beforePixels, undefined, { vectorData: beforeVectorData });
+    recordLayerEdit(get, set, label, layer.id, layer, { vectorData, pixels });
   },
   vectorPointsAlong: (spacing, offset) => {
     const { doc } = get();
@@ -2692,12 +3009,12 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
   },
 
   addLayer: () => {
-    const { doc } = get();
-    const layer = createRasterLayer(doc.width, doc.height, `レイヤー ${doc.layers.length}`);
-    const idx = doc.activeLayerId ? layerIndex(doc, doc.activeLayerId) + 1 : doc.layers.length;
-    const layers = [...doc.layers];
-    layers.splice(idx, 0, layer);
-    set({ doc: { ...doc, layers, activeLayerId: layer.id }, rev: get().rev + 1 });
+    const state = get();
+    const { doc } = state;
+    const owner = frameOwner(state);
+    if (!owner) return;
+    const layer = createRasterLayer(doc.width, doc.height, 'レイヤー ' + doc.layers.length);
+    insertLayer(get, set, 'レイヤー作成', layer, owner);
   },
   addAdjustmentLayer: (type, opts) => {
     const { doc } = get();
@@ -2708,17 +3025,72 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
     set({ doc: { ...doc, layers, activeLayerId: layer.id }, rev: get().rev + 1 });
   },
   removeLayer: (id) => {
-    const { doc } = get();
-    if (doc.layers.length <= 1) return;
-    const layers = doc.layers.filter((l) => l.id !== id);
-    const activeLayerId = doc.activeLayerId === id ? layers[layers.length - 1].id : doc.activeLayerId;
-    set({ doc: { ...doc, layers, activeLayerId }, rev: get().rev + 1 });
+    const state = get();
+    const { doc } = state;
+    const owner = frameOwner(state);
+    const index = layerIndex(doc, id);
+    if (!owner || index < 0 || doc.layers.length <= 1) return;
+    let snapshot = doc.layers[index];
+    const beforeId = doc.layers[index - 1]?.id;
+    const afterId = doc.layers[index + 1]?.id;
+    const wasActive = doc.activeLayerId === id;
+    const fallbackId = (doc.layers[doc.layers.length - 1].id === id
+      ? doc.layers[doc.layers.length - 2] : doc.layers[doc.layers.length - 1]).id;
+
+    const apply = (undo: boolean) => prepareOwnedFrame(get, set, owner, (layers, currentDoc, active) => {
+      const currentIndex = uniqueOwnerIndex(layers, id);
+      if (currentIndex === -2) return HISTORY_CONFLICT;
+      if (undo) {
+        if (currentIndex >= 0) return layerContentEquals(layers[currentIndex], snapshot) ? null : HISTORY_CONFLICT;
+        const anchor = layers.findIndex((layer) => layer.id === beforeId);
+        const successor = layers.findIndex((layer) => layer.id === afterId);
+        const restored = [...layers];
+        const insertAt = anchor >= 0 ? anchor + 1 : successor >= 0 ? successor : Math.min(index, layers.length);
+        restored.splice(insertAt, 0, cloneLayerSnapshot(snapshot));
+        const activeLayerId = active && wasActive && currentDoc.activeLayerId === fallbackId ? id : undefined;
+        return { layers: restored, activeLayerId };
+      }
+      if (currentIndex < 0 || layers.length <= 1) return HISTORY_CONFLICT;
+      const remaining = layers.filter((_, i) => i !== currentIndex);
+      const activeLayerId = active && currentDoc.activeLayerId === id ? remaining[remaining.length - 1].id : undefined;
+      return {
+        layers: remaining,
+        activeLayerId,
+        stage: saveRemovedLayer(snapshot, layers[currentIndex], (saved) => { snapshot = saved; }),
+      };
+    });
+
+    publishLayerChange(owner, 'レイヤー削除', apply);
   },
   selectLayer: (id) => set({ doc: { ...get().doc, activeLayerId: id } }),
   setLayerProps: (id, patch) => {
-    const { doc } = get();
-    const layers = doc.layers.map((l) => (l.id === id ? { ...l, ...patch } : l));
-    set({ doc: { ...doc, layers }, rev: get().rev + 1 });
+    // History addresses a layer by its ID for the life of its frame.
+    if ('id' in patch && patch.id !== id) return;
+    const state = get();
+    const { doc } = state;
+    const layer = findLayer(doc, id);
+    // Tagged masks in a live property patch are previews, never mask writes.
+    if (patch.mask && maskViews.has(patch.mask)) patch = { ...patch, mask: layer?.mask };
+    const owner = frameOwner(state);
+    const name = patch.name;
+    if (!owner || !layer || name === undefined || name === layer.name) {
+      set({ doc: withLayerPatch(doc, layer, patch), rev: state.rev + 1 });
+      return;
+    }
+
+    const previousName = layer.name;
+    const publication = replaceOwnedLayer(get, set, owner, id, (target) => ({ ...target, ...patch }));
+    if (typeof publication !== 'object') return;
+    const apply = (expected: string, nextName: string) => replaceOwnedLayer(
+      get, set, owner, id,
+      (target) => target.name === expected ? { ...target, name: nextName } : undefined,
+    );
+    owner.pageHistory.push({
+      label: 'レイヤー名変更',
+      ownerFrame: owner.frameId,
+      undo: () => apply(name, previousName),
+      redo: () => apply(previousName, name),
+    }, publication);
   },
   moveLayer: (id, dir) => {
     const { doc } = get();
@@ -2731,8 +3103,8 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
   },
   flipActiveLayer: (axis) => {
     const { doc } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.kind !== 'raster' || layer.locked) return;
+    const layer = editableRasterLayer(doc);
+    if (!layer) return;
 
     const before = layer.pixels.slice();
     const next = axis === 'h'
@@ -2743,8 +3115,8 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
   },
   rotateActiveLayer: (dir) => {
     const { doc } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.kind !== 'raster' || layer.locked) return;
+    const layer = editableRasterLayer(doc);
+    if (!layer) return;
 
     const before = layer.pixels.slice();
     const next = dir === '180'
@@ -2766,11 +3138,7 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
     const bounds = selectionBounds(doc.selection);
     if (!bounds || !isValidPageSize(bounds.w, bounds.h)) return;
 
-    changeDocumentDimensions(
-      get, set, '選択範囲でクロップ',
-      (page) => cropDocument(page, bounds),
-      (page) => cropDocument(page, { x: -bounds.x, y: -bounds.y, w: doc.width, h: doc.height }),
-    );
+    changeDocumentDimensions(get, set, '選択範囲でクロップ', bounds.w, bounds.h, -bounds.x, -bounds.y);
   },
   resizeCanvasTo: (w, h, anchor) => {
     const { doc } = get();
@@ -2780,16 +3148,12 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
 
     const x = anchor === 'center' ? Math.floor((width - doc.width) / 2) : 0;
     const y = anchor === 'center' ? Math.floor((height - doc.height) / 2) : 0;
-    changeDocumentDimensions(
-      get, set, 'キャンバスサイズ変更',
-      (page) => resizeCanvas(page, { w: width, h: height, anchor }),
-      (page) => cropDocument(page, { x, y, w: doc.width, h: doc.height }),
-    );
+    changeDocumentDimensions(get, set, 'キャンバスサイズ変更', width, height, x, y);
   },
   alignActiveLayer: (mode) => {
     const { doc } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.kind !== 'raster' || layer.locked) return;
+    const layer = editableRasterLayer(doc);
+    if (!layer) return;
 
     const bounds = opaqueBounds(layer.pixels, doc.width, doc.height);
     if (!bounds) return;
@@ -2801,48 +3165,8 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
     layer.pixels.set(translatePixels(layer.pixels, doc.width, doc.height, offset.dx, offset.dy));
     get().commitEdit('レイヤー整列', layer.id, before);
   },
-  applyPerspective: (dst) => {
-    const { doc } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.kind !== 'raster' || layer.locked) return;
-
-    const before = layer.pixels.slice();
-    const next = perspectiveWarp(layer.pixels, doc.width, doc.height, dst);
-    if (next.length !== before.length) return;
-
-    const layerId = layer.id;
-    const layers = doc.layers.map((item) => (
-      item.id === layerId ? { ...item, pixels: next } : item
-    ));
-    set({ doc: { ...doc, layers } });
-
-    if (!pixelsEqual(before, next)) {
-      get().commitEdit('パース変形', layerId, before);
-    } else {
-      set({ rev: get().rev + 1 });
-    }
-  },
-  applyMeshWarp: (grid) => {
-    const { doc } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.kind !== 'raster' || layer.locked) return;
-
-    const before = layer.pixels.slice();
-    const next = meshWarp(layer.pixels, doc.width, doc.height, grid);
-    if (next.length !== before.length) return;
-
-    const layerId = layer.id;
-    const layers = doc.layers.map((item) => (
-      item.id === layerId ? { ...item, pixels: next } : item
-    ));
-    set({ doc: { ...doc, layers } });
-
-    if (!pixelsEqual(before, next)) {
-      get().commitEdit('メッシュワープ', layerId, before);
-    } else {
-      set({ rev: get().rev + 1 });
-    }
-  },
+  applyPerspective: (dst) => warpActiveRaster(get, set, 'パース変形', perspectiveWarp, dst),
+  applyMeshWarp: (grid) => warpActiveRaster(get, set, 'メッシュワープ', meshWarp, grid),
   mergeDown: (id) => {
     const { doc } = get();
     const i = layerIndex(doc, id);
@@ -2850,7 +3174,7 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
     const top = doc.layers[i];
     const bottom = doc.layers[i - 1];
     if (!top.pixels || !bottom.pixels) return;
-    compositeLayerPixelsIntoBottom(bottom.pixels, top);
+    blendBuffer(bottom.pixels, top.pixels, top.opacity, top.blendMode, top.mask);
     const layers = doc.layers.filter((l) => l.id !== id);
     set({ doc: { ...doc, layers, activeLayerId: bottom.id }, rev: get().rev + 1 });
   },
@@ -2859,15 +3183,25 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
     const layer = findLayer(doc, id);
     if (!layer) return;
     const mask = createLayerMask(doc.width, doc.height, 255);
-    const layers = doc.layers.map((l) => (l.id === id ? { ...l, mask } : l));
-    set({ doc: { ...doc, layers }, rev: get().rev + 1 });
+    if (pixelsEqual(layer.mask, mask)) return;
+    set({ doc: withLayerPatch(doc, layer, { mask }), rev: get().rev + 1 });
   },
   removeLayerMask: (id) => {
-    const { doc } = get();
+    const state = get();
+    const { doc } = state;
     const layer = findLayer(doc, id);
-    if (!layer?.mask) return;
-    const layers = doc.layers.map((l) => (l.id === id ? { ...l, mask: undefined } : l));
-    set({ doc: { ...doc, layers }, rev: get().rev + 1 });
+    const mask = layer?.mask;
+    if (!mask) return;
+    set({ doc: withLayerPatch(doc, layer, { mask: undefined }), rev: state.rev + 1 }, undefined, {
+      commit: () => {
+        const owners = history.maskOwners;
+        const owner = owners[maskOwner(state, doc, id)];
+        if (owner) {
+          owner.deleted = true;
+          delete owners[owner.key];
+        }
+      },
+    });
   },
   setMaskEditMode: (on) => set({ maskEditMode: on }),
   addGroup: () => {
@@ -2897,8 +3231,8 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
   },
   applyLayerEffect: (kind, opts) => {
     const { doc, primary } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.kind !== 'raster' || layer.locked) return;
+    const layer = editableRasterLayer(doc);
+    if (!layer) return;
 
     const before = layer.pixels.slice();
     let next: Uint8ClampedArray;
@@ -2958,31 +3292,20 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
 
     if (!pixelsEqual(before, next)) {
       const layerId = layer.id;
-      const layers = doc.layers.map((item) => (
-        item.id === layerId ? { ...item, pixels: next } : item
-      ));
-      set({ doc: { ...doc, layers } });
+      set({ doc: withLayerPatch(doc, layer, { pixels: next }) });
       get().commitEdit('レイヤー効果', layerId, before);
     }
   },
   applyFilter: (name, opts) => {
     const { doc } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.kind !== 'raster' || layer.locked) return;
+    const layer = editableRasterLayer(doc);
+    if (!layer) return;
 
     const before = layer.pixels.slice();
     const selectionMask = doc.selection?.mask ?? null;
 
     switch (name) {
-      case 'blur': {
-        const filterOpts = opts as FilterOptionMap['blur'] | undefined;
-        gaussianBlur(layer.pixels, doc.width, doc.height, {
-          radius: 4,
-          ...filterOpts,
-          mask: selectionMask,
-        });
-        break;
-      }
+      case 'blur':
       case 'gaussian': {
         const filterOpts = opts as FilterOptionMap['gaussian'] | undefined;
         gaussianBlur(layer.pixels, doc.width, doc.height, {
@@ -3315,8 +3638,8 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
   applyLut: () => {
     const { doc, currentLut } = get();
     if (!currentLut) return;
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.kind !== 'raster' || layer.locked) return;
+    const layer = editableRasterLayer(doc);
+    if (!layer) return;
 
     const before = layer.pixels.slice();
     applyLutToBuffer(layer.pixels, doc.width, doc.height, currentLut);
@@ -3334,8 +3657,8 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
 
   fillWithGradient: (spec) => {
     const { doc } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.kind !== 'raster' || layer.locked) return;
+    const layer = editableRasterLayer(doc);
+    if (!layer) return;
 
     const before = layer.pixels.slice();
     const defaultSpec: GradientSpec = {
@@ -3363,8 +3686,8 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
   },
   fillWithNoise: (opts) => {
     const { doc } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.kind !== 'raster' || layer.locked) return;
+    const layer = editableRasterLayer(doc);
+    if (!layer) return;
 
     const before = layer.pixels.slice();
     const next = noiseToGrayscale(generateNoiseField({
@@ -3381,8 +3704,8 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
   },
   fillWithCellular: (opts) => {
     const { doc } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.kind !== 'raster' || layer.locked) return;
+    const layer = editableRasterLayer(doc);
+    if (!layer) return;
 
     const before = layer.pixels.slice();
     const next = worleyToGrayscale(worleyField({
@@ -3399,8 +3722,8 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
   },
   applyKaleidoscope: (opts) => {
     const { doc } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.kind !== 'raster' || layer.locked) return;
+    const layer = editableRasterLayer(doc);
+    if (!layer) return;
 
     const before = layer.pixels.slice();
     const next = kaleidoscope(layer.pixels, doc.width, doc.height, { segments: 6, ...opts });
@@ -3409,76 +3732,21 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
   },
 
   undo: () => {
-    history.undo();
-    set({ rev: get().rev + 1, canUndo: history.canUndo(), canRedo: history.canRedo() });
+    const state = get();
+    const frameId = focusedFrameId(state.timeline);
+    if (!strokeBlocksEdits(state) && frameId !== undefined) {
+      const result = history.undo(frameId);
+      if (typeof result === 'string') return result;
+    }
   },
   redo: () => {
-    history.redo();
-    set({ rev: get().rev + 1, canUndo: history.canUndo(), canRedo: history.canRedo() });
+    if (!strokeBlocksEdits(get())) {
+      const result = history.redo();
+      if (typeof result === 'string') return result;
+    }
   },
   commitEdit: (label, layerId, before, beforeTextData, beforeData) => {
-    const afterLayer = findLayer(get().doc, layerId);
-    const after = afterLayer?.pixels?.slice();
-    if (!after) return;
-    const afterTextData = beforeTextData && afterLayer?.textData ? cloneTextLayerData(afterLayer.textData) : undefined;
-    const beforeShapeData = beforeData?.shapeData;
-    const afterShapeData = beforeShapeData && afterLayer?.shapeData ? cloneShapeData(afterLayer.shapeData) : undefined;
-    const beforeVectorData = beforeData?.vectorData;
-    const afterVectorData = beforeVectorData && afterLayer?.vectorData ? cloneVectorLayerData(afterLayer.vectorData) : undefined;
-    if (beforeTextData && afterTextData && !beforeShapeData && !beforeVectorData) {
-      history.push({
-        label,
-        undo: () => {
-          const currentDoc = get().doc;
-          const layers = currentDoc.layers.map((item) => (
-            item.id === layerId ? { ...item, pixels: before.slice(), textData: cloneTextLayerData(beforeTextData) } : item
-          ));
-          set({ doc: { ...currentDoc, layers } });
-        },
-        redo: () => {
-          const currentDoc = get().doc;
-          const layers = currentDoc.layers.map((item) => (
-            item.id === layerId ? { ...item, pixels: after.slice(), textData: cloneTextLayerData(afterTextData) } : item
-          ));
-          set({ doc: { ...currentDoc, layers } });
-        },
-      });
-    } else if (
-      (beforeTextData && afterTextData)
-      || (beforeShapeData && afterShapeData)
-      || (beforeVectorData && afterVectorData)
-    ) {
-      history.push({
-        label,
-        undo: () => {
-          const currentDoc = get().doc;
-          const layers = currentDoc.layers.map((item) => {
-            if (item.id !== layerId) return item;
-            const nextLayer = { ...item, pixels: before.slice() };
-            if (beforeTextData && afterTextData) nextLayer.textData = cloneTextLayerData(beforeTextData);
-            if (beforeShapeData && afterShapeData) nextLayer.shapeData = cloneShapeData(beforeShapeData);
-            if (beforeVectorData && afterVectorData) nextLayer.vectorData = cloneVectorLayerData(beforeVectorData);
-            return nextLayer;
-          });
-          set({ doc: { ...currentDoc, layers } });
-        },
-        redo: () => {
-          const currentDoc = get().doc;
-          const layers = currentDoc.layers.map((item) => {
-            if (item.id !== layerId) return item;
-            const nextLayer = { ...item, pixels: after.slice() };
-            if (beforeTextData && afterTextData) nextLayer.textData = cloneTextLayerData(afterTextData);
-            if (beforeShapeData && afterShapeData) nextLayer.shapeData = cloneShapeData(afterShapeData);
-            if (beforeVectorData && afterVectorData) nextLayer.vectorData = cloneVectorLayerData(afterVectorData);
-            return nextLayer;
-          });
-          set({ doc: { ...currentDoc, layers } });
-        },
-      });
-    } else {
-      history.push(pixelSnapshotCommand(label, () => findLayer(get().doc, layerId)?.pixels, before, after));
-    }
-    set({ rev: get().rev + 1, canUndo: history.canUndo(), canRedo: history.canRedo() });
+    recordLayerEdit(get, set, label, layerId, { ...beforeData, pixels: before, textData: beforeTextData });
   },
   bump: () => set({ rev: get().rev + 1 }),
 });
@@ -3486,5 +3754,5 @@ const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppSt
 export const useStore = create<AppState>((baseSet, get, api) => {
   const set = setActiveDocument(baseSet);
   api.setState = set;
-  return createAppState(set, get);
+  return createAppState(set, () => committedMaskState(get()));
 });

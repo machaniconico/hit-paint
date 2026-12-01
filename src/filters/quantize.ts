@@ -1,4 +1,5 @@
 import type { RGBA } from '../types';
+import { clampByte as clamp255 } from './pixel-utils';
 
 interface QuantColor {
   r: number;
@@ -22,12 +23,6 @@ interface BucketStats {
 interface ColorBucket {
   colors: QuantColor[];
   stats: BucketStats;
-}
-
-function clamp255(value: number): number {
-  if (value <= 0) return 0;
-  if (value >= 255) return 255;
-  return Math.round(value);
 }
 
 function normalizeMaxColors(maxColors: number): number {

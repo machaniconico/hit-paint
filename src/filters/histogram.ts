@@ -1,3 +1,9 @@
+import {
+  blendChannel,
+  byteLuma as luma,
+  maskCoverage,
+} from './pixel-utils';
+
 export interface Histogram {
   r: number[];
   g: number[];
@@ -14,12 +20,6 @@ function createBins(): number[] {
   return Array.from({ length: 256 }, () => 0);
 }
 
-function clamp255(value: number): number {
-  if (value <= 0) return 0;
-  if (value >= 255) return 255;
-  return Math.round(value);
-}
-
 function clampClipPercent(value: number | undefined): number {
   if (value === undefined || Number.isNaN(value)) return 0.5;
   if (value <= 0) return 0;
@@ -29,20 +29,6 @@ function clampClipPercent(value: number | undefined): number {
 
 function pixelCount(pixels: Uint8ClampedArray, width: number, height: number): number {
   return Math.max(0, Math.min(width * height, Math.floor(pixels.length / 4)));
-}
-
-function luma(r: number, g: number, b: number): number {
-  return clamp255(0.299 * r + 0.587 * g + 0.114 * b);
-}
-
-function maskCoverage(mask: Uint8ClampedArray | null | undefined, pixel: number): number {
-  return mask ? (mask[pixel] ?? 0) / 255 : 1;
-}
-
-function blendChannel(original: number, adjusted: number, coverage: number): number {
-  if (coverage <= 0) return original;
-  if (coverage >= 1) return clamp255(adjusted);
-  return clamp255(original + (adjusted - original) * coverage);
 }
 
 function stretch(value: number, min: number, max: number): number {

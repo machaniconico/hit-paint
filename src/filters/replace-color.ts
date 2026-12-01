@@ -1,4 +1,9 @@
 import type { RGBA } from '../types';
+import {
+  blendChannel,
+  clampRange,
+  maskCoverageUnchecked as maskCoverage,
+} from './pixel-utils';
 
 type Mask = Uint8ClampedArray | null | undefined;
 
@@ -7,18 +12,6 @@ export interface ReplaceColorOptions {
   to: RGBA;
   tolerance: number;
   fuzziness?: number;
-}
-
-function clamp255(value: number): number {
-  if (value <= 0) return 0;
-  if (value >= 255) return 255;
-  return Math.round(value);
-}
-
-function clampRange(value: number): number {
-  if (!Number.isFinite(value) || value <= 0) return 0;
-  if (value >= 255) return 255;
-  return value;
 }
 
 function colorDistance(r: number, g: number, b: number, from: RGBA): number {
@@ -33,16 +26,6 @@ function replacementCoverage(distance: number, tolerance: number, fuzziness: num
   if (distance <= tolerance) return 1;
   if (fuzziness <= 0 || distance >= tolerance + fuzziness) return 0;
   return 1 - (distance - tolerance) / fuzziness;
-}
-
-function maskCoverage(mask: Mask, pixelIndex: number): number {
-  return mask ? mask[pixelIndex] / 255 : 1;
-}
-
-function blendChannel(original: number, replacement: number, coverage: number): number {
-  if (coverage <= 0) return original;
-  if (coverage >= 1) return clamp255(replacement);
-  return clamp255(original + (replacement - original) * coverage);
 }
 
 export function replaceColor(

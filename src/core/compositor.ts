@@ -236,6 +236,18 @@ function compositeBuffer(
     return;
   }
 
+  blendBuffer(out, src, opacity, blendMode, mask, clipMask);
+}
+
+// Merge uses the same arithmetic as the general compositor.
+export function blendBuffer(
+  out: Uint8ClampedArray,
+  src: Uint8ClampedArray,
+  opacity: number,
+  blendMode: BlendMode,
+  mask?: Uint8ClampedArray,
+  clipMask?: Uint8ClampedArray | null,
+): void {
   const blend = BLENDS[blendMode] ?? BLENDS.normal;
   for (let i = 0, p = 0; i < src.length; i += 4, p++) {
     let sa = (src[i + 3] / 255) * opacity;

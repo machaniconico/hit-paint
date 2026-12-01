@@ -1,4 +1,12 @@
 import type { PaintDocument, Layer } from '../types';
+import { fitsShapeVertexBudget, Smax } from '../vector/shape';
+
+export interface ShapeSideRepair {
+  pageId: string;
+  layerId: string;
+  originalSides: number;
+  repairedSides: number;
+}
 
 export interface ProjectJSON {
   version: number;
@@ -253,7 +261,25 @@ export function decodeProjectValue(value: unknown): PaintDocument {
   return validateProject(fromJSONValue(value));
 }
 
-export function deserializeProject(json: string): PaintDocument {
+/** Migrate a decoded v1 page in place without changing its raster caches. */
+export function repairLegacyShapeSides(page: PaintDocument): ShapeSideRepair[] {
+  const repairs: ShapeSideRepair[] = [];
+  for (const layer of page.layers) {
+    const shape = layer.shapeData;
+    if (!shape || (shape.shape !== 'polygon' && shape.shape !== 'star')) continue;
+
+    const originalSides = shape.sides;
+    const repairedSides = Smax(page.height, shape.shape === 'star');
+    if (originalSides !== undefined && Number.isFinite(originalSides) && Math.floor(originalSides) > repairedSides) {
+      shape.sides = repairedSides;
+      repairs.push({ pageId: page.id, layerId: layer.id, originalSides, repairedSides });
+    }
+    if (!fitsShapeVertexBudget(shape, page.height)) fail('Invalid project: invalid shape sides for the page');
+  }
+  return repairs;
+}
+
+export function deserializeProject(json: string, onRepair?: (repair: ShapeSideRepair) => void): PaintDocument {
   let parsed: unknown;
   try {
     parsed = JSON.parse(json);
@@ -261,5 +287,8 @@ export function deserializeProject(json: string): PaintDocument {
     throw new Error('Invalid project JSON');
   }
 
-  return decodeProjectValue(parsed);
+  const page = decodeProjectValue(parsed);
+  const repairs = repairLegacyShapeSides(page);
+  if (onRepair) repairs.forEach(onRepair);
+  return page;
 }

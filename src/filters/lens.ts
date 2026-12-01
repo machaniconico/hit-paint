@@ -1,3 +1,9 @@
+import {
+  blendChannel,
+  maskCoverage,
+  rgbaIndex,
+} from './pixel-utils';
+
 export interface LensDistortOptions {
   amount: number;
   cx?: number;
@@ -6,30 +12,10 @@ export interface LensDistortOptions {
 
 type Mask = Uint8ClampedArray | null | undefined;
 
-function clamp255(value: number): number {
-  if (value <= 0) return 0;
-  if (value >= 255) return 255;
-  return Math.round(value);
-}
-
 function clamp(value: number, min: number, max: number): number {
   if (value <= min) return min;
   if (value >= max) return max;
   return value;
-}
-
-function rgbaIndex(x: number, y: number, width: number): number {
-  return (y * width + x) * 4;
-}
-
-function maskCoverage(mask: Mask, pixel: number): number {
-  return mask ? (mask[pixel] ?? 0) / 255 : 1;
-}
-
-function blendChannel(original: number, filtered: number, coverage: number): number {
-  if (coverage <= 0) return original;
-  if (coverage >= 1) return clamp255(filtered);
-  return clamp255(original + (filtered - original) * coverage);
 }
 
 function sampleBilinear(source: Uint8ClampedArray, width: number, height: number, x: number, y: number, channel: number): number {

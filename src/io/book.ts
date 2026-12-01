@@ -1,8 +1,8 @@
 import { uid } from '../core/document';
 import { BLEND_MODES } from '../types';
 import type { Layer, PaintBook, PaintDocument } from '../types';
-import type { ShapeData } from '../vector/shape';
-import { decodeProjectValue, encodeProjectValue } from './project';
+import { fitsShapeVertexBudget } from '../vector/shape';
+import { decodeProjectValue, encodeProjectValue, repairLegacyShapeSides, type ShapeSideRepair } from './project';
 
 // Chromium CanvasRenderingContextHost::IsValidImageSize bounds.
 const MAX_CANVAS_DIMENSION = 65535;
@@ -58,19 +58,6 @@ function validPathPoints(value: unknown): boolean {
 
 function validPath(value: unknown): boolean {
   return isRecord(value) && typeof value.closed === 'boolean' && validPathPoints(value.points);
-}
-
-function validateShapeWork(data: ShapeData, canvasHeight: number): void {
-  if ((data.shape !== 'polygon' && data.shape !== 'star') || data.sides === undefined) return;
-
-  // The path builder emits one vertex per side, or two per star point.
-  // Polygon fill visits every edge per scanline. Bound vertex storage and
-  // bound those edge checks by the maximum canvas pixel count.
-  const sides = Math.floor(data.sides);
-  const vertices = Math.max(3, sides) * (data.shape === 'star' ? 2 : 1);
-  if (!Number.isSafeInteger(sides) || vertices > MAX_CANVAS_DIMENSION || vertices * canvasHeight > MAX_CANVAS_AREA) {
-    throw new Error('Invalid book: too many shape vertices for the page');
-  }
 }
 
 function validateEditableLayer(layer: Layer): void {
@@ -139,7 +126,7 @@ function validateGroupGraph(layers: Layer[]): void {
   if (queue.length !== groupChildren.size) throw new Error('Invalid book: cyclic layer groups');
 }
 
-function validatePage(page: PaintDocument, mode: 'v2' | 'legacy-compatible'): void {
+function validatePage(page: PaintDocument, mode: 'v1' | 'v2' | 'serialize'): void {
   if (!isId(page.id) || typeof page.name !== 'string') throw new Error('Invalid book: missing page ID or name');
   if (!isValidPageSize(page.width, page.height) || !Number.isFinite(page.dpi) || page.dpi <= 0) {
     throw new Error('Invalid book: invalid page dimensions');
@@ -169,7 +156,9 @@ function validatePage(page: PaintDocument, mode: 'v2' | 'legacy-compatible'): vo
       throw new Error('Invalid book: incorrect layer mask length');
     }
     validateEditableLayer(layer);
-    if (layer.shapeData) validateShapeWork(layer.shapeData, page.height);
+    if (mode !== 'v1' && layer.shapeData && !fitsShapeVertexBudget(layer.shapeData, page.height)) {
+      throw new Error('Invalid book: too many shape vertices for the page');
+    }
   }
   validateGroupGraph(page.layers);
   if (page.activeLayerId !== null && (
@@ -213,7 +202,7 @@ export function serializePaintBook(book: PaintBook): string {
   }
   validatePageIds(book.pages, book.activePageId);
   const pages = book.pages.map((page) => {
-    validatePage(page, 'legacy-compatible');
+    validatePage(page, 'serialize');
     return encodeProjectValue(withLegacyDefaults(page));
   });
   return JSON.stringify({
@@ -225,7 +214,7 @@ export function serializePaintBook(book: PaintBook): string {
   });
 }
 
-export function deserializePaintBook(json: string): PaintBook {
+export function deserializePaintBook(json: string, onRepair?: (repair: ShapeSideRepair) => void): PaintBook {
   let value: unknown;
   try {
     value = JSON.parse(json);
@@ -238,8 +227,11 @@ export function deserializePaintBook(json: string): PaintBook {
   const { version, id, name, pages, activePageId } = value as Record<string, unknown>;
   if (version === 1) {
     const page = decodeProjectValue(value);
-    validatePage(page, 'legacy-compatible');
-    return createPaintBook(withLegacyDefaults(page));
+    validatePage(page, 'v1');
+    const repairs = repairLegacyShapeSides(page);
+    const book = createPaintBook(withLegacyDefaults(page));
+    if (onRepair) repairs.forEach(onRepair);
+    return book;
   }
   if (version !== 2) throw new Error('Unsupported book version');
   if (!isId(id) || typeof name !== 'string' || !isId(activePageId) || !Array.isArray(pages) || !pages.length) {

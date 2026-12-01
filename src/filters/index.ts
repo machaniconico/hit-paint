@@ -1,3 +1,11 @@
+import {
+  blendChannel,
+  clamp01,
+  clampByte as clamp255,
+  maskCoverageUnchecked as maskCoverage,
+  rgbaIndex,
+} from './pixel-utils';
+
 export interface GaussianBlurOptions {
   radius: number;
 }
@@ -34,30 +42,8 @@ export interface PosterizeOptions {
 
 type Mask = Uint8ClampedArray | null | undefined;
 
-function clamp255(value: number): number {
-  if (value <= 0) return 0;
-  if (value >= 255) return 255;
-  return Math.round(value);
-}
-
-function clamp01(value: number): number {
-  if (value <= 0) return 0;
-  if (value >= 1) return 1;
-  return value;
-}
-
 function wrapHue(value: number): number {
   return ((value % 360) + 360) % 360;
-}
-
-function maskCoverage(mask: Mask, pixelIndex: number): number {
-  return mask ? mask[pixelIndex] / 255 : 1;
-}
-
-function blendChannel(original: number, filtered: number, coverage: number): number {
-  if (coverage <= 0) return original;
-  if (coverage >= 1) return clamp255(filtered);
-  return clamp255(original + (filtered - original) * coverage);
 }
 
 function resolveNoOptionsMask(
@@ -82,10 +68,6 @@ function createGaussianKernel(radius: number): number[] {
   }
 
   return kernel.map((weight) => weight / sum);
-}
-
-function rgbaIndex(x: number, y: number, width: number): number {
-  return (y * width + x) * 4;
 }
 
 export function gaussianBlur(

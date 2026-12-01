@@ -161,8 +161,29 @@ function roundedRectMask(data: ShapeData, w: number, h: number): Uint8ClampedArr
   return mask;
 }
 
-function regularSides(data: ShapeData, fallback: number): number {
-  return Math.max(3, Math.floor(data.sides ?? fallback));
+// The fill rasterizer visits each edge on every canvas scanline.
+export function Vmax(canvasHeight: number): number {
+  return Math.min(65535, Math.floor(268435456 / canvasHeight));
+}
+
+export function Smax(canvasHeight: number, isStar: boolean): number {
+  return Math.floor(Vmax(canvasHeight) / (isStar ? 2 : 1));
+}
+
+function regularSides(data: Pick<ShapeData, 'shape' | 'sides'>): number {
+  return Math.max(3, Math.floor(data.sides ?? (data.shape === 'star' ? 5 : 3)));
+}
+
+export function shapeVertexCount(data: Pick<ShapeData, 'shape' | 'sides'>): number | null {
+  if (data.sides !== undefined && !Number.isFinite(data.sides)) return NaN;
+  if (data.shape !== 'polygon' && data.shape !== 'star') return null;
+  if (data.sides !== undefined && !Number.isSafeInteger(Math.floor(data.sides))) return NaN;
+  return regularSides(data) * (data.shape === 'star' ? 2 : 1);
+}
+
+export function fitsShapeVertexBudget(data: Pick<ShapeData, 'shape' | 'sides'>, canvasHeight: number): boolean {
+  const vertices = shapeVertexCount(data);
+  return vertices === null || vertices <= Vmax(canvasHeight);
 }
 
 function regularPath(data: ShapeData, sides: number): VectorPath {
@@ -272,9 +293,9 @@ function shapePath(data: ShapeData): VectorPath {
     case 'ellipse':
       return ellipsePath(data);
     case 'polygon':
-      return regularPath(data, regularSides(data, 3));
+      return regularPath(data, regularSides(data));
     case 'star':
-      return starPath(data, regularSides(data, 5));
+      return starPath(data, regularSides(data));
     case 'line':
       return {
         closed: false,
@@ -296,9 +317,9 @@ function shapeCoverage(data: ShapeData, w: number, h: number): Uint8ClampedArray
     case 'ellipse':
       return ellipseMask(data, w, h);
     case 'polygon':
-      return rasterizeFill(regularPath(data, regularSides(data, 3)), w, h);
+      return rasterizeFill(regularPath(data, regularSides(data)), w, h);
     case 'star':
-      return rasterizeFill(starPath(data, regularSides(data, 5)), w, h);
+      return rasterizeFill(starPath(data, regularSides(data)), w, h);
     case 'line':
       return new Uint8ClampedArray(w * h);
     case 'rect':
@@ -364,6 +385,9 @@ export function rasterizeShape(
 ): Uint8ClampedArray {
   const canvasWidth = Math.max(0, Math.floor(w));
   const canvasHeight = Math.max(0, Math.floor(h));
+  if (canvasWidth > 0 && canvasHeight > 0 && !fitsShapeVertexBudget(data, canvasHeight)) {
+    throw new Error('Too many shape vertices for the page or invalid shape sides');
+  }
   const pixels = emptyPixels(canvasWidth, canvasHeight);
 
   if (canvasWidth <= 0 || canvasHeight <= 0 || data.width <= 0 || data.height <= 0) {

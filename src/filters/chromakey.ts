@@ -1,6 +1,10 @@
 import type { RGBA } from '../types';
-
-type Mask = Uint8ClampedArray | null | undefined;
+import {
+  blendFiniteChannel as blendChannel,
+  clampFiniteByte as clamp255,
+  clampRange,
+  maskCoverage,
+} from './pixel-utils';
 
 export interface ChromaKeyOptions {
   key: RGBA;
@@ -9,34 +13,12 @@ export interface ChromaKeyOptions {
   mask?: Uint8ClampedArray | null;
 }
 
-function clamp255(value: number): number {
-  if (!Number.isFinite(value) || value <= 0) return 0;
-  if (value >= 255) return 255;
-  return Math.round(value);
-}
-
-function clampRange(value: number): number {
-  if (!Number.isFinite(value) || value <= 0) return 0;
-  if (value >= 255) return 255;
-  return value;
-}
-
 function colorDistance(r: number, g: number, b: number, key: RGBA): number {
   return Math.max(
     Math.abs(r - key.r),
     Math.abs(g - key.g),
     Math.abs(b - key.b),
   );
-}
-
-function maskCoverage(mask: Mask, pixelIndex: number): number {
-  return mask ? (mask[pixelIndex] ?? 0) / 255 : 1;
-}
-
-function blendChannel(original: number, filtered: number, coverage: number): number {
-  if (coverage <= 0) return original;
-  if (coverage >= 1) return clamp255(filtered);
-  return clamp255(original + (filtered - original) * coverage);
 }
 
 function keyedAlpha(originalAlpha: number, distance: number, tolerance: number, softness: number): number {

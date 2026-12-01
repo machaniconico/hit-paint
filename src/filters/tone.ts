@@ -1,25 +1,12 @@
-function clamp255(value: number): number {
-  if (value <= 0) return 0;
-  if (value >= 255) return 255;
-  return Math.round(value);
-}
+import {
+  blendChannel,
+  byteLuma as luma,
+  clampByte as clamp255,
+  maskCoverage,
+} from './pixel-utils';
 
 function pixelCount(px: Uint8ClampedArray, w: number, h: number): number {
   return Math.max(0, Math.min(w * h, Math.floor(px.length / 4)));
-}
-
-function maskCoverage(mask: Uint8ClampedArray | null | undefined, pixel: number): number {
-  return mask ? (mask[pixel] ?? 0) / 255 : 1;
-}
-
-function luma(r: number, g: number, b: number): number {
-  return clamp255(0.299 * r + 0.587 * g + 0.114 * b);
-}
-
-function blendChannel(original: number, adjusted: number, coverage: number): number {
-  if (coverage <= 0) return original;
-  if (coverage >= 1) return clamp255(adjusted);
-  return clamp255(original + (adjusted - original) * coverage);
 }
 
 function buildEqualizeLut(
