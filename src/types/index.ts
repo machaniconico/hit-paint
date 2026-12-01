@@ -125,6 +125,14 @@ export interface PaintDocument {
   selection: Selection | null;
 }
 
+export interface PaintBook {
+  version: 2;
+  id: string;
+  name: string;
+  pages: PaintDocument[];
+  activePageId: string;
+}
+
 // ---------------------------------------------------------------------------
 // Brush engine
 // ---------------------------------------------------------------------------

@@ -31,13 +31,60 @@ body {
 .menubar .divider { width: 1px; align-self: stretch; background: var(--border); margin: 2px 4px; }
 .mini.wide { width: 100%; padding: 6px; margin-top: 6px; }
 
+.page-bar {
+  display: flex; align-items: center; gap: 8px; padding: 4px 12px;
+  background: var(--panel); border-bottom: 1px solid var(--border);
+}
+.page-book-name {
+  max-width: 10rem; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; font-size: 13px; font-weight: 600;
+}
+.page-tabs {
+  flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 4px;
+  list-style: none; margin: 0; padding: 3px; overflow-x: auto; scrollbar-width: thin;
+}
+.page-tabs li { flex: 0 0 auto; }
+.page-actions, .page-files { display: flex; flex: 0 0 auto; gap: 4px; }
+.page-files { border-left: 1px solid var(--border); padding-left: 8px; }
+.page-bar button, .page-file-input {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 28px;
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+  border-radius: 5px; padding: 3px 8px; cursor: pointer; font-size: 12px; white-space: nowrap;
+}
+.page-tabs button { max-width: 11rem; }
+.page-number { color: var(--accent); font-variant-numeric: tabular-nums; }
+.page-name { overflow: hidden; text-overflow: ellipsis; }
+.page-bar button[aria-current="page"] { border-color: var(--accent); background: #2f4055; }
+.page-bar button:not(:disabled):hover, .page-file-input:hover { border-color: var(--accent); }
+.page-bar button:disabled { opacity: 0.45; cursor: default; }
+.page-bar button:focus-visible, .page-file-input:has(input:focus-visible) {
+  outline: 2px solid var(--accent); outline-offset: 1px;
+}
+.page-file-input { position: relative; }
+.page-file-input input {
+  position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer;
+}
+.page-file-input input::file-selector-button { cursor: pointer; }
+
+@media (max-width: 740px) {
+  .page-bar { flex-wrap: wrap; gap: 4px 8px; }
+  .page-tabs { flex-basis: calc(100% - 11rem); }
+  .page-actions { flex: 0 1 auto; flex-wrap: wrap; }
+  .page-files { flex-wrap: wrap; }
+}
+@media (pointer: coarse) {
+  .page-bar button, .page-file-input { min-height: 44px; }
+}
+
 .body { flex: 1; display: flex; min-height: 0; }
 
 .toolbar {
   width: 92px; background: var(--panel); border-right: 1px solid var(--border);
   display: flex; flex-direction: column; gap: 4px; padding: 8px;
+  min-height: 0; overflow-y: auto; scrollbar-width: thin;
 }
 .toolbar .tool {
+  flex: 0 0 auto;
   background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
   border-radius: 6px; padding: 8px 4px; cursor: pointer; font-size: 12px;
 }

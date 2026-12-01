@@ -5,14 +5,12 @@ export interface Swatch {
   weight: number;
 }
 
-interface Bucket {
-  key: number;
-  count: number;
-  firstIndex: number;
-  sumR: number;
-  sumG: number;
-  sumB: number;
-}
+const BUCKET_COUNT = 4096;
+const BUCKET_STRIDE = 4;
+const BUCKET_COUNT_OFFSET = 0;
+const BUCKET_R_OFFSET = 1;
+const BUCKET_G_OFFSET = 2;
+const BUCKET_B_OFFSET = 3;
 
 function clamp255(value: number): number {
   if (value <= 0) return 0;
@@ -35,7 +33,8 @@ export function extractPalette(px: Uint8ClampedArray, w: number, h: number, coun
   const pixelCount = Math.min(Math.floor(w) * Math.floor(h), Math.floor(px.length / 4));
   if (pixelCount <= 0) return [];
 
-  const buckets = new Map<number, Bucket>();
+  let scratch: Float64Array | null = null;
+  const occupied: number[] = [];
   let opaquePixels = 0;
 
   for (let pixel = 0; pixel < pixelCount; pixel++) {
@@ -46,45 +45,54 @@ export function extractPalette(px: Uint8ClampedArray, w: number, h: number, coun
     const g = px[index + 1];
     const b = px[index + 2];
     const key = bucketKey(r, g, b);
-    const bucket = buckets.get(key);
 
-    if (bucket) {
-      bucket.count++;
-      bucket.sumR += r;
-      bucket.sumG += g;
-      bucket.sumB += b;
+    if (scratch === null) scratch = new Float64Array(BUCKET_COUNT * BUCKET_STRIDE);
+    const offset = key * BUCKET_STRIDE;
+
+    if (scratch[offset + BUCKET_COUNT_OFFSET] === 0) {
+      occupied.push(key);
+      scratch[offset + BUCKET_COUNT_OFFSET] = 1;
+      scratch[offset + BUCKET_R_OFFSET] = r;
+      scratch[offset + BUCKET_G_OFFSET] = g;
+      scratch[offset + BUCKET_B_OFFSET] = b;
     } else {
-      buckets.set(key, {
-        key,
-        count: 1,
-        firstIndex: pixel,
-        sumR: r,
-        sumG: g,
-        sumB: b,
-      });
+      scratch[offset + BUCKET_COUNT_OFFSET]++;
+      scratch[offset + BUCKET_R_OFFSET] += r;
+      scratch[offset + BUCKET_G_OFFSET] += g;
+      scratch[offset + BUCKET_B_OFFSET] += b;
     }
 
     opaquePixels++;
   }
 
-  if (opaquePixels === 0) return [];
+  if (opaquePixels === 0 || scratch === null) return [];
+  const data = scratch;
 
-  return Array.from(buckets.values())
-    .sort((left, right) => (
-      right.count - left.count
-      || left.firstIndex - right.firstIndex
-      || left.key - right.key
-    ))
-    .slice(0, requested)
-    .map((bucket) => ({
+  // Stable sorting keeps the encounter order when counts tie.
+  occupied.sort((leftKey, rightKey) => (
+    data[rightKey * BUCKET_STRIDE + BUCKET_COUNT_OFFSET]
+    - data[leftKey * BUCKET_STRIDE + BUCKET_COUNT_OFFSET]
+  ));
+
+  const limit = Math.min(occupied.length, requested);
+  const result: Swatch[] = [];
+
+  for (let position = 0; position < limit; position++) {
+    const offset = occupied[position] * BUCKET_STRIDE;
+    const pixelTotal = data[offset + BUCKET_COUNT_OFFSET];
+
+    result.push({
       color: {
-        r: clamp255(bucket.sumR / bucket.count),
-        g: clamp255(bucket.sumG / bucket.count),
-        b: clamp255(bucket.sumB / bucket.count),
+        r: clamp255(data[offset + BUCKET_R_OFFSET] / pixelTotal),
+        g: clamp255(data[offset + BUCKET_G_OFFSET] / pixelTotal),
+        b: clamp255(data[offset + BUCKET_B_OFFSET] / pixelTotal),
         a: 255,
       },
-      weight: bucket.count / opaquePixels,
-    }));
+      weight: pixelTotal / opaquePixels,
+    });
+  }
+
+  return result;
 }
 
 export function sortByLuma(swatches: Swatch[]): Swatch[] {

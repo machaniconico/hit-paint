@@ -15,6 +15,14 @@ export interface TipAlpha {
   data: Float32Array;
 }
 
+/** 1 スタンプ分のクリップ済み走査範囲を両端を含む画素座標で受け取る。 */
+export type StampBoundsReporter = (
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number,
+) => void;
+
 /**
  * ストレート RGBA(length=width*height*4)を tip アルファへ変換する。
  *
@@ -125,7 +133,16 @@ export function stampTip(
   cw: number,
   ch: number,
   tip: TipAlpha,
-  opts: { x: number; y: number; size: number; rotation?: number; flow?: number; flipX?: boolean },
+  opts: {
+    x: number;
+    y: number;
+    size: number;
+    rotation?: number;
+    flow?: number;
+    flipX?: boolean;
+    /** 実際に走査するクリップ済み矩形をスタンプごとに通知する(任意)。 */
+    onBounds?: StampBoundsReporter;
+  },
 ): void {
   const { x, y, size } = opts;
   const rotation = opts.rotation ?? 0;
@@ -156,6 +173,9 @@ export function stampTip(
   const maxY = Math.min(ch - 1, Math.ceil(y + halfBoxH));
 
   if (minX > maxX || minY > maxY) return;
+
+  // 実際に走査するクリップ済み範囲を通知する(no-op / 完全に範囲外なら未到達)。
+  opts.onBounds?.(minX, minY, maxX, maxY);
 
   // 逆変換: キャンバス→中心相対→逆回転→逆スケール→tip中心へオフセット。
   const invScale = 1 / scale;

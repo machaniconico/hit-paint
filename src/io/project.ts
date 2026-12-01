@@ -7,7 +7,7 @@ export interface ProjectJSON {
 
 const PROJECT_VERSION = 1;
 const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const INVALID_BASE64_CHAR = /[^A-Za-z0-9+/]/;
 const BLEND_MODES = [
   'normal',
   'multiply',
@@ -38,9 +38,29 @@ function getBuffer(): BufferConstructorLike | undefined {
   return maybe && typeof maybe.from === 'function' ? maybe : undefined;
 }
 
+type Base64Uint8Array = Uint8Array & { toBase64(): string };
+
+interface Base64Uint8ArrayConstructorLike {
+  fromBase64(value: string): Uint8Array;
+}
+
+function hasNativeToBase64(): boolean {
+  return typeof (Uint8Array.prototype as unknown as { toBase64?: unknown }).toBase64 === 'function';
+}
+
+function getNativeFromBase64(): Base64Uint8ArrayConstructorLike | undefined {
+  const maybe = Uint8Array as unknown as Base64Uint8ArrayConstructorLike;
+  return typeof maybe.fromBase64 === 'function' ? maybe : undefined;
+}
+
 function encodeBase64(bytes: Uint8ClampedArray): string {
   const buffer = getBuffer();
   if (buffer) return buffer.from(bytes).toString('base64');
+
+  if (hasNativeToBase64()) {
+    const view = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.length) as Base64Uint8Array;
+    return view.toBase64();
+  }
 
   let output = '';
   for (let i = 0; i < bytes.length; i += 3) {
@@ -57,16 +77,22 @@ function encodeBase64(bytes: Uint8ClampedArray): string {
 }
 
 function decodeBase64(value: string): Uint8ClampedArray {
-  if (value.length % 4 !== 0 || !BASE64_PATTERN.test(value)) {
+  const padding = value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0;
+  if (value.length % 4 !== 0 || INVALID_BASE64_CHAR.test(value.slice(0, value.length - padding))) {
     throw new Error('Invalid project base64 data');
   }
 
   const buffer = getBuffer();
   if (buffer) return new Uint8ClampedArray(buffer.from(value, 'base64'));
 
+  const fromBase64 = getNativeFromBase64();
+  if (fromBase64) {
+    const decoded = fromBase64.fromBase64(value);
+    return new Uint8ClampedArray(decoded.buffer, decoded.byteOffset, decoded.length);
+  }
+
   if (value.length === 0) return new Uint8ClampedArray(0);
 
-  const padding = value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0;
   const bytes = new Uint8ClampedArray((value.length / 4) * 3 - padding);
   let offset = 0;
 
@@ -92,33 +118,33 @@ function hasOwn(record: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(record, key);
 }
 
-function toJSONValue(value: unknown, key = ''): unknown {
+function toJSONValue(value: unknown): unknown {
   if (value instanceof Uint8ClampedArray) return encodeBase64(value);
   if (Array.isArray(value)) return value.map((item) => toJSONValue(item));
   if (!isRecord(value)) return value;
 
-  const output: Record<string, unknown> = {};
+  const entries: [string, unknown][] = [];
   for (const childKey of Object.keys(value).sort()) {
     const child = value[childKey];
     if (child === undefined || typeof child === 'function' || typeof child === 'symbol') continue;
-    output[childKey] = toJSONValue(child, childKey);
+    entries.push([childKey, toJSONValue(child)]);
   }
-  return output;
+  return Object.fromEntries(entries);
 }
 
-function toProjectJSON(doc: PaintDocument): ProjectJSON {
+export function encodeProjectValue(doc: PaintDocument): ProjectJSON {
   const input = doc as unknown as Record<string, unknown>;
-  const output: ProjectJSON = { version: PROJECT_VERSION };
+  const entries: [string, unknown][] = [['version', PROJECT_VERSION]];
 
   for (const key of Object.keys(input).sort()) {
     if (key === 'version') continue;
 
     const value = input[key];
     if (value === undefined || typeof value === 'function' || typeof value === 'symbol') continue;
-    output[key] = toJSONValue(value, key);
+    entries.push([key, toJSONValue(value)]);
   }
 
-  return output;
+  return Object.fromEntries(entries) as ProjectJSON;
 }
 
 function fromJSONValue(value: unknown, key = ''): unknown {
@@ -128,11 +154,7 @@ function fromJSONValue(value: unknown, key = ''): unknown {
   if (Array.isArray(value)) return value.map((item) => fromJSONValue(item));
   if (!isRecord(value)) return value;
 
-  const output: Record<string, unknown> = {};
-  for (const childKey of Object.keys(value)) {
-    output[childKey] = fromJSONValue(value[childKey], childKey);
-  }
-  return output;
+  return Object.fromEntries(Object.entries(value).map(([childKey, child]) => [childKey, fromJSONValue(child, childKey)]));
 }
 
 function fail(message: string): never {
@@ -224,7 +246,11 @@ function validateProject(value: unknown): PaintDocument {
 }
 
 export function serializeProject(doc: PaintDocument): string {
-  return JSON.stringify(toProjectJSON(doc));
+  return JSON.stringify(encodeProjectValue(doc));
+}
+
+export function decodeProjectValue(value: unknown): PaintDocument {
+  return validateProject(fromJSONValue(value));
 }
 
 export function deserializeProject(json: string): PaintDocument {
@@ -235,5 +261,5 @@ export function deserializeProject(json: string): PaintDocument {
     throw new Error('Invalid project JSON');
   }
 
-  return validateProject(fromJSONValue(parsed));
+  return decodeProjectValue(parsed);
 }

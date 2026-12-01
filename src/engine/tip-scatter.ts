@@ -9,7 +9,7 @@
  */
 
 import { stampTip } from './tip-stamp';
-import type { TipAlpha } from './tip-stamp';
+import type { StampBoundsReporter, TipAlpha } from './tip-stamp';
 
 /** 散布オフセット(打点中心からの相対 px)。 */
 export interface ScatterOffset {
@@ -95,6 +95,11 @@ export interface ScatteredTipOptions {
   seed?: number;
   /** ストローク内の打点番号(既定0)。seed と組み合わせて打点ごとに散布を変える。 */
   step?: number;
+  /**
+   * 実際にスタンプする各散布位置のクリップ済み走査範囲を受け取る(任意)。
+   * 画素ごとではなく散布位置ごとに1回だけ呼ばれる。
+   */
+  onBounds?: StampBoundsReporter;
 }
 
 /**
@@ -124,7 +129,15 @@ export function stampScatteredTip(
 
   // 散布条件を満たさなければ従来同等の単発スタンプ。
   if (scatter <= 0 || density <= 1) {
-    stampTip(coverage, cw, ch, tip, { x, y, size, rotation, flipX, flow });
+    stampTip(coverage, cw, ch, tip, {
+      x,
+      y,
+      size,
+      rotation,
+      flipX,
+      flow,
+      onBounds: opts.onBounds,
+    });
     return;
   }
 
@@ -133,6 +146,14 @@ export function stampScatteredTip(
   const offsets = scatterOffsets(stepSeed, density, scatter);
 
   for (const { dx, dy } of offsets) {
-    stampTip(coverage, cw, ch, tip, { x: x + dx, y: y + dy, size, rotation, flipX, flow });
+    stampTip(coverage, cw, ch, tip, {
+      x: x + dx,
+      y: y + dy,
+      size,
+      rotation,
+      flipX,
+      flow,
+      onBounds: opts.onBounds,
+    });
   }
 }

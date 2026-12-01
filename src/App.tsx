@@ -1,6 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
-import { useStore, type LayerEffectKind, type LiquifyMode } from './state/store';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
+import { useStore, selectionCombineMode, type LayerEffectKind, type LiquifyMode } from './state/store';
 import { Canvas } from './ui/Canvas';
+import type { SelectionCombineMode } from './tools/selection';
+import { PageBar } from './ui/PageBar';
 import { rgbaToHex, hexToRgba } from './color/color';
 import { toHex } from './color/swatches';
 import type { AdjustmentSpec, BlendMode, ToolId } from './types';
@@ -8,13 +11,27 @@ import type { AlignMode } from './core/layer-bounds';
 import type { SymmetryConfig } from './engine/symmetry';
 import type { HarmonyScheme } from './color/palette';
 import { BLEND_MODES } from './types';
-import { importPSD, exportPSD } from './io/psd';
-import { importCLIP, exportCLIP } from './io/clip';
 import { exportPNG, importImageFile } from './io/png';
 import { pickFile, downloadBlob } from './io/files';
 import { LUT_PRESET_NAMES, type LutPresetName } from './color/lut-presets';
 import type { ShapeKind } from './vector/shape';
 import { createMeshGrid } from './tools/mesh-warp';
+
+let psdModule: typeof import('./io/psd') | null = null;
+async function loadPsd(): Promise<typeof import('./io/psd')> {
+  return (psdModule ??= await import('./io/psd'));
+}
+
+function snapshotDocForPsd(doc: ReturnType<typeof useStore.getState>['doc']) {
+  return {
+    ...doc,
+    layers: doc.layers.map((layer) => ({
+      ...layer,
+      pixels: layer.pixels?.slice(),
+      mask: layer.mask?.slice(),
+    })),
+  };
+}
 
 function guessMime(name: string): string {
   if (name.endsWith('.png')) return 'image/png';
@@ -36,6 +53,7 @@ const TOOLS: { id: ToolId; label: string; key: string }[] = [
   { id: 'liquify', label: '液状化', key: 'L' },
   { id: 'select-rect', label: '矩形選択', key: 'M' },
   { id: 'select-ellipse', label: '楕円選択', key: 'Shift+M' },
+  { id: 'select-lasso', label: '投げ縄選択', key: '' },
   { id: 'move', label: '移動', key: 'V' },
   { id: 'magic-wand', label: '自動選択', key: 'W' },
   { id: 'transform', label: '変形', key: 'R' },
@@ -45,8 +63,10 @@ const TOOLS: { id: ToolId; label: string; key: string }[] = [
 type EffectBrushKind = 'blur' | 'sharpen' | 'dodge' | 'burn';
 type ToolDrag = {
   tool: 'gradient' | 'select-ellipse';
+  pageSession: number;
   startX: number;
   startY: number;
+  mode: SelectionCombineMode;
 };
 
 const EFFECT_BRUSH_KINDS: { kind: EffectBrushKind; label: string }[] = [
@@ -138,7 +158,8 @@ export function normalizeDeg(deg: number): number {
 }
 
 export function App() {
-  const s = useStore();
+  // Canvas subscribes to live brush changes independently of the tool panels.
+  const s = useStore(useShallow(({ previewRev: _previewRev, isStroking: _isStroking, ...state }) => state));
   const [penStrokeWidth, setPenStrokeWidth] = useState(2);
   const [blurRadius, setBlurRadius] = useState(4);
   const [gammaValue, setGammaValue] = useState(1.5);
@@ -156,7 +177,11 @@ export function App() {
   const [vectorSkewX, setVectorSkewX] = useState(0.2);
   const toolDrag = useRef<ToolDrag | null>(null);
   const activeLayer = s.doc.layers.find((l) => l.id === s.doc.activeLayerId);
-  const layerSwatches = s.activeLayerSwatches();
+  // active layer ref: layer selection/content, doc id/size and rev: in-place edits + undo/redo.
+  const layerSwatches = useMemo(
+    () => s.activeLayerSwatches(),
+    [activeLayer, s.doc.id, s.doc.width, s.doc.height, s.rev, s.activeLayerSwatches],
+  );
   const activeTextData = activeLayer?.textData;
   const activeShapeData = activeLayer?.shapeData;
   const activeVectorData = activeLayer?.vectorData;
@@ -200,20 +225,27 @@ export function App() {
   useEffect(() => {
     setCanvasW(s.doc.width);
     setCanvasH(s.doc.height);
-  }, [s.doc.width, s.doc.height]);
+  }, [s.doc.width, s.doc.height, s.pageSession]);
 
   const openFile = async () => {
     try {
-      const picked = await pickFile('.psd,.clip,.png,.jpg,.jpeg,.webp,.gif,image/*');
-      if (!picked) return;
-      const lower = picked.name.toLowerCase();
-      const result = lower.endsWith('.psd')
-        ? await importPSD(picked.buffer)
-        : lower.endsWith('.clip')
-          ? await importCLIP(picked.buffer)
-          : await importImageFile(picked.buffer, guessMime(lower), picked.name.replace(/\.[^.]+$/, ''));
-      s.loadDocument(result.doc);
-      if (result.warnings.length) {
+      const pendingImport = pickFile('.psd,.clip,.png,.jpg,.jpeg,.webp,.gif,image/*').then(async (picked) => {
+        if (!picked) return null;
+        const lower = picked.name.toLowerCase();
+        if (lower.endsWith('.psd')) {
+          const { importPSD } = await loadPsd();
+          return importPSD(picked.buffer);
+        }
+        if (lower.endsWith('.clip')) {
+          const { importCLIP } = await import('./io/clip');
+          return importCLIP(picked.buffer);
+        }
+        return importImageFile(picked.buffer, guessMime(lower), picked.name.replace(/\.[^.]+$/, ''));
+      });
+      const applied = await s.loadDocumentAsync(pendingImport.then((result) => result?.doc ?? null));
+      if (!applied) return;
+      const result = await pendingImport;
+      if (result?.warnings.length) {
         // eslint-disable-next-line no-alert
         alert('読み込み時の注意:\n' + result.warnings.join('\n'));
       }
@@ -235,13 +267,37 @@ export function App() {
     }
   };
 
-  const savePSD = () => {
-    const buf = exportPSD(useStore.getState().doc);
-    downloadBlob(new Blob([buf], { type: 'image/vnd.adobe.photoshop' }), `${s.doc.name}.psd`);
+  const savePSD = async () => {
+    try {
+      const doc = useStore.getState().doc;
+      const name = doc.name;
+      if (psdModule) {
+        const buf = psdModule.exportPSD(doc);
+        downloadBlob(new Blob([buf], { type: 'image/vnd.adobe.photoshop' }), `${name}.psd`);
+        return;
+      }
+      // モジュール未読込時は await の間に別のストロークが乗らないよう、
+      // import 前にクリック時点の pixels/mask をコピーしてから書き出す。
+      const snapshot = snapshotDocForPsd(doc);
+      const { exportPSD } = await loadPsd();
+      const buf = exportPSD(snapshot);
+      downloadBlob(new Blob([buf], { type: 'image/vnd.adobe.photoshop' }), `${name}.psd`);
+    } catch (err) {
+      // eslint-disable-next-line no-alert
+      alert('PSD保存に失敗しました: ' + (err instanceof Error ? err.message : String(err)));
+    }
   };
   const saveCLIP = async () => {
-    const buf = await exportCLIP(useStore.getState().doc);
-    downloadBlob(new Blob([buf], { type: 'application/octet-stream' }), `${s.doc.name}.clip`);
+    try {
+      const doc = useStore.getState().doc;
+      const name = doc.name;
+      const { exportCLIP } = await import('./io/clip');
+      const buf = await exportCLIP(doc);
+      downloadBlob(new Blob([buf], { type: 'application/octet-stream' }), `${name}.clip`);
+    } catch (err) {
+      // eslint-disable-next-line no-alert
+      alert('CLIP保存に失敗しました: ' + (err instanceof Error ? err.message : String(err)));
+    }
   };
   const exportPng = async () => {
     const blob = await exportPNG(useStore.getState().doc);
@@ -267,13 +323,13 @@ export function App() {
     anchor.click();
     URL.revokeObjectURL(url);
   };
-  const loadProjectJsonFile = (file: File | undefined) => {
+  const loadProjectJsonFile = async (file: File | undefined) => {
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') s.loadProjectJson(reader.result);
-    };
-    reader.readAsText(file);
+    try {
+      await s.loadBookJsonAsync(file.text());
+    } catch (err) {
+      alert('読み込みに失敗しました: ' + (err instanceof Error ? err.message : String(err)));
+    }
   };
   const loadSutBrushFile = async (file: File | undefined) => {
     if (!file) return;
@@ -355,6 +411,7 @@ export function App() {
         <span className="spacer" />
         <span className="docinfo">{s.doc.name} — {s.doc.width}×{s.doc.height}</span>
       </header>
+      <PageBar />
 
       <div className="body">
         <aside className="toolbar">
@@ -362,7 +419,7 @@ export function App() {
             <button
               key={t.id}
               className={s.tool === t.id ? 'tool active' : 'tool'}
-              title={`${t.label} (${t.key})`}
+              title={t.key ? `${t.label} (${t.key})` : t.label}
               onClick={() => s.setTool(t.id)}
             >
               {t.label}
@@ -371,13 +428,14 @@ export function App() {
         </aside>
 
         <main
+          key={s.pageSession}
           className="stage"
           onPointerDownCapture={(e) => {
             if (s.tool === 'magic-wand') {
               e.preventDefault();
               e.stopPropagation();
               const point = stagePoint(e);
-              s.magicWandSelectAt(point.x, point.y, s.fillTolerance, true);
+              s.magicWandSelectAt(point.x, point.y, s.fillTolerance, true, selectionCombineMode(e));
               return;
             }
             if (s.tool === 'pen') {
@@ -391,7 +449,13 @@ export function App() {
               e.preventDefault();
               e.stopPropagation();
               const point = stagePoint(e);
-              toolDrag.current = { tool: s.tool, startX: point.x, startY: point.y };
+              toolDrag.current = {
+                tool: s.tool,
+                pageSession: s.pageSession,
+                startX: point.x,
+                startY: point.y,
+                mode: selectionCombineMode(e),
+              };
               e.currentTarget.setPointerCapture(e.pointerId);
               return;
             }
@@ -406,9 +470,10 @@ export function App() {
           onPointerUpCapture={(e) => {
             const drag = toolDrag.current;
             if (!drag) return;
+            toolDrag.current = null;
+            if (drag.pageSession !== useStore.getState().pageSession) return;
             e.preventDefault();
             e.stopPropagation();
-            toolDrag.current = null;
             const point = stagePoint(e);
             if (drag.tool === 'gradient') {
               s.applyGradient(drag.startX, drag.startY, point.x, point.y);
@@ -417,8 +482,8 @@ export function App() {
               const y = Math.min(drag.startY, point.y);
               const w = Math.abs(point.x - drag.startX);
               const h = Math.abs(point.y - drag.startY);
-              if (w < 1 || h < 1) s.clearSelection();
-              else s.selectEllipse({ x, y, w, h });
+              if (w < 1 || h < 1) s.setSelection(null, drag.mode);
+              else s.selectEllipse({ x, y, w, h }, drag.mode);
             }
             try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
           }}

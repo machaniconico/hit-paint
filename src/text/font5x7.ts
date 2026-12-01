@@ -102,3 +102,13 @@ export function glyph(ch: string): number[] {
   const c = ch.length > 0 ? ch[0] : ' ';
   return [...(FONT[c] ?? SPACE)];
 }
+
+/**
+ * 5x7 ビットマップに収録済みの文字か。
+ * glyph() は未収録を SPACE に落とすため、呼び出し側はこれで「収録済み ASCII」と
+ * 「ネイティブフォントへ委ねるべき文字」を区別できる。サロゲートペアは未収録扱い。
+ */
+export function hasGlyph(ch: string): boolean {
+  if (ch.length === 0) return false;
+  return Object.prototype.hasOwnProperty.call(FONT, ch[0]);
+}

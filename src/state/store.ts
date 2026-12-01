@@ -1,4 +1,4 @@
-import { create } from 'zustand';
+import { create, type StoreApi } from 'zustand';
 import {
   createTimeline,
   insertFrame as insertTimelineFrame,
@@ -15,17 +15,17 @@ import { applyLut as applyLutToPixels, type Lut3D } from '../color/lut';
 import { parseCubeLut, writeCubeLut } from '../io/cube';
 import { LUT_PRESETS, type LutPresetName } from '../color/lut-presets';
 import type {
-  AdjustmentSpec, BrushSettings, Layer, LayerId, PaintDocument, PointerSample, RGBA, ToolId, Viewport,
+  AdjustmentSpec, BrushSettings, Layer, LayerId, PaintBook, PaintDocument, PointerSample, RGBA, ToolId, Viewport,
 } from '../types';
 import type { TextLayerData } from '../text/text-layer';
 import { DEFAULT_BRUSH, IDENTITY_VIEWPORT } from '../types';
 import {
   createAdjustmentLayer, createDocument, createRasterLayer, createLayerMask, createGroupLayer, createTextLayer,
   createShapeLayer, createVectorLayer,
-  findLayer, activeLayer, layerIndex,
+  findLayer, activeLayer, layerIndex, uid,
 } from '../core/document';
 import { addToGroup, removeFromGroup } from '../core/group-ops';
-import { History, pixelSnapshotCommand } from '../core/history';
+import { History, pixelDiffCommand, pixelSnapshotCommand } from '../core/history';
 import { BLACK, WHITE } from '../color/color';
 import { floodFill, fillRegion } from '../tools/fill';
 import { fillLinearGradient } from '../tools/gradient';
@@ -33,7 +33,15 @@ import { bloatDab, pinchDab, pushDab } from '../tools/liquify';
 import { ellipseMask, rectMask } from '../tools/marquee';
 import { selectionMaskFromColor } from '../tools/magic-wand';
 import { paintMaskDab } from '../tools/mask-paint';
-import { featherSelection, growSelection, invertSelection, selectAll, shrinkSelection } from '../tools/selection';
+import {
+  combineSelection,
+  featherSelection,
+  growSelection,
+  invertSelection,
+  selectAll,
+  shrinkSelection,
+  type SelectionCombineMode,
+} from '../tools/selection';
 import { moveLayerPixels } from '../tools/transform';
 import { blurDab, burnDab, dodgeDab, sharpenDab } from '../engine/effect-brush';
 import { flipHorizontal, flipVertical, rotate180, rotate90CCW, rotate90CW } from '../tools/layer-transform';
@@ -132,10 +140,9 @@ import {
   type StrokeOutlineOptions,
 } from '../core/layer-effects';
 import { serializeProject, deserializeProject } from '../io/project';
+import { createPaintBook, deserializePaintBook, isValidPageSize, serializePaintBook } from '../io/book';
 import { extractPalette, type Swatch } from '../color/swatches';
 import { kaleidoscope, type KaleidoscopeOptions } from '../tools/kaleidoscope';
-import { parseSutBrush, sutToBrushSettings } from '../io/sut';
-import { extractPngFromBlob } from '../io/sut-tip';
 import { stampTip, pngRgbaToTipAlpha } from '../engine/tip-stamp';
 import { tipStampAngle } from '../engine/stroke-stamp';
 import { stampScatteredTip } from '../engine/tip-scatter';
@@ -157,6 +164,12 @@ type StoreDuotoneOptions = Omit<DuotoneOptions, 'shadow' | 'highlight'> & {
   highlight: DuotoneColor;
 };
 export type LiquifyMode = 'push' | 'bloat' | 'pinch';
+
+/** Map keyboard modifiers to a selection combine mode (shared by all selection tools). */
+export function selectionCombineMode(e: { shiftKey: boolean; altKey: boolean }): SelectionCombineMode {
+  if (e.shiftKey) return e.altKey ? 'intersect' : 'add';
+  return e.altKey ? 'subtract' : 'replace';
+}
 
 export interface FilterOptionMap {
   blur: Partial<Maskless<GaussianBlurOptions>>;
@@ -222,6 +235,11 @@ interface StrokeContext {
   layerId: LayerId;
   before: Uint8ClampedArray; // snapshot for undo
   color: RGBA;
+  /**
+   * 外部(getActiveStroke 経由)へ可変な engine.coverage を露出したか。
+   * true の場合、スタンプ外への直接書き込みがあり得るため endStroke は全域コミットする。
+   */
+  coverageExposed: boolean;
 }
 interface LiquifyStrokeContext {
   layerId: LayerId;
@@ -233,9 +251,62 @@ let activeStroke: StrokeContext | null = null;
 let activeLiquifyStroke: LiquifyStrokeContext | null = null;
 let activeMaskStroke: LayerId | null = null;
 let animFrameCounter = 0;
-export const getActiveStroke = () => activeStroke;
+/** 可変なライブストローク状態を返す。呼び出し時点で現ストロークを露出済みとして扱う。 */
+export const getActiveStroke = () => {
+  if (activeStroke) activeStroke.coverageExposed = true;
+  return activeStroke;
+};
+/** 描画プレビュー専用(読み取りのみ)。before は再利用専用で非公開のため含めない。 */
+export const getActiveStrokeForPreview = (): { engine: StoreStrokeEngine; color: RGBA } | null => {
+  if (!activeStroke) return null;
+  return { engine: activeStroke.engine, color: activeStroke.color };
+};
 
 const history = new History(60);
+
+/**
+ * Undo-snapshot scratch parking. A finished normal brush/eraser stroke can hand its
+ * full `before` snapshot back once the history command has copied out the bounded
+ * diff, letting the next stroke refresh the same allocation with `.set` instead of
+ * paying for a fresh `slice`. At most one unexposed buffer is kept, bounded in size,
+ * and dropped after a short idle window or on page/workspace switch.
+ */
+const SNAPSHOT_PARK_LIMIT = 64 * 1024 * 1024;
+const SNAPSHOT_IDLE_MS = 750;
+let parkedSnapshot: Uint8ClampedArray | null = null;
+let parkedSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearParkedSnapshot(): void {
+  if (parkedSnapshotTimer !== null) {
+    clearTimeout(parkedSnapshotTimer);
+    parkedSnapshotTimer = null;
+  }
+  parkedSnapshot = null;
+}
+
+function parkSnapshot(buffer: Uint8ClampedArray): void {
+  if (buffer.length > SNAPSHOT_PARK_LIMIT) return;
+  clearParkedSnapshot();
+  parkedSnapshot = buffer;
+  const timer = setTimeout(() => {
+    parkedSnapshotTimer = null;
+    parkedSnapshot = null;
+  }, SNAPSHOT_IDLE_MS);
+  // Do not keep a Node test process alive just for the idle release.
+  (timer as unknown as { unref?: () => void }).unref?.();
+  parkedSnapshotTimer = timer;
+}
+
+/** Take a full snapshot for beginStroke, refreshing a parked buffer when the size matches. */
+function captureStrokeSnapshot(pixels: Uint8ClampedArray): Uint8ClampedArray {
+  const parked = parkedSnapshot;
+  clearParkedSnapshot();
+  if (parked !== null && parked.length === pixels.length) {
+    parked.set(pixels);
+    return parked;
+  }
+  return pixels.slice();
+}
 
 const BLENDS: Record<BlendMode, (b: number, s: number) => number> = {
   normal: (_b, s) => s,
@@ -376,6 +447,29 @@ export class StoreStrokeEngine {
   readonly height: number;
   readonly coverage: Float32Array;
 
+  /**
+   * これまでの全スタンプのクリップ済み走査範囲の和(両端含む整数画素)。
+   * ライブプレビューの走査/ImageData アップロードをこの範囲に限定するための
+   * 保守的なバウンディングボックス。スタンプが1つも無ければ空のまま。
+   */
+  private boundMinX = Infinity;
+  private boundMinY = Infinity;
+  private boundMaxX = -Infinity;
+  private boundMaxY = -Infinity;
+
+  /** tip スタンプから走査範囲を受け取る安定コールバック(スタンプごとに1回)。 */
+  private readonly reportBounds = (
+    minX: number,
+    minY: number,
+    maxX: number,
+    maxY: number,
+  ): void => {
+    if (minX < this.boundMinX) this.boundMinX = minX;
+    if (minY < this.boundMinY) this.boundMinY = minY;
+    if (maxX > this.boundMaxX) this.boundMaxX = maxX;
+    if (maxY > this.boundMaxY) this.boundMaxY = maxY;
+  };
+
   private brush: BrushSettings;
   private erase: boolean;
   private symmetry: SymmetryConfig;
@@ -456,6 +550,10 @@ export class StoreStrokeEngine {
     const x1 = Math.min(this.width - 1, Math.ceil(x + radius));
     const y0 = Math.max(0, Math.floor(y - radius));
     const y1 = Math.min(this.height - 1, Math.ceil(y + radius));
+    // 完全にキャンバス外の打点は走査しない(範囲も汚さない)。
+    if (x0 > x1 || y0 > y1) return;
+    // 実際に走査するクリップ済み範囲をバウンズへ加算する。
+    this.reportBounds(x0, y0, x1, y1);
     const hardness = this.brush.shape === 'round' ? 0.95 : this.brush.hardness;
 
     for (let py = y0; py <= y1; py += 1) {
@@ -580,6 +678,7 @@ export class StoreStrokeEngine {
             density,
             seed: 1,
             step: this.dabStep,
+            onBounds: this.reportBounds,
           });
         } else {
           stampTip(this.coverage, this.width, this.height, tip, {
@@ -589,6 +688,7 @@ export class StoreStrokeEngine {
             rotation: pointRotation,
             flipX: point.flip,
             flow: tipFlow,
+            onBounds: this.reportBounds,
           });
         }
       }
@@ -639,14 +739,44 @@ export class StoreStrokeEngine {
     this.last = s;
   }
 
+  /**
+   * これまでのスタンプのクリップ済み走査範囲(両端含む)を返す。スタンプが
+   * 1つも無い(no-op / 完全に範囲外のみ)なら null。ライブプレビューはこの
+   * 範囲だけを走査・アップロードすればよい。
+   */
+  getBounds(): { x: number; y: number; w: number; h: number } | null {
+    if (this.boundMaxX < this.boundMinX || this.boundMaxY < this.boundMinY) return null;
+    return {
+      x: this.boundMinX,
+      y: this.boundMinY,
+      w: this.boundMaxX - this.boundMinX + 1,
+      h: this.boundMaxY - this.boundMinY + 1,
+    };
+  }
+
   isErase(): boolean {
     return this.erase;
   }
 
-  commit(target: Uint8ClampedArray, color: RGBA, selection?: Uint8ClampedArray | null): void {
+  commit(
+    target: Uint8ClampedArray,
+    color: RGBA,
+    selection?: Uint8ClampedArray | null,
+    stampBounds = false,
+  ): void {
     const opacity = this.brush.opacity;
-    // カラーダイナミクス有効時のみ per-pixel 蓄積色を使う(commit シグネチャは不変)。
+    // カラーダイナミクス有効時のみ per-pixel 蓄積色を使う。
     const useColorBuf = this.colorR !== null && this.colorW !== null;
+    // ストア経由(stampBounds=true)かつ有限 opacity で、スタンプ範囲が層の小部分の
+    // ときだけ行スパン走査に切り替える。それ以外(公開経路・大/全面範囲)は元の全走査。
+    if (stampBounds && Number.isFinite(opacity)) {
+      const bounds = this.getBounds();
+      if (!bounds) return;
+      if (bounds.w * bounds.h * 2 < this.coverage.length) {
+        this.commitSpans(target, color, selection, bounds, opacity, useColorBuf);
+        return;
+      }
+    }
     for (let i = 0; i < this.coverage.length; i += 1) {
       let cov = this.coverage[i] * opacity;
       if (cov <= 0) continue;
@@ -677,6 +807,54 @@ export class StoreStrokeEngine {
       target[o + 1] = (cg * sa + target[o + 1] * da * (1 - sa)) / oa;
       target[o + 2] = (cb * sa + target[o + 2] * da * (1 - sa)) / oa;
       target[o + 3] = oa * 255;
+    }
+  }
+
+  /** commit の行スパン版。画素ごとの演算は全走査ループと同一(出力バイト一致)。 */
+  private commitSpans(
+    target: Uint8ClampedArray,
+    color: RGBA,
+    selection: Uint8ClampedArray | null | undefined,
+    bounds: { x: number; y: number; w: number; h: number },
+    opacity: number,
+    useColorBuf: boolean,
+  ): void {
+    const coverage = this.coverage;
+    const erase = this.erase;
+    const width = this.width;
+    let rowStart = bounds.y * width + bounds.x;
+    for (let row = 0; row < bounds.h; row += 1, rowStart += width) {
+      const rowEnd = rowStart + bounds.w;
+      for (let i = rowStart; i < rowEnd; i += 1) {
+        let cov = coverage[i] * opacity;
+        if (cov <= 0) continue;
+        if (selection) cov *= selection[i] / 255;
+        if (cov <= 0) continue;
+        const o = i * 4;
+        if (erase) {
+          target[o + 3] = target[o + 3] * (1 - cov);
+          continue;
+        }
+        let cr = color.r;
+        let cg = color.g;
+        let cb = color.b;
+        if (useColorBuf) {
+          const w = this.colorW![i];
+          if (w > 0) {
+            cr = this.colorR![i] / w;
+            cg = this.colorG![i] / w;
+            cb = this.colorB![i] / w;
+          }
+        }
+        const sa = cov;
+        const da = target[o + 3] / 255;
+        const oa = sa + da * (1 - sa);
+        if (oa <= 0) continue;
+        target[o] = (cr * sa + target[o] * da * (1 - sa)) / oa;
+        target[o + 1] = (cg * sa + target[o + 1] * da * (1 - sa)) / oa;
+        target[o + 2] = (cb * sa + target[o + 2] * da * (1 - sa)) / oa;
+        target[o + 3] = oa * 255;
+      }
     }
   }
 }
@@ -958,11 +1136,15 @@ function snapshotCurrentTimelineFrame(timeline: Timeline, doc: PaintDocument): T
   };
 }
 
-function cloneFrame(frame: Frame): Frame {
+function nextAnimFrameId(): string {
   animFrameCounter += 1;
+  return `anim_frame_${animFrameCounter}`;
+}
+
+function cloneFrame(frame: Frame): Frame {
   return {
     ...frame,
-    id: `anim_frame_${animFrameCounter}`,
+    id: nextAnimFrameId(),
     layers: cloneLayerSnapshots(frame.layers),
   };
 }
@@ -1067,6 +1249,73 @@ function cloneDocumentSnapshot(doc: PaintDocument): PaintDocument {
       ? { ...doc.selection, mask: doc.selection.mask.slice() }
       : null,
   };
+}
+
+function changeDocumentDimensions(
+  get: StoreApi<AppState>['getState'],
+  set: StoreApi<AppState>['setState'],
+  label: string,
+  transform: (doc: PaintDocument) => PaintDocument,
+  inverse: (doc: PaintDocument) => PaintDocument,
+): void {
+  const { doc, timeline } = get();
+  const beforeTimeline = snapshotCurrentTimelineFrame(timeline, doc);
+  const currentIndex = beforeTimeline.currentIndex;
+  const beforeDoc: PaintDocument = {
+    ...doc,
+    layers: beforeTimeline.frames[currentIndex].layers,
+    selection: doc.selection && { ...doc.selection, mask: doc.selection.mask.slice() },
+  };
+  const afterDoc = transform(beforeDoc);
+  const afterTimeline: Timeline = {
+    ...beforeTimeline,
+    frames: beforeTimeline.frames.map((frame, index) => ({
+      ...frame,
+      layers: index === currentIndex
+        ? afterDoc.layers
+        : transform({ ...beforeDoc, layers: frame.layers, selection: null }).layers,
+    })),
+  };
+  const restore = (document: PaintDocument, timeline: Timeline) => ({
+    doc: cloneDocumentSnapshot(document), timeline, rev: get().rev + 1,
+  });
+  const layersByFrame = (timeline: Timeline) => new Map(timeline.frames.map((frame) => [frame.id, frame.layers]));
+  let beforeLayers = layersByFrame(beforeTimeline);
+  let afterLayers = layersByFrame(afterTimeline);
+
+  const restoreDimensions = (undo: boolean) => {
+    const { doc, timeline } = get();
+    const live = snapshotCurrentTimelineFrame(timeline, doc);
+    const target = undo ? beforeDoc : afterDoc;
+    const snapshots = undo ? beforeLayers : afterLayers;
+    const remap = undo ? inverse : transform;
+    const resized: Timeline = {
+      ...live,
+      frames: live.frames.map((frame) => ({
+        ...frame,
+        layers: snapshots.get(frame.id) ?? remap({ ...doc, layers: frame.layers, selection: null }).layers,
+      })),
+    };
+    const layers = resized.frames[resized.currentIndex].layers;
+    const changed = restore({
+      ...doc, width: target.width, height: target.height, layers, selection: target.selection,
+      activeLayerId: doc.activeLayerId === null ? null : validActiveLayerId(layers, doc.activeLayerId),
+    }, resized);
+
+    // Keep only live frame IDs, and remember both sides of later additions so
+    // a resize or crop can round-trip pixels outside the overlapping rectangle.
+    beforeLayers = layersByFrame(undo ? resized : live);
+    afterLayers = layersByFrame(undo ? live : resized);
+    set(changed);
+  };
+  // Finish constructing the new state before changing the history or store.
+  const changed = restore(afterDoc, afterTimeline);
+  history.push({
+    label,
+    undo: () => restoreDimensions(true),
+    redo: () => restoreDimensions(false),
+  });
+  set({ ...changed, canUndo: history.canUndo(), canRedo: history.canRedo() });
 }
 
 function selectionBounds(selection: Selection): { x: number; y: number; w: number; h: number } | null {
@@ -1187,6 +1436,8 @@ export function applyLutToBuffer(
 
 export interface AppState {
   doc: PaintDocument;
+  project: PaintBook;
+  pageSession: number;
   timeline: Timeline;
   onionSkinEnabled: boolean;
   viewport: Viewport;
@@ -1205,6 +1456,12 @@ export interface AppState {
   cloneSourceY: number | null;
   /** bump to force canvas redraw after in-place pixel mutation */
   rev: number;
+  /**
+   * プレビュー専用の更新カウンタ。ライブストロークの coverage 更新のように
+   * committed なレイヤー画素を変えない変更だけを通知する。Canvas はこれを購読して
+   * オーバーレイだけを再描画し、committed な合成(compositeAuto)は再実行しない。
+   */
+  previewRev: number;
   isStroking: boolean;
   canUndo: boolean;
   canRedo: boolean;
@@ -1218,8 +1475,16 @@ export interface AppState {
   // document lifecycle
   newDocument: (w?: number, h?: number, name?: string) => void;
   loadDocument: (doc: PaintDocument) => void;
+  loadDocumentAsync: (pending: Promise<PaintDocument | null>) => Promise<boolean>;
   saveProjectJson: () => string;
   loadProjectJson: (json: string) => void;
+  saveBookJson: () => string;
+  loadBookJson: (json: string) => void;
+  loadBookJsonAsync: (pending: Promise<string>) => Promise<boolean>;
+  addPage: (options?: { width?: number; height?: number; name?: string }) => string;
+  selectPage: (pageId: string) => boolean;
+  movePage: (fromIndex: number, toIndex: number) => boolean;
+  removePage: (pageId: string) => boolean;
   exportSvg: () => string;
   captureCurrentFrame: () => void;
   addAnimFrame: () => void;
@@ -1303,10 +1568,16 @@ export interface AppState {
   vectorPointsAlong: (spacing: number, offset?: number) => { x: number; y: number; angle: number }[];
 
   // selection
-  setSelection: (sel: Selection | null) => void;
-  selectRect: (bounds: { x: number; y: number; w: number; h: number }) => void;
-  selectEllipse: (bounds: { x: number; y: number; w: number; h: number }) => void;
-  magicWandSelectAt: (x: number, y: number, tolerance: number, contiguous: boolean) => void;
+  setSelection: (sel: Selection | null, mode?: SelectionCombineMode) => void;
+  selectRect: (bounds: { x: number; y: number; w: number; h: number }, mode?: SelectionCombineMode) => void;
+  selectEllipse: (bounds: { x: number; y: number; w: number; h: number }, mode?: SelectionCombineMode) => void;
+  magicWandSelectAt: (
+    x: number,
+    y: number,
+    tolerance: number,
+    contiguous: boolean,
+    mode?: SelectionCombineMode,
+  ) => void;
   selectAllArea: () => void;
   invertSelectionArea: () => void;
   clearSelection: () => void;
@@ -1370,9 +1641,114 @@ export interface AppState {
 }
 
 const initialDocument = createDocument();
+let loadRequest = 0;
+let workspaceRevision = 0;
+const inactiveTimelines = new Map<string, { timeline: Timeline; onionSkinEnabled: boolean }>();
 
-export const useStore = create<AppState>((set, get) => ({
+function switchActivePage(
+  state: AppState,
+  doc: PaintDocument,
+  project: PaintBook,
+  preserveTimelines = false,
+): Partial<AppState> {
+  const pageState = preserveTimelines ? inactiveTimelines.get(doc.id) : undefined;
+  const timeline = pageState?.timeline ?? timelineFromLayers(doc.layers);
+
+  if (preserveTimelines) {
+    if (project.pages.some((page) => page.id === state.doc.id)) {
+      inactiveTimelines.set(state.doc.id, {
+        timeline: state.timeline,
+        onionSkinEnabled: state.onionSkinEnabled,
+      });
+    }
+    inactiveTimelines.delete(doc.id);
+  } else {
+    inactiveTimelines.clear();
+  }
+  history.clear();
+  clearParkedSnapshot();
+  activeStroke = null;
+  activeLiquifyStroke = null;
+  activeMaskStroke = null;
+  return {
+    doc,
+    project,
+    pageSession: state.pageSession + 1,
+    timeline,
+    onionSkinEnabled: pageState?.onionSkinEnabled ?? false,
+    symmetry: defaultSymmetry(doc.width, doc.height),
+    rev: state.rev + 1,
+    isStroking: false,
+    canUndo: false,
+    canRedo: false,
+    cloneSourceX: null,
+    cloneSourceY: null,
+    maskEditMode: false,
+    penPath: null,
+  };
+}
+
+async function applyLatestLoad<T>(pending: Promise<T | null>, apply: (value: T) => void): Promise<boolean> {
+  const request = ++loadRequest;
+  const revision = workspaceRevision;
+  const isCurrent = () => request === loadRequest && revision === workspaceRevision;
+  let result: T | null;
+  try {
+    result = await pending;
+  } catch (error) {
+    if (!isCurrent()) return false;
+    throw error;
+  }
+  if (!isCurrent() || result === null) return false;
+  apply(result);
+  return true;
+}
+
+// Keep the legacy document field and the active book page in sync in one
+// update, including changes made through the public Zustand setter.
+function setActiveDocument(baseSet: StoreApi<AppState>['setState']): StoreApi<AppState>['setState'] {
+  return (update, replace) => baseSet((state) => {
+    const patch = typeof update === 'function' ? update(state) : update;
+    if (patch === state) return state;
+
+    let next = patch;
+    if (patch.doc !== undefined || patch.project !== undefined) {
+      let project = patch.project ?? state.project;
+      const activePage = project.pages.find((page) => page.id === project.activePageId);
+      const doc = patch.doc ?? activePage;
+      if (!activePage || !doc) throw new Error('Missing active page');
+      if (doc !== activePage) {
+        if (doc.id !== activePage.id && project.pages.some((page) => page.id === doc.id)) {
+          throw new Error('Duplicate page ID');
+        }
+        project = {
+          ...project,
+          pages: project.pages.map((page) => page === activePage ? doc : page),
+          activePageId: doc.id,
+        };
+      }
+      if (doc.id !== state.doc.id || project.id !== state.project.id) clearParkedSnapshot();
+      next = { ...patch, doc, project };
+    }
+    if (
+      (next.doc !== undefined && next.doc !== state.doc)
+      || (next.project !== undefined && next.project !== state.project)
+      || (next.rev !== undefined && next.rev !== state.rev)
+      || (next.previewRev !== undefined && next.previewRev !== state.previewRev)
+      || (next.isStroking !== undefined && next.isStroking !== state.isStroking)
+      || (next.timeline !== undefined && next.timeline !== state.timeline)
+      || (next.penPath !== undefined && next.penPath !== state.penPath)
+    ) {
+      workspaceRevision += 1;
+    }
+    return next;
+  }, replace);
+}
+
+const createAppState = (set: StoreApi<AppState>['setState'], get: StoreApi<AppState>['getState']): AppState => ({
   doc: initialDocument,
+  project: createPaintBook(initialDocument),
+  pageSession: 0,
   timeline: timelineFromLayers(initialDocument.layers),
   onionSkinEnabled: false,
   viewport: { ...IDENTITY_VIEWPORT },
@@ -1389,6 +1765,7 @@ export const useStore = create<AppState>((set, get) => ({
   cloneSourceX: null,
   cloneSourceY: null,
   rev: 0,
+  previewRev: 0,
   isStroking: false,
   canUndo: false,
   canRedo: false,
@@ -1398,48 +1775,77 @@ export const useStore = create<AppState>((set, get) => ({
   currentLut: null,
 
   newDocument: (w = 1280, h = 720, name = '無題') => {
-    history.clear();
-    activeStroke = null;
-    activeLiquifyStroke = null;
-    activeMaskStroke = null;
-    const doc = createDocument(w, h, name);
-    set({
-      doc,
-      timeline: timelineFromLayers(doc.layers),
-      onionSkinEnabled: false,
-      symmetry: defaultSymmetry(w, h),
-      rev: get().rev + 1,
-      isStroking: false,
-      canUndo: false,
-      canRedo: false,
-      cloneSourceX: null,
-      cloneSourceY: null,
-      penPath: null,
-    });
+    get().loadDocument(createDocument(w, h, name));
   },
   loadDocument: (doc) => {
-    history.clear();
-    activeStroke = null;
-    activeLiquifyStroke = null;
-    activeMaskStroke = null;
-    set({
-      doc,
-      timeline: timelineFromLayers(doc.layers),
-      onionSkinEnabled: false,
-      symmetry: defaultSymmetry(doc.width, doc.height),
-      rev: get().rev + 1,
-      isStroking: false,
-      canUndo: false,
-      canRedo: false,
-      cloneSourceX: null,
-      cloneSourceY: null,
-      penPath: null,
-    });
+    set(switchActivePage(get(), doc, createPaintBook(doc)));
   },
+  loadDocumentAsync: (pending) => applyLatestLoad(pending, get().loadDocument),
   saveProjectJson: () => serializeProject(get().doc),
   loadProjectJson: (json) => {
+    loadRequest += 1;
     const doc = deserializeProject(json);
     get().loadDocument(doc);
+  },
+  saveBookJson: () => serializePaintBook(get().project),
+  loadBookJson: (json) => {
+    loadRequest += 1;
+    const project = deserializePaintBook(json);
+    const doc = project.pages.find((page) => page.id === project.activePageId);
+    if (!doc) throw new Error('Missing active page');
+    set(switchActivePage(get(), doc, project));
+  },
+  loadBookJsonAsync: (pending) => applyLatestLoad(pending, get().loadBookJson),
+  addPage: (options) => {
+    const state = get();
+    const { project } = state;
+    const {
+      width = state.doc.width,
+      height = state.doc.height,
+      name = '無題',
+    } = options ?? {};
+    if (!isValidPageSize(width, height)) throw new Error('Invalid page dimensions');
+    const doc = createDocument(width, height, name, state.doc.dpi);
+    while (project.pages.some((page) => page.id === doc.id)) doc.id = uid('doc');
+    const nextProject = { ...project, pages: [...project.pages, doc], activePageId: doc.id };
+    set(switchActivePage(state, doc, nextProject, true));
+    return doc.id;
+  },
+  selectPage: (pageId) => {
+    const state = get();
+    const { project } = state;
+    const doc = project.pages.find((page) => page.id === pageId);
+    if (!doc) return false;
+    if (pageId !== project.activePageId) {
+      set(switchActivePage(state, doc, { ...project, activePageId: pageId }, true));
+    }
+    return true;
+  },
+  movePage: (fromIndex, toIndex) => {
+    const { project } = get();
+    const isIndex = (index: number) => Number.isInteger(index) && index >= 0 && index < project.pages.length;
+    if (!isIndex(fromIndex) || !isIndex(toIndex) || fromIndex === toIndex) return false;
+    const pages = [...project.pages];
+    const [page] = pages.splice(fromIndex, 1);
+    pages.splice(toIndex, 0, page);
+    set({ project: { ...project, pages } });
+    return true;
+  },
+  removePage: (pageId) => {
+    const state = get();
+    const { project } = state;
+    if (project.pages.length <= 1) return false;
+    const pageIndex = project.pages.findIndex((page) => page.id === pageId);
+    if (pageIndex < 0) return false;
+    const pages = project.pages.filter((page) => page.id !== pageId);
+    if (pageId === project.activePageId) {
+      const doc = pages[Math.min(pageIndex, pages.length - 1)];
+      set(switchActivePage(state, doc, { ...project, pages, activePageId: doc.id }, true));
+    } else {
+      inactiveTimelines.delete(pageId);
+      set({ project: { ...project, pages } });
+    }
+    return true;
   },
   exportSvg: () => documentToSvg(get().doc),
   captureCurrentFrame: () => {
@@ -1497,7 +1903,10 @@ export const useStore = create<AppState>((set, get) => ({
   insertTweenFrames: (index, count, easing) => {
     const { doc, timeline } = get();
     const savedTimeline = snapshotCurrentTimelineFrame(timeline, doc);
-    set({ timeline: buildTweenInsertion(savedTimeline, index, count, easing) });
+    const previousFrames = new Set(savedTimeline.frames);
+    const inserted = buildTweenInsertion(savedTimeline, index, count, easing);
+    const frames = inserted.frames.map((frame) => previousFrames.has(frame) ? frame : { ...frame, id: nextAnimFrameId() });
+    set({ timeline: { ...inserted, frames } });
   },
   exportGif: () => {
     const { doc, timeline } = get();
@@ -1519,12 +1928,14 @@ export const useStore = create<AppState>((set, get) => ({
   setTool: (t) => set({ tool: t }),
   setBrush: (patch) => set({ brush: { ...get().brush, ...patch } }),
   importSutBrush: async (bytes, opts) => {
+    const { parseSutBrush, sutToBrushSettings } = await import('../io/sut');
     const sut = await parseSutBrush(bytes);
     const settings = sutToBrushSettings(sut);
 
     // 任意形状 tip(PNG)を取り出してデコード。失敗しても throw せず tip 無しで続行。
     if (opts?.decodeTip) {
       try {
+        const { extractPngFromBlob } = await import('../io/sut-tip');
         const png = extractPngFromBlob(bytes);
         if (png) {
           const decoded = await opts.decodeTip(png);
@@ -1633,10 +2044,11 @@ export const useStore = create<AppState>((set, get) => ({
     activeStroke = {
       engine,
       layerId: layer.id,
-      before: layer.pixels.slice(),
+      before: captureStrokeSnapshot(layer.pixels),
       color: primary,
+      coverageExposed: false,
     };
-    set({ isStroking: true, rev: get().rev + 1 });
+    set({ isStroking: true, previewRev: get().previewRev + 1 });
   },
   extendStroke: (s) => {
     if (activeMaskStroke) {
@@ -1653,7 +2065,7 @@ export const useStore = create<AppState>((set, get) => ({
     }
     if (!activeStroke) return;
     activeStroke.engine.addSample(s);
-    set({ rev: get().rev + 1 });
+    set({ previewRev: get().previewRev + 1 });
   },
   endStroke: () => {
     if (activeMaskStroke) {
@@ -1678,14 +2090,18 @@ export const useStore = create<AppState>((set, get) => ({
     const { doc } = get();
     const layer = findLayer(doc, st.layerId);
     if (layer?.pixels) {
-      st.engine.commit(layer.pixels, st.color, doc.selection?.mask ?? null);
+      // バウンデッドコミットはエンジンがドキュメント寸法と一致し、かつ coverage が
+      // 外部へ露出していない(スタンプ外への直接書き込みがあり得ない)ときのみ安全。
+      const stampBounds = !st.coverageExposed
+        && doc.width === st.engine.width && doc.height === st.engine.height;
+      st.engine.commit(layer.pixels, st.color, doc.selection?.mask ?? null, stampBounds);
       const before = st.before;
-      const after = layer.pixels.slice();
       const lid = st.layerId;
-      history.push(pixelSnapshotCommand(
+      history.push(pixelDiffCommand(
         st.engine.isErase() ? '消しゴム' : 'ブラシ',
         () => findLayer(get().doc, lid)?.pixels,
-        before, after,
+        before, layer.pixels,
+        st.coverageExposed ? undefined : parkSnapshot,
       ));
     }
     activeStroke = null;
@@ -1986,11 +2402,12 @@ export const useStore = create<AppState>((set, get) => ({
       label: 'テキストレイヤー作成',
       undo: () => {
         const currentDoc = get().doc;
+        const layers = currentDoc.layers.filter((item) => item.id !== layer.id);
         set({
           doc: {
             ...currentDoc,
-            layers: currentDoc.layers.filter((item) => item.id !== layer.id),
-            activeLayerId: previousActiveLayerId,
+            layers,
+            activeLayerId: previousActiveLayerId === null ? null : validActiveLayerId(layers, previousActiveLayerId),
           },
         });
       },
@@ -2054,11 +2471,12 @@ export const useStore = create<AppState>((set, get) => ({
       label: 'シェイプレイヤー作成',
       undo: () => {
         const currentDoc = get().doc;
+        const layers = currentDoc.layers.filter((item) => item.id !== layer.id);
         set({
           doc: {
             ...currentDoc,
-            layers: currentDoc.layers.filter((item) => item.id !== layer.id),
-            activeLayerId: previousActiveLayerId,
+            layers,
+            activeLayerId: previousActiveLayerId === null ? null : validActiveLayerId(layers, previousActiveLayerId),
           },
         });
       },
@@ -2087,11 +2505,12 @@ export const useStore = create<AppState>((set, get) => ({
       label: 'ベクターレイヤー作成',
       undo: () => {
         const currentDoc = get().doc;
+        const layers = currentDoc.layers.filter((item) => item.id !== layer.id);
         set({
           doc: {
             ...currentDoc,
-            layers: currentDoc.layers.filter((item) => item.id !== layer.id),
-            activeLayerId: previousActiveLayerId,
+            layers,
+            activeLayerId: previousActiveLayerId === null ? null : validActiveLayerId(layers, previousActiveLayerId),
           },
         });
       },
@@ -2193,8 +2612,22 @@ export const useStore = create<AppState>((set, get) => ({
     return pointsAlongPath(sub.path, spacing, offset);
   },
 
-  setSelection: (sel) => set({ doc: { ...get().doc, selection: sel }, rev: get().rev + 1 }),
-  selectRect: (bounds) => {
+  setSelection: (sel, mode = 'replace') => {
+    const { doc } = get();
+    if (mode !== 'replace' && !sel) return;
+    if (mode === 'replace') {
+      set({ doc: { ...doc, selection: sel } });
+      return;
+    }
+    if (!doc.selection) {
+      if (mode !== 'add') return;
+      set({ doc: { ...doc, selection: sel } });
+      return;
+    }
+    const next = combineSelection(doc.selection, sel!, mode);
+    set({ doc: { ...doc, selection: next } });
+  },
+  selectRect: (bounds, mode = 'replace') => {
     const { doc } = get();
     const mask = rectMask(doc.width, doc.height, {
       x: bounds.x,
@@ -2202,9 +2635,9 @@ export const useStore = create<AppState>((set, get) => ({
       rw: bounds.w,
       rh: bounds.h,
     });
-    set({ doc: { ...doc, selection: { mask, width: doc.width, height: doc.height } }, rev: get().rev + 1 });
+    get().setSelection({ mask, width: doc.width, height: doc.height }, mode);
   },
-  selectEllipse: (bounds) => {
+  selectEllipse: (bounds, mode = 'replace') => {
     const { doc } = get();
     const mask = ellipseMask(doc.width, doc.height, {
       cx: bounds.x + bounds.w / 2,
@@ -2212,9 +2645,9 @@ export const useStore = create<AppState>((set, get) => ({
       rx: Math.abs(bounds.w) / 2,
       ry: Math.abs(bounds.h) / 2,
     });
-    set({ doc: { ...doc, selection: { mask, width: doc.width, height: doc.height } }, rev: get().rev + 1 });
+    get().setSelection({ mask, width: doc.width, height: doc.height }, mode);
   },
-  magicWandSelectAt: (x, y, tolerance, contiguous) => {
+  magicWandSelectAt: (x, y, tolerance, contiguous, mode = 'replace') => {
     const { doc } = get();
     const layer = activeLayer(doc);
     if (!layer?.pixels) return;
@@ -2222,18 +2655,18 @@ export const useStore = create<AppState>((set, get) => ({
     const ix = Math.floor(x);
     const iy = Math.floor(y);
     const mask = selectionMaskFromColor(layer.pixels, doc.width, doc.height, ix, iy, { tolerance, contiguous });
-    set({ doc: { ...doc, selection: { mask, width: doc.width, height: doc.height } }, rev: get().rev + 1 });
+    get().setSelection({ mask, width: doc.width, height: doc.height }, mode);
   },
   selectAllArea: () => {
     const { doc } = get();
-    set({ doc: { ...doc, selection: selectAll(doc.width, doc.height) }, rev: get().rev + 1 });
+    get().setSelection(selectAll(doc.width, doc.height));
   },
   invertSelectionArea: () => {
     const { doc } = get();
     if (!doc.selection) { get().selectAllArea(); return; }
-    set({ doc: { ...doc, selection: invertSelection(doc.selection) }, rev: get().rev + 1 });
+    get().setSelection(invertSelection(doc.selection));
   },
-  clearSelection: () => set({ doc: { ...get().doc, selection: null }, rev: get().rev + 1 }),
+  clearSelection: () => get().setSelection(null),
   fillSelectionWithPrimary: () => {
     const { doc, primary } = get();
     const layer = activeLayer(doc);
@@ -2245,17 +2678,17 @@ export const useStore = create<AppState>((set, get) => ({
   growSelectionBy: (px) => {
     const { doc } = get();
     if (!doc.selection) return;
-    set({ doc: { ...doc, selection: growSelection(doc.selection, px) }, rev: get().rev + 1 });
+    get().setSelection(growSelection(doc.selection, px));
   },
   shrinkSelectionBy: (px) => {
     const { doc } = get();
     if (!doc.selection) return;
-    set({ doc: { ...doc, selection: shrinkSelection(doc.selection, px) }, rev: get().rev + 1 });
+    get().setSelection(shrinkSelection(doc.selection, px));
   },
   featherSelectionBy: (px) => {
     const { doc } = get();
     if (!doc.selection) return;
-    set({ doc: { ...doc, selection: featherSelection(doc.selection, px) }, rev: get().rev + 1 });
+    get().setSelection(featherSelection(doc.selection, px));
   },
 
   addLayer: () => {
@@ -2331,33 +2764,27 @@ export const useStore = create<AppState>((set, get) => ({
     if (!doc.selection) return;
 
     const bounds = selectionBounds(doc.selection);
-    if (!bounds) return;
+    if (!bounds || !isValidPageSize(bounds.w, bounds.h)) return;
 
-    const before = cloneDocumentSnapshot(doc);
-    const after = cloneDocumentSnapshot(cropDocument(doc, bounds));
-    history.push({
-      label: '選択範囲でクロップ',
-      undo: () => set({ doc: cloneDocumentSnapshot(before), rev: get().rev + 1 }),
-      redo: () => set({ doc: cloneDocumentSnapshot(after), rev: get().rev + 1 }),
-    });
-    set({ doc: cloneDocumentSnapshot(after), rev: get().rev + 1, canUndo: history.canUndo(), canRedo: history.canRedo() });
+    changeDocumentDimensions(
+      get, set, '選択範囲でクロップ',
+      (page) => cropDocument(page, bounds),
+      (page) => cropDocument(page, { x: -bounds.x, y: -bounds.y, w: doc.width, h: doc.height }),
+    );
   },
   resizeCanvasTo: (w, h, anchor) => {
     const { doc } = get();
-    if (!Number.isFinite(w) || !Number.isFinite(h)) return;
-
     const width = Math.trunc(w);
     const height = Math.trunc(h);
-    if (width <= 0 || height <= 0 || (width === doc.width && height === doc.height)) return;
+    if (!isValidPageSize(width, height) || (width === doc.width && height === doc.height)) return;
 
-    const before = cloneDocumentSnapshot(doc);
-    const after = cloneDocumentSnapshot(resizeCanvas(doc, { w: width, h: height, anchor }));
-    history.push({
-      label: 'キャンバスサイズ変更',
-      undo: () => set({ doc: cloneDocumentSnapshot(before), rev: get().rev + 1 }),
-      redo: () => set({ doc: cloneDocumentSnapshot(after), rev: get().rev + 1 }),
-    });
-    set({ doc: cloneDocumentSnapshot(after), rev: get().rev + 1, canUndo: history.canUndo(), canRedo: history.canRedo() });
+    const x = anchor === 'center' ? Math.floor((width - doc.width) / 2) : 0;
+    const y = anchor === 'center' ? Math.floor((height - doc.height) / 2) : 0;
+    changeDocumentDimensions(
+      get, set, 'キャンバスサイズ変更',
+      (page) => resizeCanvas(page, { w: width, h: height, anchor }),
+      (page) => cropDocument(page, { x, y, w: doc.width, h: doc.height }),
+    );
   },
   alignActiveLayer: (mode) => {
     const { doc } = get();
@@ -2454,6 +2881,14 @@ export const useStore = create<AppState>((set, get) => ({
   },
   moveLayerToGroupAction: (layerId, groupId) => {
     const { doc } = get();
+    const groups = new Map(doc.layers
+      .filter((layer) => layer.kind === 'group')
+      .map((layer) => [layer.id, layer.children ?? []]));
+    const descendants = new Set([layerId]);
+    for (const id of descendants) {
+      if (id === groupId) return;
+      for (const childId of groups.get(id) ?? []) descendants.add(childId);
+    }
     set({ doc: addToGroup(doc, layerId, groupId), rev: get().rev + 1 });
   },
   removeLayerFromGroupAction: (layerId, groupId) => {
@@ -3046,4 +3481,10 @@ export const useStore = create<AppState>((set, get) => ({
     set({ rev: get().rev + 1, canUndo: history.canUndo(), canRedo: history.canRedo() });
   },
   bump: () => set({ rev: get().rev + 1 }),
-}));
+});
+
+export const useStore = create<AppState>((baseSet, get, api) => {
+  const set = setActiveDocument(baseSet);
+  api.setState = set;
+  return createAppState(set, get);
+});

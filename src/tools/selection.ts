@@ -88,19 +88,123 @@ export function lassoSelection(
   const mask = makeMask(width, height);
   if (points.length < 3) return { mask, width, height };
 
+  if (!Number.isInteger(width) || !Number.isInteger(height) || !isSafeGeometry(points)) {
+    return lassoSelectionLegacy(mask, width, height, points);
+  }
+
+  const n = points.length;
+  const edges: ScanEdge[] = [];
+
+  for (let i = 0; i < n; i++) {
+    const a = points[i];
+    const b = points[(i + 1) % n];
+    const ay = a.y;
+    const by = b.y;
+    const minY = ay < by ? ay : by;
+    const maxY = ay < by ? by : ay;
+    const first = Math.ceil(minY - 0.5);
+    const last = Math.ceil(maxY - 0.5);
+    if (last <= 0 || first >= height) continue;
+    edges.push({ ax: a.x, ay, bx: b.x, by, first, last });
+  }
+
+  edges.sort((p, q) => p.first - q.first);
+
+  const xs: number[] = [];
+  const active: ScanEdge[] = [];
+  let next = 0;
+  let startRow = 0;
+  if (edges.length > 0) {
+    startRow = edges[0].first;
+    if (startRow < 0) startRow = 0;
+  } else {
+    startRow = height;
+  }
+
+  for (let py = startRow; py < height; py++) {
+    while (next < edges.length && edges[next].first <= py) {
+      const edge = edges[next++];
+      if (edge.last > py) active.push(edge);
+    }
+
+    const cy = py + 0.5;
+    xs.length = 0;
+    let write = 0;
+    for (let read = 0; read < active.length; read++) {
+      const edge = active[read];
+      if (edge.last <= py) continue;
+      active[write++] = edge;
+      const t = (cy - edge.ay) / (edge.by - edge.ay);
+      xs.push(edge.ax + t * (edge.bx - edge.ax));
+    }
+    active.length = write;
+
+    if (xs.length === 0) {
+      if (next >= edges.length) break;
+      const nextStart = edges[next].first;
+      if (nextStart > py) py = nextStart - 1;
+      continue;
+    }
+    xs.sort((p, q) => p - q);
+
+    const rowOffset = py * width;
+    for (let k = 0; k + 1 < xs.length; k += 2) {
+      const startX = Math.max(0, Math.ceil(xs[k]));
+      const endX = Math.min(width, Math.ceil(xs[k + 1]));
+      if (startX < endX) {
+        mask.fill(255, rowOffset + startX, rowOffset + endX);
+      }
+    }
+  }
+
+  return { mask, width, height };
+}
+
+interface ScanEdge {
+  ax: number;
+  ay: number;
+  bx: number;
+  by: number;
+  first: number;
+  last: number;
+}
+
+function isSafeGeometry(points: { x: number; y: number }[]): boolean {
+  const n = points.length;
+  for (let i = 0; i < n; i++) {
+    const a = points[i];
+    const b = points[(i + 1) % n];
+    if (
+      !Number.isFinite(a.x) ||
+      !Number.isFinite(a.y) ||
+      !Number.isFinite(b.x) ||
+      !Number.isFinite(b.y) ||
+      !Number.isFinite(b.x - a.x) ||
+      !Number.isFinite(b.y - a.y)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function lassoSelectionLegacy(
+  mask: Uint8ClampedArray,
+  width: number,
+  height: number,
+  points: { x: number; y: number }[],
+): Selection {
   const n = points.length;
 
   for (let py = 0; py < height; py++) {
-    const cy = py + 0.5; // ピクセル中心の y 座標
+    const cy = py + 0.5;
 
-    // 行ごとに x 座標の交差点を集めてソートし、偶奇ルールで塗る
     const xs: number[] = [];
     for (let i = 0; i < n; i++) {
       const a = points[i];
       const b = points[(i + 1) % n];
       const ay = a.y;
       const by = b.y;
-      // 辺が cy をまたいでいる場合のみ（端点の重複を避けるため半開区間）
       if ((ay <= cy && by > cy) || (by <= cy && ay > cy)) {
         const t = (cy - ay) / (by - ay);
         xs.push(a.x + t * (b.x - a.x));
@@ -108,10 +212,7 @@ export function lassoSelection(
     }
     xs.sort((p, q) => p - q);
 
-    // 偶奇塗りつぶし: [xs[0]..xs[1]], [xs[2]..xs[3]], ...
     for (let k = 0; k + 1 < xs.length; k += 2) {
-      // Half-open span [xs[k], xs[k+1]): ceil on both ends so an edge that
-      // crosses exactly on an integer x does not over-fill by one column.
       const startX = Math.max(0, Math.ceil(xs[k]));
       const endX = Math.min(width, Math.ceil(xs[k + 1]));
       for (let px = startX; px < endX; px++) {

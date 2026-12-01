@@ -1,7 +1,7 @@
 import { useEffect, useRef, useCallback, useMemo, useReducer } from 'react';
-import { useStore, getActiveStroke } from '../state/store';
+import { useStore, getActiveStrokeForPreview, selectionCombineMode } from '../state/store';
 import { compositeAuto } from '../core/gpu-compositor';
-import { rectSelection, lassoSelection } from '../tools/selection';
+import { lassoSelection, type SelectionCombineMode } from '../tools/selection';
 import type { PointerSample, Selection } from '../types';
 
 /** screen px -> document px, inverting pan/rotate/zoom (applied in that order). */
@@ -39,9 +39,9 @@ function selectionBounds(sel: Selection | null) {
 
 type Gesture =
   | { type: 'move'; startX: number; startY: number; lastX: number; lastY: number }
-  | { type: 'rect'; startX: number; startY: number; lastX: number; lastY: number }
+  | { type: 'rect'; startX: number; startY: number; lastX: number; lastY: number; mode: SelectionCombineMode }
   | { type: 'shape'; startX: number; startY: number; lastX: number; lastY: number }
-  | { type: 'lasso'; points: { x: number; y: number }[] };
+  | { type: 'lasso'; points: { x: number; y: number }[]; mode: SelectionCombineMode };
 
 export function Canvas() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -49,6 +49,7 @@ export function Canvas() {
   const doc = useStore((s) => s.doc);
   const viewport = useStore((s) => s.viewport);
   const rev = useStore((s) => s.rev);
+  const previewRev = useStore((s) => s.previewRev);
   const tool = useStore((s) => s.tool);
   const isStroking = useStore((s) => s.isStroking);
 
@@ -59,16 +60,17 @@ export function Canvas() {
   const floodFillAt = useStore((s) => s.floodFillAt);
   const moveActiveLayer = useStore((s) => s.moveActiveLayer);
   const setSelection = useStore((s) => s.setSelection);
+  const selectRect = useStore((s) => s.selectRect);
   const setViewport = useStore((s) => s.setViewport);
   const addShapeLayer = useStore((s) => s.addShapeLayer);
 
   const panState = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
   const gesture = useRef<Gesture | null>(null);
-  const [, forceDraw] = useReducer((n: number) => n + 1, 0);
+  const [gestureRev, forceDraw] = useReducer((n: number) => n + 1, 0);
 
   const marquee = useMemo(() => selectionBounds(doc.selection), [doc.selection]);
 
-  // Recomposite the document whenever it changes.
+  // Recomposite only when actual compositor inputs change (not on selection-only doc updates).
   useEffect(() => {
     if (!offscreenRef.current) offscreenRef.current = document.createElement('canvas');
     const off = offscreenRef.current;
@@ -76,9 +78,8 @@ export function Canvas() {
     off.height = doc.height;
     const octx = off.getContext('2d')!;
     octx.putImageData(compositeAuto(doc), 0, 0);
-    draw();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [doc, rev]);
+    // The display effect runs after recomposition on doc/rev changes.
+  }, [doc.id, doc.width, doc.height, doc.layers, rev]);
 
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
@@ -97,27 +98,47 @@ export function Canvas() {
     ctx.drawImage(off, 0, 0);
 
     // live stroke overlay
-    const st = getActiveStroke();
-    if (st) {
-      const cov = st.engine.coverage;
-      const overlay = new Uint8ClampedArray(doc.width * doc.height * 4);
+    const st = getActiveStrokeForPreview();
+    const bounds = st?.engine.getBounds() ?? null;
+    if (st && bounds) {
+      const coverage = st.engine.coverage;
       const erase = st.engine.isErase();
-      for (let i = 0; i < cov.length; i++) {
-        const a = cov[i];
-        if (a <= 0) continue;
-        const o = i * 4;
-        if (erase) {
-          overlay[o] = 255; overlay[o + 1] = 255; overlay[o + 2] = 255; overlay[o + 3] = a * 128;
-        } else {
-          overlay[o] = st.color.r; overlay[o + 1] = st.color.g; overlay[o + 2] = st.color.b; overlay[o + 3] = a * 255;
+      // Mid-stroke resize retains the legacy flat coverage indexing.
+      const sizeMismatch = st.engine.width !== doc.width || st.engine.height !== doc.height;
+      // Keep a transparent edge for filtering when the canvas is zoomed out.
+      const x0 = sizeMismatch ? 0 : Math.max(0, bounds.x - 1);
+      const y0 = sizeMismatch ? 0 : Math.max(0, bounds.y - 1);
+      const x1 = sizeMismatch ? doc.width : Math.min(doc.width, bounds.x + bounds.w + 1);
+      const y1 = sizeMismatch ? doc.height : Math.min(doc.height, bounds.y + bounds.h + 1);
+      const w = x1 - x0;
+      const h = y1 - y0;
+      if (w > 0 && h > 0) {
+        const overlay = new Uint8ClampedArray(w * h * 4);
+        const red = erase ? 255 : st.color.r;
+        const green = erase ? 255 : st.color.g;
+        const blue = erase ? 255 : st.color.b;
+        const alpha = erase ? 128 : 255;
+        for (let py = 0; py < h; py += 1) {
+          const srcRow = (y0 + py) * doc.width + x0;
+          const dstRow = py * w;
+          const rowWidth = Math.min(w, coverage.length - srcRow);
+          for (let px = 0; px < rowWidth; px += 1) {
+            const a = coverage[srcRow + px];
+            if (a <= 0) continue;
+            const offset = (dstRow + px) * 4;
+            overlay[offset] = red;
+            overlay[offset + 1] = green;
+            overlay[offset + 2] = blue;
+            overlay[offset + 3] = a * alpha;
+          }
         }
+        const tmp = document.createElement('canvas');
+        tmp.width = w; tmp.height = h;
+        tmp.getContext('2d')!.putImageData(new ImageData(overlay, w, h), 0, 0);
+        ctx.globalCompositeOperation = erase ? 'destination-out' : 'source-over';
+        ctx.drawImage(tmp, x0, y0);
+        ctx.globalCompositeOperation = 'source-over';
       }
-      const tmp = document.createElement('canvas');
-      tmp.width = doc.width; tmp.height = doc.height;
-      tmp.getContext('2d')!.putImageData(new ImageData(overlay, doc.width, doc.height), 0, 0);
-      ctx.globalCompositeOperation = erase ? 'destination-out' : 'source-over';
-      ctx.drawImage(tmp, 0, 0);
-      ctx.globalCompositeOperation = 'source-over';
     }
 
     // selection marquee (dashed bounding box)
@@ -152,16 +173,21 @@ export function Canvas() {
     ctx.restore();
   }, [doc, viewport, marquee]);
 
-  useEffect(() => { draw(); }, [draw, isStroking, rev]);
+  // Live coverage updates bump previewRev only; redraw the overlay without
+  // re-compositing the committed document (that effect depends on doc/rev).
+  useEffect(() => { draw(); }, [draw, isStroking, rev, previewRev, gestureRev]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const resize = () => {
       const parent = canvas.parentElement!;
-      canvas.width = parent.clientWidth;
-      canvas.height = parent.clientHeight;
-      draw();
+      const width = parent.clientWidth;
+      const height = parent.clientHeight;
+      let resized = false;
+      if (canvas.width !== width) { canvas.width = width; resized = true; }
+      if (canvas.height !== height) { canvas.height = height; resized = true; }
+      if (resized) draw();
     };
     resize();
     window.addEventListener('resize', resize);
@@ -186,11 +212,14 @@ export function Canvas() {
   const onPointerDown = (e: React.PointerEvent) => {
     canvasRef.current!.setPointerCapture(e.pointerId);
     const middle = e.button === 1;
-    if (tool === 'pan' || middle || (e.shiftKey && tool !== 'select-rect')) {
+    const selectionTool = tool === 'select-rect' || tool === 'select-lasso'
+      || tool === 'select-ellipse' || tool === 'magic-wand';
+    if (tool === 'pan' || middle || (e.shiftKey && !selectionTool)) {
       panState.current = { x: e.clientX, y: e.clientY, panX: viewport.panX, panY: viewport.panY };
       return;
     }
     const s = sampleFrom(e);
+    const mode = selectionCombineMode(e);
     switch (tool) {
       case 'eyedropper': pickColorAt(s.x, s.y); break;
       case 'fill': floodFillAt(s.x, s.y); break;
@@ -199,9 +228,13 @@ export function Canvas() {
       case 'liquify': beginStroke(s); break;
       case 'move':
       case 'transform': gesture.current = { type: 'move', startX: s.x, startY: s.y, lastX: s.x, lastY: s.y }; break;
-      case 'select-rect': gesture.current = { type: 'rect', startX: s.x, startY: s.y, lastX: s.x, lastY: s.y }; break;
+      case 'select-rect':
+        gesture.current = { type: 'rect', startX: s.x, startY: s.y, lastX: s.x, lastY: s.y, mode };
+        break;
       case 'shape': gesture.current = { type: 'shape', startX: s.x, startY: s.y, lastX: s.x, lastY: s.y }; break;
-      case 'select-lasso': gesture.current = { type: 'lasso', points: [{ x: s.x, y: s.y }] }; break;
+      case 'select-lasso':
+        gesture.current = { type: 'lasso', points: [{ x: s.x, y: s.y }], mode };
+        break;
     }
   };
 
@@ -237,15 +270,21 @@ export function Canvas() {
       moveActiveLayer(g.lastX - g.startX, g.lastY - g.startY);
     } else if (g.type === 'rect') {
       const w = Math.abs(g.lastX - g.startX), h = Math.abs(g.lastY - g.startY);
-      if (w < 1 || h < 1) setSelection(null);
-      else setSelection(rectSelection(doc.width, doc.height, g.startX, g.startY, g.lastX, g.lastY));
+      if (w < 1 || h < 1) setSelection(null, g.mode);
+      else {
+        const minX = Math.floor(Math.min(g.startX, g.lastX));
+        const minY = Math.floor(Math.min(g.startY, g.lastY));
+        const maxX = Math.ceil(Math.max(g.startX, g.lastX));
+        const maxY = Math.ceil(Math.max(g.startY, g.lastY));
+        selectRect({ x: minX, y: minY, w: maxX - minX, h: maxY - minY }, g.mode);
+      }
     } else if (g.type === 'shape') {
       const x = Math.min(g.startX, g.lastX), y = Math.min(g.startY, g.lastY);
       const width = Math.abs(g.lastX - g.startX), height = Math.abs(g.lastY - g.startY);
       if (width >= 1 && height >= 1) addShapeLayer({ x, y, width, height });
     } else if (g.type === 'lasso') {
-      if (g.points.length >= 3) setSelection(lassoSelection(doc.width, doc.height, g.points));
-      else setSelection(null);
+      if (g.points.length >= 3) setSelection(lassoSelection(doc.width, doc.height, g.points), g.mode);
+      else setSelection(null, g.mode);
     }
     forceDraw();
   };
@@ -254,6 +293,14 @@ export function Canvas() {
     if (panState.current) { panState.current = null; return; }
     if (gesture.current) { finishGesture(); }
     else if (isStroking) endStroke();
+    try { canvasRef.current!.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+  };
+
+  const onPointerCancel = (e: React.PointerEvent) => {
+    if (!panState.current && !gesture.current) return;
+    panState.current = null;
+    gesture.current = null;
+    forceDraw();
     try { canvasRef.current!.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
   };
 
@@ -272,6 +319,7 @@ export function Canvas() {
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
+        onPointerCancel={onPointerCancel}
         onPointerLeave={onPointerUp}
         onWheel={onWheel}
       />

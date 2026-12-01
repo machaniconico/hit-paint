@@ -1,5 +1,6 @@
 import type { RGBA } from '../types';
-import { glyph } from './font5x7';
+import { glyph, hasGlyph } from './font5x7';
+import { rasterizeNativeGlyph, type NativeGlyphBitmap } from './native-glyph';
 
 export interface RenderTextOptions {
   text: string;
@@ -49,7 +50,7 @@ export function renderText(
       continue;
     }
 
-    drawGlyph(pixels, width, height, penX, penY, glyph(ch), opts.color, srcA, scale, opts.mask ?? null);
+    drawGlyphCell(pixels, width, height, penX, penY, ch, opts.color, srcA, scale, opts.mask ?? null);
     penX += GLYPH_WIDTH * scale + letterSpacing;
   }
 }
@@ -72,6 +73,66 @@ export function measureText(text: string, opts: MeasureTextOptions = {}): TextMe
   };
 }
 
+/**
+ * 1文字を描く共有 blit 経路(renderText と renderPositionedGlyphs の双方が通る)。
+ * - font5x7 収録文字: ビットマップ drawGlyph へ(従来どおりのビット描画)。
+ * - 未収録文字(日本語等): rasterizeNativeGlyph で 5x7 セル相当
+ *   (GLYPH_WIDTH*scale x GLYPH_HEIGHT*scale) の alpha カバレッジを取得して描く。
+ *   カバレッジは compositePixel の色/選択マスク合成計算に通すのみで、
+ *   位置決め・送り幅はビットマップと完全に同一規約。
+ * - Canvas 不可(headless 等)なら null が返り、何も描かない(従来の未収録挙動)。
+ */
+export function drawGlyphCell(
+  pixels: Uint8ClampedArray,
+  width: number,
+  height: number,
+  x: number,
+  y: number,
+  char: string,
+  color: RGBA,
+  srcA: number,
+  scale: number,
+  mask: Uint8ClampedArray | null,
+): void {
+  if (hasGlyph(char)) {
+    drawGlyph(pixels, width, height, x, y, glyph(char), color, srcA, scale, mask);
+    return;
+  }
+  const cellWidth = GLYPH_WIDTH * scale;
+  const cellHeight = GLYPH_HEIGHT * scale;
+  if (x >= width || y >= height || x + cellWidth <= 0 || y + cellHeight <= 0) return;
+
+  const bitmap = rasterizeNativeGlyph(char, cellWidth, cellHeight);
+  if (!bitmap) return;
+  drawNativeGlyph(pixels, width, height, x, y, bitmap, color, srcA, mask);
+}
+
+function drawNativeGlyph(
+  pixels: Uint8ClampedArray,
+  width: number,
+  height: number,
+  x: number,
+  y: number,
+  bitmap: NativeGlyphBitmap,
+  color: RGBA,
+  srcA: number,
+  mask: Uint8ClampedArray | null,
+): void {
+  // 論理セルは上限超過時に文書より大きくなり得るので、反復は可視範囲に限定する。
+  const top = Math.max(0, y);
+  const bottom = Math.min(height, y + bitmap.height);
+  const left = Math.max(0, x);
+  const right = Math.min(width, x + bitmap.width);
+
+  for (let py = top; py < bottom; py++) {
+    for (let px = left; px < right; px++) {
+      const coverage = bitmap.sampleAlpha(px - x, py - y);
+      if (coverage <= 0) continue;
+      compositePixel(pixels, width, px, py, color, srcA, mask, coverage);
+    }
+  }
+}
+
 function drawGlyph(
   pixels: Uint8ClampedArray,
   width: number,
@@ -87,24 +148,32 @@ function drawGlyph(
   for (let gy = 0; gy < GLYPH_HEIGHT; gy++) {
     const row = rows[gy] ?? 0;
     if (row === 0) continue;
+    const blockY = y + gy * scale;
+    const top = Math.max(0, blockY);
+    const bottom = Math.min(height, blockY + scale);
+    if (top >= bottom) continue;
 
     for (let gx = 0; gx < GLYPH_WIDTH; gx++) {
       if (((row >> (GLYPH_WIDTH - 1 - gx)) & 1) === 0) continue;
+      const blockX = x + gx * scale;
+      const left = Math.max(0, blockX);
+      const right = Math.min(width, blockX + scale);
+      if (left >= right) continue;
 
-      for (let sy = 0; sy < scale; sy++) {
-        const py = y + gy * scale + sy;
-        if (py < 0 || py >= height) continue;
-
-        for (let sx = 0; sx < scale; sx++) {
-          const px = x + gx * scale + sx;
-          if (px < 0 || px >= width) continue;
-          compositePixel(pixels, width, px, py, color, srcA, mask);
+      for (let py = top; py < bottom; py++) {
+        for (let px = left; px < right; px++) {
+          compositePixel(pixels, width, px, py, color, srcA, mask, 255);
         }
       }
     }
   }
 }
 
+/**
+ * 1px を合成する。coverage はグリフのカバレッジ(ビットマップは 255 = 従来どおり、
+ * ネイティブグリフは alpha 0..255)。色/マスクの合成計算は coverage=255 で
+ * 従来実装と IEEE754 上も完全同一(srcA * 1 は正確)。
+ */
 function compositePixel(
   pixels: Uint8ClampedArray,
   width: number,
@@ -113,9 +182,10 @@ function compositePixel(
   color: RGBA,
   srcA: number,
   mask: Uint8ClampedArray | null,
+  coverage: number,
 ): void {
   const p = y * width + x;
-  let effectiveA = srcA;
+  let effectiveA = srcA * (coverage / 255);
   if (mask) effectiveA *= (mask[p] ?? 0) / 255;
   if (effectiveA <= 0) return;
 

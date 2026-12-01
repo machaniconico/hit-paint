@@ -38,7 +38,7 @@ const BLENDS: Record<BlendMode, BlendFn> = {
 export function composite(doc: PaintDocument): ImageData {
   const { width, height } = doc;
   const out = new Uint8ClampedArray(width * height * 4); // starts transparent
-  renderLayers(doc, doc.layers, out, topLevelChildIds(doc));
+  renderLayers(doc, out);
   return new ImageData(out, width, height);
 }
 
@@ -48,63 +48,97 @@ export function flattenToRGBA(doc: PaintDocument): Uint8ClampedArray {
   return img.data;
 }
 
-function topLevelChildIds(doc: PaintDocument): Set<LayerId> {
-  const ids = new Set<LayerId>();
+function groupReferences(doc: PaintDocument): { childIds: Set<LayerId>; sharedIds: Set<LayerId> } {
+  const childIds = new Set<LayerId>();
+  const sharedIds = new Set<LayerId>();
   for (const layer of doc.layers) {
     if (layer.kind !== 'group' || !layer.children) continue;
-    for (const id of layer.children) ids.add(id);
+    for (const id of layer.children) {
+      if (childIds.has(id)) sharedIds.add(id);
+      childIds.add(id);
+    }
   }
-  return ids;
+  return { childIds, sharedIds };
 }
 
-function renderLayers(
-  doc: PaintDocument,
-  layers: Layer[],
-  out: Uint8ClampedArray,
-  skipIds?: Set<LayerId>,
-): void {
-  for (let li = 0; li < layers.length; li++) {
-    const layer = layers[li];
-    if (skipIds?.has(layer.id)) continue;
-    if (!layer.visible || layer.opacity <= 0) continue;
+function renderLayers(doc: PaintDocument, out: Uint8ClampedArray): void {
+  interface RenderFrame {
+    layers: Layer[];
+    index: number;
+    skippedCycles: number;
+    buffer?: Uint8ClampedArray;
+    group?: Layer;
+  }
+  const { childIds, sharedIds } = groupReferences(doc);
+  const stack: RenderFrame[] = [{ layers: doc.layers, index: 0, skippedCycles: 0, buffer: out }];
+  const activeGroups = new Set<Layer>();
+  const sharedBuffers = new Map<Layer, Uint8ClampedArray | null>();
+  let skippedCycles = 0;
+  let byId: Map<LayerId, Layer> | undefined;
+  const allocateBuffer = () => new Uint8ClampedArray(out.length);
+  const compositeGroup = (frame: RenderFrame, group: Layer, buffer: Uint8ClampedArray) => {
+    compositeBuffer(frame.buffer ??= allocateBuffer(), buffer, group.opacity, group.blendMode, group.mask);
+  };
 
-    if (layer.kind === 'group') {
-      const groupBuffer = renderGroup(doc, layer);
-      compositeBuffer(out, groupBuffer, layer.opacity, layer.blendMode, layer.mask);
+  while (stack.length) {
+    const frame = stack[stack.length - 1];
+    if (frame.index === frame.layers.length) {
+      stack.pop();
+      const { group, buffer } = frame;
+      if (!group) break;
+      activeGroups.delete(group);
+      // Only cache results independent of the ancestor path.
+      if (sharedIds.has(group.id) && skippedCycles === frame.skippedCycles) {
+        sharedBuffers.set(group, buffer ?? null);
+      }
+      if (buffer) compositeGroup(stack[stack.length - 1], group, buffer);
       continue;
     }
 
+    const index = frame.index++;
+    const layer = frame.layers[index];
+    if (!frame.group && childIds.has(layer.id)) continue;
+    if (!layer.visible || layer.opacity <= 0) continue;
+
+    if (layer.kind === 'group') {
+      // Older callers can pass a cyclic document directly. Skip this back edge.
+      if (!layer.children?.length) continue;
+      if (activeGroups.has(layer)) {
+        skippedCycles++;
+        continue;
+      }
+      const cached = sharedBuffers.get(layer);
+      if (cached !== undefined) {
+        if (cached) compositeGroup(frame, layer, cached);
+        continue;
+      }
+      byId ??= new Map(doc.layers.map((item) => [item.id, item]));
+      const children: Layer[] = [];
+      for (const id of layer.children) {
+        const child = byId.get(id);
+        if (child) children.push(child);
+      }
+      if (children.length) {
+        activeGroups.add(layer);
+        stack.push({ layers: children, index: 0, group: layer, skippedCycles });
+      }
+      continue;
+    }
     if (layer.kind === 'adjustment') {
-      applyAdjustmentLayer(out, doc.width, doc.height, layer);
+      if (layer.adjustment) applyAdjustmentLayer(frame.buffer ??= allocateBuffer(), doc.width, doc.height, layer);
       continue;
     }
 
     if (!layer.pixels) continue;
     compositeBuffer(
-      out,
+      frame.buffer ??= allocateBuffer(),
       layer.pixels,
       layer.opacity,
       layer.blendMode,
       layer.mask,
-      layer.clipping ? findClipMask(layers, li) : null,
+      layer.clipping ? findClipMask(frame.layers, index) : null,
     );
   }
-}
-
-function renderGroup(doc: PaintDocument, group: Layer): Uint8ClampedArray {
-  const out = new Uint8ClampedArray(doc.width * doc.height * 4);
-  if (!group.children || group.children.length === 0) return out;
-
-  const byId = new Map<LayerId, Layer>();
-  for (const layer of doc.layers) byId.set(layer.id, layer);
-
-  const children: Layer[] = [];
-  for (const id of group.children) {
-    const child = byId.get(id);
-    if (child) children.push(child);
-  }
-  renderLayers(doc, children, out);
-  return out;
 }
 
 function applyAdjustmentLayer(
@@ -191,6 +225,17 @@ function compositeBuffer(
   mask?: Uint8ClampedArray,
   clipMask?: Uint8ClampedArray | null,
 ): void {
+  if (
+    blendMode === 'normal' &&
+    opacity === 1 &&
+    !mask &&
+    !clipMask &&
+    src.length % 4 === 0
+  ) {
+    compositeNormalFullOpacity(out, src);
+    return;
+  }
+
   const blend = BLENDS[blendMode] ?? BLENDS.normal;
   for (let i = 0, p = 0; i < src.length; i += 4, p++) {
     let sa = (src[i + 3] / 255) * opacity;
@@ -214,6 +259,56 @@ function compositeBuffer(
     out[i] = ((mr * sa + dr * da * (1 - sa)) / oa) * 255;
     out[i + 1] = ((mg * sa + dg * da * (1 - sa)) / oa) * 255;
     out[i + 2] = ((mb * sa + db * da * (1 - sa)) / oa) * 255;
+    out[i + 3] = oa * 255;
+  }
+}
+
+/**
+ * Byte-exact source-over fast path for normal blend at full opacity without a
+ * layer/clip mask. Opaque source pixels and pixels over a transparent backdrop
+ * reduce to a straight copy; sparse (alpha 0) pixels keep their hidden RGB.
+ * Remaining partial-alpha pixels use the same arithmetic as compositeBuffer so
+ * rounding stays identical.
+ */
+function compositeNormalFullOpacity(
+  out: Uint8ClampedArray,
+  src: Uint8ClampedArray,
+): void {
+  for (let i = 0; i < src.length; i += 4) {
+    const sa255 = src[i + 3];
+    if (sa255 === 0) continue;
+
+    const da255 = out[i + 3];
+    if (da255 === 0 || sa255 === 255) {
+      out[i] = src[i];
+      out[i + 1] = src[i + 1];
+      out[i + 2] = src[i + 2];
+      out[i + 3] = sa255;
+      continue;
+    }
+
+    if (da255 === 255) {
+      const ia = 255 - sa255;
+      out[i] = (src[i] * sa255 + out[i] * ia) / 255;
+      out[i + 1] = (src[i + 1] * sa255 + out[i + 1] * ia) / 255;
+      out[i + 2] = (src[i + 2] * sa255 + out[i + 2] * ia) / 255;
+      out[i + 3] = 255;
+      continue;
+    }
+
+    const sa = sa255 / 255;
+    const da = da255 / 255;
+    const invSa = 1 - sa;
+    const sr = src[i] / 255, sg = src[i + 1] / 255, sb = src[i + 2] / 255;
+    const dr = out[i] / 255, dg = out[i + 1] / 255, db = out[i + 2] / 255;
+    const br = sr, bg2 = sg, bb = sb;
+    const mr = (1 - da) * sr + da * br;
+    const mg = (1 - da) * sg + da * bg2;
+    const mb = (1 - da) * sb + da * bb;
+    const oa = sa + da * invSa;
+    out[i] = ((mr * sa + dr * da * invSa) / oa) * 255;
+    out[i + 1] = ((mg * sa + dg * da * invSa) / oa) * 255;
+    out[i + 2] = ((mb * sa + db * da * invSa) / oa) * 255;
     out[i + 3] = oa * 255;
   }
 }
