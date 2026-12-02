@@ -1,6 +1,7 @@
 import { scheduleSnapshotRelease } from './snapshot-timer';
 import { createToolSlice, defaultSymmetry, type ToolSlice } from './slices/tool-slice';
 import { createSelectionSlice, type SelectionSlice } from './slices/selection-slice';
+import { createLayerSlice, editableRasterLayer, type LayerSlice } from './slices/layer-slice';
 import {
   createAnimationSlice, timelineFromLayers, clampTimelineIndex, snapshotCurrentTimelineFrame,
   type AnimationSlice,
@@ -20,15 +21,14 @@ import { applyLut as applyLutToPixels, type Lut3D } from '../color/lut';
 import { parseCubeLut, writeCubeLut } from '../io/cube';
 import { LUT_PRESETS, type LutPresetName } from '../color/lut-presets';
 import type {
-  AdjustmentSpec, BrushSettings, Layer, LayerId, PaintBook, PaintDocument, PointerSample, RGBA,
+  BrushSettings, Layer, LayerId, PaintBook, PaintDocument, PointerSample, RGBA,
 } from '../types';
 import type { TextLayerData } from '../text/text-layer';
 import {
-  createAdjustmentLayer, createDocument, createRasterLayer, createLayerMask, createGroupLayer,
+  createDocument, createRasterLayer, createLayerMask,
   findLayer, activeLayer, layerIndex, uid,
 } from '../core/document';
 import { createTextLayer, createShapeLayer, createVectorLayer } from '../domain/layer-factories';
-import { addToGroup, removeFromGroup } from '../core/group-ops';
 import { HISTORY_CONFLICT, SOURCE_DIMS_DECLINED, History, HistoryPublication, pixelDiffCommand, type Command, type HistoryDecline } from '../core/history';
 import { BLACK } from '../color/color';
 import { floodFill, fillRegion } from '../tools/fill';
@@ -37,10 +37,8 @@ import { bloatDab, pinchDab, pushDab } from '../tools/liquify';
 import { paintMaskDab } from '../tools/mask-paint';
 import { moveLayerPixels } from '../tools/transform';
 import { blurDab, burnDab, dodgeDab, sharpenDab } from '../engine/effect-brush';
-import { flipHorizontal, flipVertical, rotate180, rotate90CCW, rotate90CW } from '../tools/layer-transform';
 import type { ResizeCanvasOptions } from '../core/doc-ops';
 import { applyResizeEntry, createResizeEntry } from '../core/resize-entry';
-import { alignOffset, opaqueBounds, translatePixels, type AlignMode } from '../core/layer-bounds';
 import type { Selection } from '../types';
 import { blendBuffer } from '../core/compositor';
 import { documentToSvg } from '../io/svg';
@@ -323,12 +321,6 @@ function duotoneTuple(color: DuotoneColor): DuotoneOptions['shadow'] {
   return [color.r, color.g, color.b, color.a];
 }
 
-function editableRasterLayer(doc: PaintDocument): (Layer & { pixels: Uint8ClampedArray }) | undefined {
-  const layer = activeLayer(doc);
-  if (!layer?.pixels || layer.kind !== 'raster' || layer.locked) return;
-  return layer as Layer & { pixels: Uint8ClampedArray };
-}
-
 function pixelsEqual(a: Uint8ClampedArray | undefined, b: Uint8ClampedArray | undefined): boolean {
   if (a === undefined || b === undefined) return a === b;
   if (a.length !== b.length) return false;
@@ -336,16 +328,6 @@ function pixelsEqual(a: Uint8ClampedArray | undefined, b: Uint8ClampedArray | un
     if (a[i] !== b[i]) return false;
   }
   return true;
-}
-
-function adjustmentLayerName(type: AdjustmentSpec['type']): string {
-  switch (type) {
-    case 'brightness-contrast': return '明るさ・コントラスト';
-    case 'invert': return '階調反転';
-    case 'grayscale': return 'グレースケール';
-    case 'hue-saturation': return '色相・彩度';
-    case 'levels': return 'レベル';
-  }
 }
 
 /**
@@ -1070,35 +1052,6 @@ function selectionBounds(selection: Selection): { x: number; y: number; w: numbe
   return { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 };
 }
 
-function fitRotatedPixels(
-  rotated: { pixels: Uint8ClampedArray; width: number; height: number },
-  width: number,
-  height: number,
-): Uint8ClampedArray {
-  const out = new Uint8ClampedArray(width * height * 4);
-  const offsetX = Math.floor((width - rotated.width) / 2);
-  const offsetY = Math.floor((height - rotated.height) / 2);
-
-  for (let y = 0; y < rotated.height; y += 1) {
-    const dstY = y + offsetY;
-    if (dstY < 0 || dstY >= height) continue;
-
-    for (let x = 0; x < rotated.width; x += 1) {
-      const dstX = x + offsetX;
-      if (dstX < 0 || dstX >= width) continue;
-
-      const source = (y * rotated.width + x) * 4;
-      const target = (dstY * width + dstX) * 4;
-      out[target] = rotated.pixels[source];
-      out[target + 1] = rotated.pixels[source + 1];
-      out[target + 2] = rotated.pixels[source + 2];
-      out[target + 3] = rotated.pixels[source + 3];
-    }
-  }
-
-  return out;
-}
-
 function compositeMaskWithColor(
   target: Uint8ClampedArray,
   color: RGBA,
@@ -1166,7 +1119,7 @@ export function applyLutToBuffer(
   applyLutToPixels(pixels, width, height, lut);
 }
 
-export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice {
+export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, LayerSlice {
   doc: PaintDocument;
   project: PaintBook;
   pageSession: number;
@@ -1185,7 +1138,6 @@ export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice {
   isStroking: boolean;
   canUndo: boolean;
   canRedo: boolean;
-  maskEditMode: boolean;
   penPath: VectorPath | null;
   /** 現在のカラーグレーディング用 3D LUT(未選択なら null)。US-4304。 */
   currentLut: Lut3D | null;
@@ -1252,25 +1204,15 @@ export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice {
 
   // layers
   addLayer: () => void;
-  addAdjustmentLayer: (type: AdjustmentSpec['type'], opts?: Record<string, number>) => void;
   removeLayer: (id: LayerId) => void;
-  selectLayer: (id: LayerId) => void;
   setLayerProps: (id: LayerId, patch: Partial<Layer>) => void;
-  moveLayer: (id: LayerId, dir: -1 | 1) => void;
-  flipActiveLayer: (axis: 'h' | 'v') => void;
-  rotateActiveLayer: (dir: 'cw' | 'ccw' | '180') => void;
   cropToSelection: () => void;
   resizeCanvasTo: (w: number, h: number, anchor?: ResizeCanvasOptions['anchor']) => void;
-  alignActiveLayer: (mode: AlignMode) => void;
   applyPerspective: (dst: Quad) => void;
   applyMeshWarp: (grid: MeshGrid) => void;
   mergeDown: (id: LayerId) => void;
   addLayerMask: (id: LayerId) => void;
   removeLayerMask: (id: LayerId) => void;
-  setMaskEditMode: (on: boolean) => void;
-  addGroup: () => void;
-  moveLayerToGroupAction: (layerId: LayerId, groupId: LayerId) => void;
-  removeLayerFromGroupAction: (layerId: LayerId, groupId: LayerId) => void;
 
   // filters
   applyFilter: <T extends FilterName>(name: T, opts?: FilterOptionMap[T]) => void;
@@ -1510,6 +1452,7 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
     strokeBlocksEdits: (state) => strokeBlocksEdits(state as AppState),
     recover: (patch) => setWithStrokeRecovery(set, patch),
   }),
+  ...createLayerSlice(set, get),
   doc: initialDocument,
   project: createPaintBook(initialDocument),
   pageSession: 0,
@@ -1522,7 +1465,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
   canUndo: false,
   canRedo: false,
   historyNotice: null,
-  maskEditMode: false,
   penPath: null,
   currentLut: null,
   loadRepairs: [],
@@ -2057,14 +1999,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
     const layer = createRasterLayer(doc.width, doc.height, 'レイヤー ' + doc.layers.length);
     insertLayer(get, set, 'レイヤー作成', layer, owner);
   },
-  addAdjustmentLayer: (type, opts) => {
-    const { doc } = get();
-    const layer = createAdjustmentLayer(type, opts, adjustmentLayerName(type));
-    const idx = doc.activeLayerId ? layerIndex(doc, doc.activeLayerId) + 1 : doc.layers.length;
-    const layers = [...doc.layers];
-    layers.splice(idx, 0, layer);
-    set({ doc: { ...doc, layers, activeLayerId: layer.id }, rev: get().rev + 1 });
-  },
   removeLayer: (id) => {
     const state = get();
     const { doc } = state;
@@ -2103,7 +2037,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
 
     publishLayerChange(owner, 'レイヤー削除', apply);
   },
-  selectLayer: (id) => set({ doc: { ...get().doc, activeLayerId: id } }),
   setLayerProps: (id, patch) => {
     // History addresses a layer by its ID for the life of its frame.
     if ('id' in patch && patch.id !== id) return;
@@ -2135,45 +2068,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
       redo: () => apply(previousName, name),
     }, publication);
   },
-  moveLayer: (id, dir) => {
-    const { doc } = get();
-    const i = layerIndex(doc, id);
-    const j = i + dir;
-    if (i < 0 || j < 0 || j >= doc.layers.length) return;
-    const layers = [...doc.layers];
-    [layers[i], layers[j]] = [layers[j], layers[i]];
-    set({ doc: { ...doc, layers }, rev: get().rev + 1 });
-  },
-  flipActiveLayer: (axis) => {
-    const { doc } = get();
-    const layer = editableRasterLayer(doc);
-    if (!layer) return;
-
-    const before = layer.pixels.slice();
-    const next = axis === 'h'
-      ? flipHorizontal(layer.pixels, doc.width, doc.height)
-      : flipVertical(layer.pixels, doc.width, doc.height);
-    layer.pixels.set(next);
-    get().commitEdit(axis === 'h' ? '左右反転' : '上下反転', layer.id, before);
-  },
-  rotateActiveLayer: (dir) => {
-    const { doc } = get();
-    const layer = editableRasterLayer(doc);
-    if (!layer) return;
-
-    const before = layer.pixels.slice();
-    const next = dir === '180'
-      ? rotate180(layer.pixels, doc.width, doc.height).pixels
-      : fitRotatedPixels(
-        dir === 'cw'
-          ? rotate90CW(layer.pixels, doc.width, doc.height)
-          : rotate90CCW(layer.pixels, doc.width, doc.height),
-        doc.width,
-        doc.height,
-      );
-    layer.pixels.set(next);
-    get().commitEdit(dir === 'cw' ? '時計回りに回転' : dir === 'ccw' ? '反時計回りに回転' : '180度回転', layer.id, before);
-  },
   cropToSelection: () => {
     const { doc } = get();
     if (!doc.selection) return;
@@ -2192,21 +2086,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
     const x = anchor === 'center' ? Math.floor((width - doc.width) / 2) : 0;
     const y = anchor === 'center' ? Math.floor((height - doc.height) / 2) : 0;
     changeDocumentDimensions(get, set, 'キャンバスサイズ変更', width, height, x, y);
-  },
-  alignActiveLayer: (mode) => {
-    const { doc } = get();
-    const layer = editableRasterLayer(doc);
-    if (!layer) return;
-
-    const bounds = opaqueBounds(layer.pixels, doc.width, doc.height);
-    if (!bounds) return;
-
-    const offset = alignOffset(bounds, { w: doc.width, h: doc.height }, mode);
-    if (offset.dx === 0 && offset.dy === 0) return;
-
-    const before = layer.pixels.slice();
-    layer.pixels.set(translatePixels(layer.pixels, doc.width, doc.height, offset.dx, offset.dy));
-    get().commitEdit('レイヤー整列', layer.id, before);
   },
   applyPerspective: (dst) => warpActiveRaster(get, set, 'パース変形', perspectiveWarp, dst),
   applyMeshWarp: (grid) => warpActiveRaster(get, set, 'メッシュワープ', meshWarp, grid),
@@ -2245,32 +2124,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
         }
       },
     });
-  },
-  setMaskEditMode: (on) => set({ maskEditMode: on }),
-  addGroup: () => {
-    const { doc } = get();
-    const activeId = doc.activeLayerId;
-    const group = createGroupLayer(`グループ ${doc.layers.filter((l) => l.kind === 'group').length + 1}`, activeId ? [activeId] : []);
-    const insertAt = activeId ? layerIndex(doc, activeId) + 1 : doc.layers.length;
-    const layers = [...doc.layers];
-    layers.splice(insertAt, 0, group);
-    set({ doc: { ...doc, layers, activeLayerId: group.id }, rev: get().rev + 1 });
-  },
-  moveLayerToGroupAction: (layerId, groupId) => {
-    const { doc } = get();
-    const groups = new Map(doc.layers
-      .filter((layer) => layer.kind === 'group')
-      .map((layer) => [layer.id, layer.children ?? []]));
-    const descendants = new Set([layerId]);
-    for (const id of descendants) {
-      if (id === groupId) return;
-      for (const childId of groups.get(id) ?? []) descendants.add(childId);
-    }
-    set({ doc: addToGroup(doc, layerId, groupId), rev: get().rev + 1 });
-  },
-  removeLayerFromGroupAction: (layerId, groupId) => {
-    const { doc } = get();
-    set({ doc: removeFromGroup(doc, layerId, groupId), rev: get().rev + 1 });
   },
   applyLayerEffect: (kind, opts) => {
     const { doc, primary } = get();
