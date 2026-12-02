@@ -9,7 +9,7 @@
  */
 
 import { stampTip } from './tip-stamp';
-import type { StampBoundsReporter, TipAlpha } from './tip-stamp';
+import type { CoverageSink, StampBoundsReporter, TipAlpha } from './tip-stamp';
 
 /** 散布オフセット(打点中心からの相対 px)。 */
 export interface ScatterOffset {
@@ -112,32 +112,17 @@ export interface ScatteredTipOptions {
  * - seed/step から散布が決定論的に決まる(同入力 → 同 coverage)。
  */
 export function stampScatteredTip(
-  coverage: Float32Array,
+  coverage: Float32Array | CoverageSink,
   cw: number,
   ch: number,
   tip: TipAlpha,
   opts: ScatteredTipOptions,
 ): void {
-  const { x, y, size } = opts;
-  const rotation = opts.rotation ?? 0;
-  const flipX = opts.flipX ?? false;
-  const flow = opts.flow ?? 1;
-  const scatter = opts.scatter ?? 0;
-  const density = opts.density ?? 1;
-  const seed = opts.seed ?? 0;
-  const step = opts.step ?? 0;
+  const { x, y, scatter = 0, density = 1, seed = 0, step = 0 } = opts;
 
   // 散布条件を満たさなければ従来同等の単発スタンプ。
-  if (scatter <= 0 || density <= 1) {
-    stampTip(coverage, cw, ch, tip, {
-      x,
-      y,
-      size,
-      rotation,
-      flipX,
-      flow,
-      onBounds: opts.onBounds,
-    });
+  if (!(scatter > 0 && density > 1)) {
+    stampTip(coverage, cw, ch, tip, opts);
     return;
   }
 
@@ -146,14 +131,6 @@ export function stampScatteredTip(
   const offsets = scatterOffsets(stepSeed, density, scatter);
 
   for (const { dx, dy } of offsets) {
-    stampTip(coverage, cw, ch, tip, {
-      x: x + dx,
-      y: y + dy,
-      size,
-      rotation,
-      flipX,
-      flow,
-      onBounds: opts.onBounds,
-    });
+    stampTip(coverage, cw, ch, tip, { ...opts, x: x + dx, y: y + dy });
   }
 }

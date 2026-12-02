@@ -1,0 +1,192 @@
+export const TILE_SIZE = 64;
+export const MAX_PLANES = 5;
+
+const DEFAULT_DENSE_RATIO = 0.5;
+
+export interface TiledCoverageBufferOptions {
+  planes?: number;
+  planeCount?: number;
+  denseRatio?: number;
+}
+
+type TileData = Array<Float32Array | undefined>;
+
+interface SparsePlane {
+  tiles: TileData;
+  nonZero: number;
+}
+
+type PlaneState = SparsePlane | Float32Array;
+
+export class TiledCoverageBuffer {
+  readonly width: number;
+  readonly height: number;
+  readonly length: number;
+  readonly planeCount: number;
+
+  private readonly tileCols: number;
+  private readonly edgeWidth: number;
+  private readonly edgeHeight: number;
+  private readonly denseThreshold: number;
+  private readonly planes: Array<PlaneState | null>;
+
+  constructor(width: number, height: number, planes?: number | TiledCoverageBufferOptions) {
+    if (![width, height].every((size) => Number.isInteger(size) && size >= 0)) {
+      throw new RangeError(`TiledCoverageBuffer: invalid dimensions ${width}x${height}`);
+    }
+
+    const options = typeof planes === 'object' && planes !== null ? planes : null;
+    const count = typeof planes === 'number'
+      ? planes
+      : options?.planeCount ?? options?.planes ?? MAX_PLANES;
+    if (!Number.isInteger(count) || count < 1 || count > MAX_PLANES) {
+      throw new RangeError(`TiledCoverageBuffer: invalid plane count ${count}`);
+    }
+
+    const ratio = options?.denseRatio ?? DEFAULT_DENSE_RATIO;
+    const normalizedRatio = Number.isFinite(ratio) ? Math.min(1, Math.max(0, ratio)) : DEFAULT_DENSE_RATIO;
+
+    this.width = width;
+    this.height = height;
+    this.length = width * height;
+    this.planeCount = count;
+    this.tileCols = Math.ceil(width / TILE_SIZE);
+    this.edgeWidth = (width % TILE_SIZE) || TILE_SIZE;
+    this.edgeHeight = (height % TILE_SIZE) || TILE_SIZE;
+    this.denseThreshold = Math.max(1, Math.ceil(this.length * normalizedRatio));
+    this.planes = new Array(count).fill(null);
+  }
+
+  get(index: number, plane = 0): number {
+    this.checkIndex(index);
+    this.checkPlane(plane);
+
+    const state = this.planes[plane];
+    if (!state) return 0;
+    if (state instanceof Float32Array) return state[index];
+
+    const row = (index / this.width) | 0;
+    const col = index - row * this.width;
+    const tileCol = col >> 6;
+    const tile = state.tiles[(row >> 6) * this.tileCols + tileCol];
+    if (!tile) return 0;
+    return tile[(row & 63) * this.tileWidth(tileCol) + (col & 63)];
+  }
+
+  set(index: number, value: number, plane = 0): void {
+    this.checkIndex(index);
+    this.checkPlane(plane);
+
+    const next = Math.fround(value);
+    let state = this.planes[plane];
+    if (!state) {
+      if (next === 0) return;
+      state = {
+        tiles: [],
+        nonZero: 0,
+      };
+      this.planes[plane] = state;
+    }
+
+    if (state instanceof Float32Array) {
+      state[index] = next;
+      return;
+    }
+
+    const row = (index / this.width) | 0;
+    const col = index - row * this.width;
+    const tileRow = row >> 6;
+    const tileCol = col >> 6;
+    const tileIndex = tileRow * this.tileCols + tileCol;
+    const tileWidth = this.tileWidth(tileCol);
+    const localIndex = (row & 63) * tileWidth + (col & 63);
+    const tiles = state.tiles;
+    let tile = tiles[tileIndex];
+    if (!tile) {
+      if (next === 0) return;
+      tile = new Float32Array(tileWidth * this.tileHeight(tileRow));
+      tiles[tileIndex] = tile;
+    }
+
+    const previous = tile[localIndex];
+    if (previous === next) return;
+    tile[localIndex] = next;
+
+    if (previous === 0) state.nonZero += 1;
+    if (next === 0) state.nonZero -= 1;
+
+    if (state.nonZero >= this.denseThreshold) this.materialize(plane);
+  }
+
+  /** Expose the writable plane through the same storage used by get and set. */
+  materialize(plane = 0): Float32Array {
+    this.checkPlane(plane);
+    const state = this.planes[plane];
+    if (state instanceof Float32Array) return state;
+    const dense = new Float32Array(this.length);
+    if (state) {
+      const tiles = state.tiles;
+      for (let tileIndex = 0; tileIndex < tiles.length; tileIndex += 1) {
+        const tile = tiles[tileIndex];
+        if (!tile) continue;
+
+        const tileRow = (tileIndex / this.tileCols) | 0;
+        const tileCol = tileIndex - tileRow * this.tileCols;
+        const copyWidth = this.tileWidth(tileCol);
+        const copyHeight = this.tileHeight(tileRow);
+        let offset = TILE_SIZE * (tileRow * this.width + tileCol);
+        for (let row = 0; row < copyHeight; row += 1, offset += this.width) {
+          const source = row * copyWidth;
+          dense.set(tile.subarray(source, source + copyWidth), offset);
+        }
+        tiles[tileIndex] = undefined;
+      }
+    }
+    this.planes[plane] = dense;
+    return dense;
+  }
+
+  isDense(plane = 0): boolean {
+    this.checkPlane(plane);
+    return this.planes[plane] instanceof Float32Array;
+  }
+
+  retainedBytes(plane?: number): number {
+    if (plane !== undefined) {
+      this.checkPlane(plane);
+      return this.stateBytes(this.planes[plane]);
+    }
+
+    let total = 0;
+    for (const state of this.planes) total += this.stateBytes(state);
+    return total;
+  }
+
+  private stateBytes(state: PlaneState | null): number {
+    if (!state) return 0;
+    if (state instanceof Float32Array) return state.byteLength;
+    let bytes = 0;
+    for (const tile of state.tiles) if (tile) bytes += tile.byteLength;
+    return bytes;
+  }
+
+  private tileWidth(col: number): number {
+    return col === this.tileCols - 1 ? this.edgeWidth : TILE_SIZE;
+  }
+
+  private tileHeight(row: number): number {
+    return (row + 1) * TILE_SIZE >= this.height ? this.edgeHeight : TILE_SIZE;
+  }
+
+  private checkIndex(index: number): void {
+    if (index < 0 || index >= this.length || (index | 0) !== index) {
+      throw new RangeError(`TiledCoverageBuffer: index ${index} out of range`);
+    }
+  }
+
+  private checkPlane(plane: number): void {
+    if (!Number.isInteger(plane) || plane < 0 || plane >= this.planeCount) {
+      throw new RangeError(`TiledCoverageBuffer: plane ${plane} out of range`);
+    }
+  }
+}

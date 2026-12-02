@@ -12,6 +12,15 @@ import type { TipAlpha } from '../types';
 
 export type { TipAlpha } from '../types';
 
+/**
+ * Float32Array 以外の疎な被覆バッファ受け口。ストアのタイル被覆は
+ * ここを実装して渡す(内側ループは添字 Proxy を経由しない)。
+ */
+export interface CoverageSink {
+  get(index: number): number;
+  set(index: number, value: number): void;
+}
+
 /** 1 スタンプ分のクリップ済み走査範囲を両端を含む画素座標で受け取る。 */
 export type StampBoundsReporter = (
   minX: number,
@@ -126,7 +135,7 @@ function sampleTip(tip: TipAlpha, sx: number, sy: number): number {
  * 回転済みスタンプ全体の真の鏡像(回転 -θ + flipX)になる。
  */
 export function stampTip(
-  coverage: Float32Array,
+  coverage: Float32Array | CoverageSink,
   cw: number,
   ch: number,
   tip: TipAlpha,
@@ -179,6 +188,9 @@ export function stampTip(
   const tipCx = tip.width / 2;
   const tipCy = tip.height / 2;
 
+  // 密配列は従来どおり直接添字、疎バッファは get/set を経由する(全画素 Proxy 回避)。
+  const dense = coverage instanceof Float32Array ? coverage : null;
+  const sink = coverage as CoverageSink;
   for (let py = minY; py <= maxY; py += 1) {
     const dy = py + 0.5 - y;
     for (let px = minX; px <= maxX; px += 1) {
@@ -200,7 +212,11 @@ export function stampTip(
 
       const v = a * flow;
       const idx = py * cw + px;
-      if (v > coverage[idx]) coverage[idx] = v;
+      if (dense) {
+        if (v > dense[idx]) dense[idx] = v;
+      } else if (v > sink.get(idx)) {
+        sink.set(idx, v);
+      }
     }
   }
 }

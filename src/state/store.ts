@@ -8,9 +8,8 @@ import {
   type Timeline,
 } from '../anim/timeline';
 import { tweenFrames, type EasingLike } from '../anim/tween';
-import { encodeGif, type GifFrameInput } from '../io/gif';
+import type { GifFrameInput } from '../io/gif';
 import { type PlaybackMode } from '../anim/playback';
-import { flattenRGBA } from '../io/png';
 import { downloadBytes, downloadText } from '../io/files';
 import { applyLut as applyLutToPixels, type Lut3D } from '../color/lut';
 import { parseCubeLut, writeCubeLut } from '../io/cube';
@@ -50,7 +49,7 @@ import type { ResizeCanvasOptions } from '../core/doc-ops';
 import { applyResizeEntry, createResizeEntry } from '../core/resize-entry';
 import { alignOffset, opaqueBounds, translatePixels, type AlignMode } from '../core/layer-bounds';
 import type { Selection } from '../types';
-import { blendBuffer } from '../core/compositor';
+import { blendBuffer, flattenToRGBA } from '../core/compositor';
 import { documentToSvg } from '../io/svg';
 import { renderText } from '../text';
 import { createTextLayerData, rasterizeTextLayer, updateTextLayerData } from '../text/text-layer';
@@ -146,9 +145,10 @@ import { serializeProject, deserializeProject, type ShapeSideRepair } from '../i
 import { createPaintBook, deserializePaintBook, isValidPageSize, serializePaintBook } from '../io/book';
 import { extractPalette, type Swatch } from '../color/swatches';
 import { kaleidoscope, type KaleidoscopeOptions } from '../tools/kaleidoscope';
-import { stampTip, pngRgbaToTipAlpha } from '../engine/tip-stamp';
+import { pngRgbaToTipAlpha } from '../engine/tip-stamp';
 import { tipStampAngle } from '../engine/stroke-stamp';
 import { stampScatteredTip } from '../engine/tip-scatter';
+import { TiledCoverageBuffer } from '../engine/tiled-coverage';
 import { samplePressureCurve } from '../domain/pressure-curve';
 import {
   addPreset,
@@ -277,9 +277,9 @@ export const getActiveStroke = () => {
   return activeStroke;
 };
 /** 描画プレビュー専用(読み取りのみ)。before は再利用専用で非公開のため含めない。 */
-export const getActiveStrokeForPreview = (): { engine: StoreStrokeEngine; color: RGBA } | null => {
+export const getActiveStrokeForPreview = (): { engine: StrokePreview; color: RGBA } | null => {
   if (!activeStroke) return null;
-  return { engine: activeStroke.engine, color: activeStroke.color };
+  return { engine: activeStroke.engine.preview, color: activeStroke.color };
 };
 
 let history = createPageHistory();
@@ -438,10 +438,19 @@ export function accumulateCoverage(
   return buildupAlpha(prev, airbrushFlow, contribution, ceiling);
 }
 
+type StrokePreview = Pick<StoreStrokeEngine, 'width' | 'height' | 'getBounds' | 'isErase' | 'commit'>
+  & { coverage: ArrayLike<number> };
+
 export class StoreStrokeEngine {
   readonly width: number;
   readonly height: number;
-  readonly coverage: Float32Array;
+  private readonly buf: TiledCoverageBuffer;
+  readonly preview: StrokePreview;
+
+  /** レガシーアクセス時のみ、以降も共有する可変な実配列を返す。 */
+  get coverage(): Float32Array {
+    return this.buf.materialize();
+  }
 
   /**
    * これまでの全スタンプのクリップ済み走査範囲の和(両端含む整数画素)。
@@ -481,19 +490,13 @@ export class StoreStrokeEngine {
    */
   private dualTip: import('../engine/tip-stamp').TipAlpha | null = null;
   /**
-   * カラーダイナミクス用の per-pixel RGB 蓄積バッファ(US-4401/4404)。
-   * brush.colorDynamics 設定があるときのみ確保し、打点ごとのジッタ色を coverage 加重で
-   * 累積する。commit はこれを色源にする。未設定なら null=単色コミット(バイト同一)。
+   * カラーダイナミクス用の per-pixel RGB 蓄積は buf の平面 1..4 (R,G,B,W) へ置く。
+   * brush.colorDynamics 設定時のみ有効化し、未設定なら単色コミット(バイト同一)。
    */
-  private colorR: Float32Array | null = null;
-  private colorG: Float32Array | null = null;
-  private colorB: Float32Array | null = null;
-  /** 各画素の色蓄積に使った coverage 加重の総和(commit 正規化の分母)。 */
-  private colorW: Float32Array | null = null;
   /** カラーダイナミクスの前景背景ブレンド用背景色(設定時のみ)。 */
   private bgColor: RGBA | null = null;
   /** カラーダイナミクスのジッタ基準となる前景色(設定時のみ。既定は黒)。 */
-  private commitColor: RGBA = BLACK;
+  private commitColor?: RGBA;
 
   constructor(
     width: number,
@@ -511,7 +514,39 @@ export class StoreStrokeEngine {
     this.erase = erase;
     this.symmetry = symmetry;
     this.dynamics = dynamics;
-    this.coverage = new Float32Array(width * height);
+    // 平面0=被覆, 1..4=R,G,B,coverage加重。短いストロークは 64px タイルのまま疎に保つ。
+    this.buf = new TiledCoverageBuffer(width, height, 5);
+    const buf = this.buf;
+    const sparseCoverage = new Proxy({ length: buf.length } as ArrayLike<number>, {
+      get(target, key) {
+        if (key === 'length') return target.length;
+        if (typeof key !== 'string') return;
+        const index = +key;
+        if ((index | 0) === index && index >= 0 && index < target.length && String(index) === key) {
+          return buf.get(index);
+        }
+      },
+    });
+    this.preview = {
+      width,
+      height,
+      get coverage() {
+        if (buf.isDense()) return buf.materialize();
+        const bounds = this.getBounds();
+        if (bounds) {
+          const { doc } = useStore.getState();
+          const scanArea = doc.width === width && doc.height === height
+            ? (bounds.w + 2) * (bounds.h + 2)
+            : buf.length;
+          // Chromium で 128² の疎読み出しは約 1.8ms。8K 未満に抑え、短い打点は疎に保つ。
+          if (scanArea >= 8_192) return buf.materialize();
+        }
+        return sparseCoverage;
+      },
+      getBounds: this.getBounds.bind(this),
+      isErase: this.isErase.bind(this),
+      commit: this.commit.bind(this),
+    };
 
     // デュアルブラシ: tip がありかつ設定があれば α を変調した新 tip を1度だけ構築。
     const dual = brush.dualBrush;
@@ -525,16 +560,10 @@ export class StoreStrokeEngine {
       this.dualTip = { width: brush.tip.width, height: brush.tip.height, data: modData };
     }
 
-    // カラーダイナミクス: 設定があれば RGB 蓄積バッファ・前景/背景色を用意。
+    // カラーダイナミクス: 設定があれば色平面を使う(実体は書き込み時に遅延確保)。
     if (brush.colorDynamics) {
-      this.colorR = new Float32Array(width * height);
-      this.colorG = new Float32Array(width * height);
-      this.colorB = new Float32Array(width * height);
-      this.colorW = new Float32Array(width * height);
-      this.commitColor = baseColor
-        ? { r: baseColor.r, g: baseColor.g, b: baseColor.b, a: baseColor.a }
-        : BLACK;
-      this.bgColor = bg ? { r: bg.r, g: bg.g, b: bg.b, a: bg.a } : null;
+      this.commitColor = baseColor ? { ...baseColor } : BLACK;
+      this.bgColor = bg ? { ...bg } : null;
     }
   }
 
@@ -550,6 +579,7 @@ export class StoreStrokeEngine {
     if (x0 > x1 || y0 > y1) return;
     // 実際に走査するクリップ済み範囲をバウンズへ加算する。
     this.reportBounds(x0, y0, x1, y1);
+    const { airbrushFlow, airbrushCeiling } = this.brush;
     const hardness = this.brush.shape === 'round' ? 0.95 : this.brush.hardness;
 
     for (let py = y0; py <= y1; py += 1) {
@@ -562,19 +592,15 @@ export class StoreStrokeEngine {
         const idx = py * this.width + px;
         // 既定(airbrushFlow 未指定)は max 合成で従来とバイト同一。
         // airbrushFlow>0 のときのみ滞留ビルドアップで積み上げる(US-4403/4404)。
-        const next = accumulateCoverage(
-          this.coverage[idx],
-          a,
-          this.brush.airbrushFlow,
-          this.brush.airbrushCeiling,
-        );
-        if (next !== this.coverage[idx]) this.coverage[idx] = next;
+        const prev = this.buf.get(idx);
+        const next = accumulateCoverage(prev, a, airbrushFlow, airbrushCeiling);
+        if (next !== prev) this.buf.set(idx, next);
         // カラーダイナミクス: 打点色を coverage 寄与 a で加重累積(設定時のみ)。
-        if (dabColor && this.colorR && this.colorG && this.colorB && this.colorW) {
-          this.colorR[idx] += dabColor.r * a;
-          this.colorG[idx] += dabColor.g * a;
-          this.colorB[idx] += dabColor.b * a;
-          this.colorW[idx] += a;
+        if (dabColor) {
+          this.buf.set(idx, this.buf.get(idx, 1) + dabColor.r * a, 1);
+          this.buf.set(idx, this.buf.get(idx, 2) + dabColor.g * a, 2);
+          this.buf.set(idx, this.buf.get(idx, 3) + dabColor.b * a, 3);
+          this.buf.set(idx, this.buf.get(idx, 4) + a, 4);
         }
       }
     }
@@ -594,8 +620,7 @@ export class StoreStrokeEngine {
       this.dabStep,
     );
     // この打点の決定論 step(増分前の値)。カラーダイナミクスの seed に使う。
-    const colorStep = this.dabStep;
-    this.dabStep += 1;
+    const colorStep = this.dabStep++;
 
     const opacityScale = this.brush.opacity > 0 ? dab.opacity / this.brush.opacity : 1;
     const flow = this.brush.flow * opacityPressure * opacityScale;
@@ -603,7 +628,7 @@ export class StoreStrokeEngine {
     // カラーダイナミクス: 設定があるときのみ打点色を決定論ジッタ(未設定なら未使用)。
     // seed=0 固定 + step=colorStep で applyColorDynamics 単体と完全一致する。
     const dabColor = this.brush.colorDynamics
-      ? resolveDabColor(this.commitColor, this.brush.colorDynamics, 0, colorStep, {
+      ? resolveDabColor(this.commitColor ?? BLACK, this.brush.colorDynamics, 0, colorStep, {
           pressure,
           bg: this.bgColor ?? undefined,
         })
@@ -659,34 +684,20 @@ export class StoreStrokeEngine {
         const pointRotation = point.flip
           ? Math.PI - point.rotate - rotation
           : point.rotate + rotation;
-        if (scatter > 0 && density > 1) {
-          // 散布スタンプ(決定論: seed+dabStep で打点ごとに散布が変わる)。
-          // 散布 seed はミラー点 index で変えない: 全鏡映コピーで同一の散布
-          // パターンを使うことで対称性を保つ(意図的な設計判断, US-4004)。
-          stampScatteredTip(this.coverage, this.width, this.height, tip, {
-            x: point.x,
-            y: point.y,
-            size: tipSize,
-            rotation: pointRotation,
-            flipX: point.flip,
-            flow: tipFlow,
-            scatter,
-            density,
-            seed: 1,
-            step: this.dabStep,
-            onBounds: this.reportBounds,
-          });
-        } else {
-          stampTip(this.coverage, this.width, this.height, tip, {
-            x: point.x,
-            y: point.y,
-            size: tipSize,
-            rotation: pointRotation,
-            flipX: point.flip,
-            flow: tipFlow,
-            onBounds: this.reportBounds,
-          });
-        }
+        // ミラー点ごとに seed を変えず、同じ散布パターンを使う。
+        stampScatteredTip(this.buf, this.width, this.height, tip, {
+          x: point.x,
+          y: point.y,
+          size: tipSize,
+          rotation: pointRotation,
+          flipX: point.flip,
+          flow: tipFlow,
+          scatter,
+          density,
+          seed: 1,
+          step: this.dabStep,
+          onBounds: this.reportBounds,
+        });
       }
       return;
     }
@@ -761,68 +772,22 @@ export class StoreStrokeEngine {
     stampBounds = false,
   ): void {
     const opacity = this.brush.opacity;
-    // カラーダイナミクス有効時のみ per-pixel 蓄積色を使う。
-    const useColorBuf = this.colorR !== null && this.colorW !== null;
-    // ストア経由(stampBounds=true)かつ有限 opacity で、スタンプ範囲が層の小部分の
-    // ときだけ行スパン走査に切り替える。それ以外(公開経路・大/全面範囲)は元の全走査。
-    if (stampBounds && Number.isFinite(opacity)) {
-      const bounds = this.getBounds();
-      if (!bounds) return;
-      if (bounds.w * bounds.h * 2 < this.coverage.length) {
-        this.commitSpans(target, color, selection, bounds, opacity, useColorBuf);
-        return;
-      }
-    }
-    for (let i = 0; i < this.coverage.length; i += 1) {
-      let cov = this.coverage[i] * opacity;
-      if (cov <= 0) continue;
-      if (selection) cov *= selection[i] / 255;
-      if (cov <= 0) continue;
-      const o = i * 4;
-      if (this.erase) {
-        target[o + 3] = target[o + 3] * (1 - cov);
-        continue;
-      }
-      // 既定: 単色 color。カラーダイナミクス時: coverage 加重平均した蓄積色。
-      let cr = color.r;
-      let cg = color.g;
-      let cb = color.b;
-      if (useColorBuf) {
-        const w = this.colorW![i];
-        if (w > 0) {
-          cr = this.colorR![i] / w;
-          cg = this.colorG![i] / w;
-          cb = this.colorB![i] / w;
-        }
-      }
-      const sa = cov;
-      const da = target[o + 3] / 255;
-      const oa = sa + da * (1 - sa);
-      if (oa <= 0) continue;
-      target[o] = (cr * sa + target[o] * da * (1 - sa)) / oa;
-      target[o + 1] = (cg * sa + target[o + 1] * da * (1 - sa)) / oa;
-      target[o + 2] = (cb * sa + target[o + 2] * da * (1 - sa)) / oa;
-      target[o + 3] = oa * 255;
-    }
-  }
-
-  /** commit の行スパン版。画素ごとの演算は全走査ループと同一(出力バイト一致)。 */
-  private commitSpans(
-    target: Uint8ClampedArray,
-    color: RGBA,
-    selection: Uint8ClampedArray | null | undefined,
-    bounds: { x: number; y: number; w: number; h: number },
-    opacity: number,
-    useColorBuf: boolean,
-  ): void {
-    const coverage = this.coverage;
-    const erase = this.erase;
     const width = this.width;
+    let bounds = { x: 0, y: 0, w: width, h: this.height };
+    // 公開経路はスタンプ外への配列の書き込みもコミットする。
+    if (stampBounds && Number.isFinite(opacity)) {
+      const stamped = this.getBounds();
+      if (!stamped) return;
+      if (stamped.w * stamped.h * 2 < this.buf.length) bounds = stamped;
+    }
+    const buf = this.buf;
+    const erase = this.erase;
+    const useColorBuf = this.commitColor !== undefined;
     let rowStart = bounds.y * width + bounds.x;
     for (let row = 0; row < bounds.h; row += 1, rowStart += width) {
       const rowEnd = rowStart + bounds.w;
       for (let i = rowStart; i < rowEnd; i += 1) {
-        let cov = coverage[i] * opacity;
+        let cov = buf.get(i) * opacity;
         if (cov <= 0) continue;
         if (selection) cov *= selection[i] / 255;
         if (cov <= 0) continue;
@@ -831,15 +796,16 @@ export class StoreStrokeEngine {
           target[o + 3] = target[o + 3] * (1 - cov);
           continue;
         }
+        // 既定: 単色 color。カラーダイナミクス時: coverage 加重平均した蓄積色。
         let cr = color.r;
         let cg = color.g;
         let cb = color.b;
         if (useColorBuf) {
-          const w = this.colorW![i];
+          const w = buf.get(i, 4);
           if (w > 0) {
-            cr = this.colorR![i] / w;
-            cg = this.colorG![i] / w;
-            cb = this.colorB![i] / w;
+            cr = buf.get(i, 1) / w;
+            cg = buf.get(i, 2) / w;
+            cb = buf.get(i, 3) / w;
           }
         }
         const sa = cov;
@@ -1915,7 +1881,7 @@ export interface AppState {
   /** index 番フレームと次フレームの間に count 枚の中割りを挿入する(US-4204)。 */
   insertTweenFrames: (index: number, count: number, easing?: EasingLike) => void;
   /** 全フレームを RGBA 化しアニメ GIF を生成・ダウンロードする(US-4204, ブラウザ専用)。 */
-  exportGif: () => void;
+  exportGif: () => Promise<void>;
   /** アニメ再生モードを設定する(US-4204)。 */
   setPlaybackMode: (mode: PlaybackMode) => void;
   setOnionSkin: (on: boolean) => void;
@@ -2443,17 +2409,17 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
     const frames = inserted.frames.map((frame) => previousFrames.has(frame) ? frame : { ...frame, id: nextAnimFrameId() });
     setWithStrokeRecovery(set, { timeline: { ...inserted, frames } });
   },
-  exportGif: () => {
+  exportGif: async () => {
     const { doc, timeline } = get();
     const savedTimeline = snapshotCurrentTimelineFrame(timeline, doc);
     const { width, height } = doc;
-    // 各フレームの layers を doc の寸法で合成して RGBA 化する(flattenRGBA は
-    // ImageData を使うブラウザ専用経路なのでテストでは呼ばれない)。
-    const flatten = (frame: Frame): Uint8ClampedArray =>
-      flattenRGBA({ ...doc, layers: frame.layers }).data;
-    const frames = buildGifFrameInputs(savedTimeline.frames, flatten);
-    const bytes = encodeGif({ width, height, frames, loop: 0 });
-    downloadBytes(bytes, 'image/gif', `${doc.name}.gif`);
+    // フレームもファイル名も、エンコーダの読み込みを待つ前に確定する。
+    const frames = buildGifFrameInputs(savedTimeline.frames, (frame) =>
+      flattenToRGBA({ ...doc, layers: frame.layers }),
+    );
+    const filename = `${doc.name}.gif`;
+    const { encodeGif } = await import('../io/gif');
+    downloadBytes(encodeGif({ width, height, frames, loop: 0 }), 'image/gif', filename);
   },
   setPlaybackMode: (mode) => set({ playbackMode: mode }),
   setOnionSkin: (on) => set({ onionSkinEnabled: on }),
