@@ -1,7 +1,10 @@
-import type { Layer, LayerId, PaintDocument, RGBA } from '../../types';
+import type { Layer, LayerId, PaintDocument, RGBA, TextLayerData } from '../../types';
 import { activeLayer } from '../../core/document';
 import { createTextLayer, createShapeLayer, createVectorLayer } from '../../domain/layer-factories';
-import { createTextLayerData } from '../../text/text-layer';
+import { createTextLayerData, rasterizeTextLayer, updateTextLayerData } from '../../text/text-layer';
+import { renderText } from '../../text';
+import { cloneTextLayerData, clonePathInput } from '../layer-snapshots';
+import { editableRasterLayer } from './layer-slice';
 import { createShapeData, fitsShapeVertexBudget, rasterizeShape, updateShapeData, type ShapeData } from '../../vector/shape';
 import {
   createVectorLayerData,
@@ -137,8 +140,53 @@ function shapeOrVectorDataEquals(a: ShapeData | VectorLayerData, b: ShapeData | 
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
+/**
+ * US-4604 純粋ヘルパ: 既存 TextLayerData にレイアウト系 patch(align/maxWidth/vertical/pathPoints)を
+ * 適用した新しい TextLayerData を返す(副作用なし・決定論)。
+ * - undefined の値は「クリア」として明示反映する(patch にキーが含まれていれば上書き)。
+ * - 互いに排他なモードでも値はそのまま保持し、描画優先順位は rasterizeTextLayer 側に委ねる。
+ */
+export function buildTextLayoutData(
+  base: TextLayerData,
+  patch: Pick<TextLayerData, 'align' | 'maxWidth' | 'vertical' | 'pathPoints'>,
+): TextLayerData {
+  const next = cloneTextLayerData(base);
+  if ('align' in patch) next.align = patch.align;
+  if ('maxWidth' in patch) next.maxWidth = patch.maxWidth;
+  if ('vertical' in patch) next.vertical = patch.vertical;
+  if ('pathPoints' in patch) {
+    next.pathPoints = patch.pathPoints === undefined ? undefined : clonePathInput(patch.pathPoints);
+  }
+  return next;
+}
+
+function textLayerDataEquals(a: TextLayerData, b: TextLayerData): boolean {
+  return (
+    a.text === b.text
+    && a.x === b.x
+    && a.y === b.y
+    && a.scale === b.scale
+    && a.letterSpacing === b.letterSpacing
+    && a.color.r === b.color.r
+    && a.color.g === b.color.g
+    && a.color.b === b.color.b
+    && a.color.a === b.color.a
+    // US-4604 拡張フィールドの一致も判定(JSON 比較で pathPoints/align/maxWidth/vertical を含める)。
+    && a.align === b.align
+    && a.maxWidth === b.maxWidth
+    && a.vertical === b.vertical
+    && JSON.stringify(a.pathPoints ?? null) === JSON.stringify(b.pathPoints ?? null)
+  );
+}
+
 export interface EditableLayerSlice {
   createTextLayerAt: (x: number, y: number, text: string) => void;
+  placeTextAt: (x: number, y: number, text: string) => void;
+  updateActiveTextLayer: (patch: Partial<TextLayerData>) => void;
+  /** US-4604: アクティブテキストの整列/最大幅/縦書き/パス追従を設定し commitEdit する。 */
+  setActiveTextLayout: (
+    patch: Pick<TextLayerData, 'align' | 'maxWidth' | 'vertical' | 'pathPoints'>,
+  ) => void;
   addShapeLayer: (data?: Partial<ShapeData>) => void;
   addVectorLayer: (data?: Partial<VectorLayerData>) => void;
   updateActiveShapeLayer: (patch: Partial<ShapeData>) => void;
@@ -158,6 +206,7 @@ export interface EditableLayerSlice {
 type EditableLayerState = EditableLayerSlice & {
   doc: PaintDocument;
   primary: RGBA;
+  commitEdit: (label: string, layerId: LayerId, before: Uint8ClampedArray) => void;
 };
 interface EditableLayerSliceDeps<State, Owner> {
   frameOwner: (state: State) => Owner | undefined;
@@ -169,9 +218,10 @@ interface EditableLayerSliceDeps<State, Owner> {
       sourceDims?: { width: number; height: number };
       shapeData?: ShapeData;
       vectorData?: VectorLayerData;
+      textData?: TextLayerData;
       pixels?: Uint8ClampedArray;
     },
-    changed?: Pick<Layer, 'pixels' | 'shapeData' | 'vectorData'>,
+    changed?: Pick<Layer, 'pixels' | 'textData' | 'shapeData' | 'vectorData'>,
     finishStroke?: boolean,
   ) => void;
   pixelsEqual: (a: Uint8ClampedArray | undefined, b: Uint8ClampedArray | undefined) => boolean;
@@ -189,6 +239,49 @@ export const createEditableLayerSlice = <State extends EditableLayerState, Owner
     const data = createTextLayerData({ text, x, y, color: { ...primary }, scale: 2 });
     const layer = createTextLayer(doc.width, doc.height, data, 'テキスト');
     deps.insertLayer('テキストレイヤー作成', layer, owner);
+  },
+  placeTextAt: (x, y, text) => {
+    const { doc, primary } = get();
+    const layer = editableRasterLayer(doc);
+    if (!layer?.visible) return;
+    if (text.length === 0) return;
+
+    const before = layer.pixels.slice();
+    renderText(layer.pixels, doc.width, doc.height, {
+      text,
+      x,
+      y,
+      color: primary,
+      scale: 2,
+      mask: doc.selection?.mask ?? null,
+    });
+
+    if (!deps.pixelsEqual(before, layer.pixels)) {
+      get().commitEdit('テキスト', layer.id, before);
+    }
+  },
+  updateActiveTextLayer: (patch) => {
+    const { doc } = get();
+    const layer = activeLayer(doc);
+    if (!layer?.pixels || !layer.textData) return;
+
+    const textData = updateTextLayerData(layer.textData, patch);
+    const pixels = rasterizeTextLayer(textData, doc.width, doc.height);
+    if (textLayerDataEquals(layer.textData, textData) && deps.pixelsEqual(layer.pixels, pixels)) return;
+
+    deps.recordLayerEdit('テキスト編集', layer.id, layer, { textData, pixels });
+  },
+  setActiveTextLayout: (patch) => {
+    const { doc } = get();
+    const layer = activeLayer(doc);
+    if (!layer?.pixels || !layer.textData) return;
+
+    // 純粋部分(TextLayerData 構築)を buildTextLayoutData に分離。
+    const textData = buildTextLayoutData(layer.textData, patch);
+    const pixels = rasterizeTextLayer(textData, doc.width, doc.height);
+    if (textLayerDataEquals(layer.textData, textData) && deps.pixelsEqual(layer.pixels, pixels)) return;
+
+    deps.recordLayerEdit('テキストレイアウト', layer.id, layer, { textData, pixels });
   },
   addShapeLayer: (data) => {
     const state = get();

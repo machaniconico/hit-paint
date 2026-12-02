@@ -1,7 +1,8 @@
-import type { PaintDocument, Selection } from '../../types';
+import type { LayerId, PaintDocument, RGBA, Selection } from '../../types';
 import { activeLayer } from '../../core/document';
 import { ellipseMask, rectMask } from '../../tools/marquee';
 import { selectionMaskFromColor } from '../../tools/magic-wand';
+import { fillRegion } from '../../tools/fill';
 import {
   combineSelection,
   featherSelection,
@@ -16,6 +17,26 @@ import {
 export function selectionCombineMode(e: { shiftKey: boolean; altKey: boolean }): SelectionCombineMode {
   if (e.shiftKey) return e.altKey ? 'intersect' : 'add';
   return e.altKey ? 'subtract' : 'replace';
+}
+
+export function selectionBounds(selection: Selection): { x: number; y: number; w: number; h: number } | null {
+  let minX = selection.width;
+  let minY = selection.height;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let y = 0; y < selection.height; y += 1) {
+    for (let x = 0; x < selection.width; x += 1) {
+      if (selection.mask[y * selection.width + x] === 0) continue;
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    }
+  }
+
+  if (maxX < 0 || maxY < 0) return null;
+  return { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 };
 }
 
 export interface SelectionSlice {
@@ -36,9 +57,14 @@ export interface SelectionSlice {
   growSelectionBy: (px: number) => void;
   shrinkSelectionBy: (px: number) => void;
   featherSelectionBy: (px: number) => void;
+  fillSelectionWithPrimary: () => void;
 }
 
-type SelectionState = SelectionSlice & { doc: PaintDocument };
+type SelectionState = SelectionSlice & {
+  doc: PaintDocument;
+  primary: RGBA;
+  commitEdit: (label: string, layerId: LayerId, before: Uint8ClampedArray) => void;
+};
 type SelectionSet = (
   update:
     | Partial<SelectionState>
@@ -116,5 +142,13 @@ export const createSelectionSlice = (set: SelectionSet, get: SelectionGet): Sele
     const { doc } = get();
     if (!doc.selection) return;
     get().setSelection(featherSelection(doc.selection, px));
+  },
+  fillSelectionWithPrimary: () => {
+    const { doc, primary } = get();
+    const layer = activeLayer(doc);
+    if (!layer?.pixels || layer.locked) return;
+    const before = layer.pixels.slice();
+    fillRegion(layer.pixels, doc.width, doc.height, primary, doc.selection?.mask ?? null);
+    get().commitEdit('選択範囲を塗りつぶし', layer.id, before);
   },
 });

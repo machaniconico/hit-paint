@@ -1,6 +1,6 @@
 import { scheduleSnapshotRelease } from './snapshot-timer';
 import { createToolSlice, defaultSymmetry, type ToolSlice } from './slices/tool-slice';
-import { createSelectionSlice, type SelectionSlice } from './slices/selection-slice';
+import { createSelectionSlice, selectionBounds, type SelectionSlice } from './slices/selection-slice';
 import { createLayerSlice, editableRasterLayer, type LayerSlice } from './slices/layer-slice';
 import {
   createAnimationSlice, timelineFromLayers, clampTimelineIndex, snapshotCurrentTimelineFrame,
@@ -13,10 +13,10 @@ import { createDocumentSlice, type DocumentSlice } from './slices/document-slice
 import { createBookSlice, type BookSlice } from './slices/book-slice';
 export {
   pointsAlongPath, strokeToOutlinePath, outlineVectorData, transformVectorData,
-  rotateVectorData, skewVectorData, mirrorVectorData,
+  rotateVectorData, skewVectorData, mirrorVectorData, buildTextLayoutData,
 } from './slices/editable-layer-slice';
 import {
-  cloneLayerSnapshot, cloneLayerSnapshots, cloneTextLayerData, clonePathInput, cloneShapeData,
+  cloneLayerSnapshot, cloneLayerSnapshots, cloneTextLayerData, cloneShapeData,
   cloneVectorLayerData, validActiveLayerId,
 } from './layer-snapshots';
 export { buildTweenInsertion, buildGifFrameInputs } from './slices/animation-slice';
@@ -41,16 +41,13 @@ import {
   findLayer, activeLayer, layerIndex,
 } from '../core/document';
 import { HISTORY_CONFLICT, SOURCE_DIMS_DECLINED, History, HistoryPublication, pixelDiffCommand, type Command, type HistoryDecline } from '../core/history';
-import { floodFill, fillRegion } from '../tools/fill';
+import { floodFill } from '../tools/fill';
 import { bloatDab, pinchDab, pushDab } from '../tools/liquify';
 import { paintMaskDab } from '../tools/mask-paint';
 import { blurDab, burnDab, dodgeDab, sharpenDab } from '../engine/effect-brush';
 import type { ResizeCanvasOptions } from '../core/doc-ops';
 import { applyResizeEntry, createResizeEntry } from '../core/resize-entry';
-import type { Selection } from '../types';
 import { blendBuffer } from '../core/compositor';
-import { renderText } from '../text';
-import { rasterizeTextLayer, updateTextLayerData } from '../text/text-layer';
 import type { ShapeData } from '../vector/shape';
 import type { VectorLayerData } from '../vector/vector-layer';
 import type { SymmetryConfig } from '../engine/symmetry';
@@ -191,50 +188,11 @@ function pixelsEqual(a: Uint8ClampedArray | undefined, b: Uint8ClampedArray | un
   return true;
 }
 
-/**
- * US-4604 純粋ヘルパ: 既存 TextLayerData にレイアウト系 patch(align/maxWidth/vertical/pathPoints)を
- * 適用した新しい TextLayerData を返す(副作用なし・決定論)。
- * - undefined の値は「クリア」として明示反映する(patch にキーが含まれていれば上書き)。
- * - 互いに排他なモードでも値はそのまま保持し、描画優先順位は rasterizeTextLayer 側に委ねる。
- */
-export function buildTextLayoutData(
-  base: TextLayerData,
-  patch: Pick<TextLayerData, 'align' | 'maxWidth' | 'vertical' | 'pathPoints'>,
-): TextLayerData {
-  const next = cloneTextLayerData(base);
-  if ('align' in patch) next.align = patch.align;
-  if ('maxWidth' in patch) next.maxWidth = patch.maxWidth;
-  if ('vertical' in patch) next.vertical = patch.vertical;
-  if ('pathPoints' in patch) {
-    next.pathPoints = patch.pathPoints === undefined ? undefined : clonePathInput(patch.pathPoints);
-  }
-  return next;
-}
-
 interface LayerEditDataSnapshot {
   /** Source geometry for callers that hold a pixel snapshot across updates. */
   sourceDims?: { width: number; height: number };
   shapeData?: ShapeData;
   vectorData?: VectorLayerData;
-}
-
-function textLayerDataEquals(a: TextLayerData, b: TextLayerData): boolean {
-  return (
-    a.text === b.text
-    && a.x === b.x
-    && a.y === b.y
-    && a.scale === b.scale
-    && a.letterSpacing === b.letterSpacing
-    && a.color.r === b.color.r
-    && a.color.g === b.color.g
-    && a.color.b === b.color.b
-    && a.color.a === b.color.a
-    // US-4604 拡張フィールドの一致も判定(JSON 比較で pathPoints/align/maxWidth/vertical を含める)。
-    && a.align === b.align
-    && a.maxWidth === b.maxWidth
-    && a.vertical === b.vertical
-    && JSON.stringify(a.pathPoints ?? null) === JSON.stringify(b.pathPoints ?? null)
-  );
 }
 
 interface FrameOwner {
@@ -752,26 +710,6 @@ function changeDocumentDimensions(
   }, publication);
 }
 
-function selectionBounds(selection: Selection): { x: number; y: number; w: number; h: number } | null {
-  let minX = selection.width;
-  let minY = selection.height;
-  let maxX = -1;
-  let maxY = -1;
-
-  for (let y = 0; y < selection.height; y += 1) {
-    for (let x = 0; x < selection.width; x += 1) {
-      if (selection.mask[y * selection.width + x] === 0) continue;
-      if (x < minX) minX = x;
-      if (y < minY) minY = y;
-      if (x > maxX) maxX = x;
-      if (y > maxY) maxY = y;
-    }
-  }
-
-  if (maxX < 0 || maxY < 0) return null;
-  return { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 };
-}
-
 export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, LayerSlice, FilterSlice, RasterSlice, EditableLayerSlice, DocumentSlice, BookSlice {
   pageSession: number;
   /** bump to force canvas redraw after in-place pixel mutation */
@@ -805,14 +743,6 @@ export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, Lay
   liquifyDab: (x: number, y: number, dx?: number, dy?: number) => void;
   floodFillAt: (x: number, y: number) => void;
   effectBrushDab: (kind: 'blur' | 'sharpen' | 'dodge' | 'burn', x: number, y: number) => void;
-  placeTextAt: (x: number, y: number, text: string) => void;
-  updateActiveTextLayer: (patch: Partial<TextLayerData>) => void;
-  /** US-4604: アクティブテキストの整列/最大幅/縦書き/パス追従を設定し commitEdit する。 */
-  setActiveTextLayout: (
-    patch: Pick<TextLayerData, 'align' | 'maxWidth' | 'vertical' | 'pathPoints'>,
-  ) => void;
-  // selection
-  fillSelectionWithPrimary: () => void;
 
   // layers
   addLayer: () => void;
@@ -1300,57 +1230,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
     if (!pixelsEqual(before, layer.pixels)) {
       get().commitEdit('効果ブラシ', layer.id, before);
     }
-  },
-  placeTextAt: (x, y, text) => {
-    const { doc, primary } = get();
-    const layer = editableRasterLayer(doc);
-    if (!layer?.visible) return;
-    if (text.length === 0) return;
-
-    const before = layer.pixels.slice();
-    renderText(layer.pixels, doc.width, doc.height, {
-      text,
-      x,
-      y,
-      color: primary,
-      scale: 2,
-      mask: doc.selection?.mask ?? null,
-    });
-
-    if (!pixelsEqual(before, layer.pixels)) {
-      get().commitEdit('テキスト', layer.id, before);
-    }
-  },
-  updateActiveTextLayer: (patch) => {
-    const { doc } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || !layer.textData) return;
-
-    const textData = updateTextLayerData(layer.textData, patch);
-    const pixels = rasterizeTextLayer(textData, doc.width, doc.height);
-    if (textLayerDataEquals(layer.textData, textData) && pixelsEqual(layer.pixels, pixels)) return;
-
-    recordLayerEdit(get, set, 'テキスト編集', layer.id, layer, { textData, pixels });
-  },
-  setActiveTextLayout: (patch) => {
-    const { doc } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || !layer.textData) return;
-
-    // 純粋部分(TextLayerData 構築)を buildTextLayoutData に分離。
-    const textData = buildTextLayoutData(layer.textData, patch);
-    const pixels = rasterizeTextLayer(textData, doc.width, doc.height);
-    if (textLayerDataEquals(layer.textData, textData) && pixelsEqual(layer.pixels, pixels)) return;
-
-    recordLayerEdit(get, set, 'テキストレイアウト', layer.id, layer, { textData, pixels });
-  },
-  fillSelectionWithPrimary: () => {
-    const { doc, primary } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.locked) return;
-    const before = layer.pixels.slice();
-    fillRegion(layer.pixels, doc.width, doc.height, primary, doc.selection?.mask ?? null);
-    get().commitEdit('選択範囲を塗りつぶし', layer.id, before);
   },
 
   addLayer: () => {
