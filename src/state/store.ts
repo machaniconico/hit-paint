@@ -7,6 +7,7 @@ import {
   type AnimationSlice,
 } from './slices/animation-slice';
 import { createFilterSlice, type FilterSlice } from './slices/filter-slice';
+import { createRasterSlice, type RasterSlice } from './slices/raster-slice';
 import { createEditableLayerSlice, type EditableLayerSlice } from './slices/editable-layer-slice';
 export {
   pointsAlongPath, strokeToOutlinePath, outlineVectorData, transformVectorData,
@@ -41,7 +42,6 @@ import { floodFill, fillRegion } from '../tools/fill';
 import { fillLinearGradient } from '../tools/gradient';
 import { bloatDab, pinchDab, pushDab } from '../tools/liquify';
 import { paintMaskDab } from '../tools/mask-paint';
-import { moveLayerPixels } from '../tools/transform';
 import { blurDab, burnDab, dodgeDab, sharpenDab } from '../engine/effect-brush';
 import type { ResizeCanvasOptions } from '../core/doc-ops';
 import { applyResizeEntry, createResizeEntry } from '../core/resize-entry';
@@ -98,15 +98,11 @@ import { autoWhiteBalance, type WhiteBalanceOptions } from '../filters/white-bal
 import { generateGradient, type GradientSpec } from '../engine/gradient';
 import type { SymmetryConfig } from '../engine/symmetry';
 import type { DynamicsConfig } from '../engine/brush-dynamics';
-import { worleyField, worleyToGrayscale } from '../engine/cellular';
-import { generateNoiseField, noiseToGrayscale } from '../engine/perlin';
-import { cloneStampDab, type CloneStampOptions } from '../tools/clone-stamp';
 import { createMeshGrid, meshWarp, type MeshGrid } from '../tools/mesh-warp';
 import { perspectiveWarp, type Quad } from '../tools/perspective';
 import { rasterizeFill, rasterizeStroke, type VectorPath } from '../vector/path';
 import { serializeProject, deserializeProject, type ShapeSideRepair } from '../io/project';
 import { createPaintBook, deserializePaintBook, isValidPageSize, serializePaintBook } from '../io/book';
-import { kaleidoscope, type KaleidoscopeOptions } from '../tools/kaleidoscope';
 import {
   StoreStrokeEngine as StoreStrokeEngineBase,
   type StrokePreview,
@@ -930,14 +926,10 @@ function compositeMaskWithColor(
   }
 }
 
-export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, LayerSlice, FilterSlice, EditableLayerSlice {
+export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, LayerSlice, FilterSlice, RasterSlice, EditableLayerSlice {
   doc: PaintDocument;
   project: PaintBook;
   pageSession: number;
-  /** 0..255 color match tolerance for the fill tool */
-  fillTolerance: number;
-  cloneSourceX: number | null;
-  cloneSourceY: number | null;
   /** bump to force canvas redraw after in-place pixel mutation */
   rev: number;
   /**
@@ -974,8 +966,6 @@ export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, Lay
   endStroke: () => void | 'ignored:staleGesture';
   paintActiveLayerMaskDab: (x: number, y: number) => void;
   liquifyDab: (x: number, y: number, dx?: number, dy?: number) => void;
-  pickColorAt: (x: number, y: number) => void;
-  setFillTolerance: (n: number) => void;
   floodFillAt: (x: number, y: number) => void;
   applyGradient: (x0: number, y0: number, x1: number, y1: number) => void;
   addPenPoint: (x: number, y: number) => void;
@@ -983,9 +973,6 @@ export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, Lay
   commitPenPath: (mode: 'fill' | 'stroke', width?: number) => void;
   cancelPenPath: () => void;
   effectBrushDab: (kind: 'blur' | 'sharpen' | 'dodge' | 'burn', x: number, y: number) => void;
-  setCloneSource: (x: number, y: number) => void;
-  applyCloneStamp: (dstX: number, dstY: number, radius?: number) => void;
-  moveActiveLayer: (dx: number, dy: number) => void;
   placeTextAt: (x: number, y: number, text: string) => void;
   updateActiveTextLayer: (patch: Partial<TextLayerData>) => void;
   /** US-4604: アクティブテキストの整列/最大幅/縦書き/パス追従を設定し commitEdit する。 */
@@ -1010,9 +997,6 @@ export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, Lay
   // filters
   applyFilter: <T extends FilterName>(name: T, opts?: FilterOptionMap[T]) => void;
   fillWithGradient: (spec?: Partial<GradientSpec>) => void;
-  fillWithNoise: (opts?: { scale?: number; seed?: number }) => void;
-  fillWithCellular: (opts?: { cellSize?: number; seed?: number }) => void;
-  applyKaleidoscope: (opts?: Partial<KaleidoscopeOptions>) => void;
 
   // history
   historyNotice: { pageId: string; frameId: string } | null;
@@ -1243,12 +1227,10 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
     pixelsEqual,
   }),
   ...createFilterSlice(set, get, { editableRasterLayer, withLayerPatch, pixelsEqual }),
+  ...createRasterSlice(set, get, { pixelsEqual }),
   doc: initialDocument,
   project: createPaintBook(initialDocument),
   pageSession: 0,
-  fillTolerance: 32,
-  cloneSourceX: null,
-  cloneSourceY: null,
   rev: 0,
   previewRev: 0,
   isStroking: false,
@@ -1467,17 +1449,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
   },
   paintActiveLayerMaskDab: (x, y) => paintLayerMaskDab(get, set, x, y),
   liquifyDab: (x, y, dx, dy) => paintLiquifyDab(get, set, x, y, dx, dy),
-  pickColorAt: (x, y) => {
-    const { doc } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels) return;
-    const ix = Math.floor(x), iy = Math.floor(y);
-    if (ix < 0 || iy < 0 || ix >= doc.width || iy >= doc.height) return;
-    const o = (iy * doc.width + ix) * 4;
-    const p = layer.pixels;
-    set({ primary: { r: p[o], g: p[o + 1], b: p[o + 2], a: 255 } });
-  },
-  setFillTolerance: (n) => set({ fillTolerance: Math.max(0, Math.min(255, n)) }),
   floodFillAt: (x, y) => {
     const { doc, primary, fillTolerance } = get();
     const layer = activeLayer(doc);
@@ -1601,39 +1572,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
     if (!pixelsEqual(before, layer.pixels)) {
       get().commitEdit('効果ブラシ', layer.id, before);
     }
-  },
-  setCloneSource: (x, y) => {
-    set({ cloneSourceX: x, cloneSourceY: y });
-  },
-  applyCloneStamp: (dstX, dstY, radius) => {
-    const { doc, cloneSourceX, cloneSourceY } = get();
-    if (cloneSourceX === null || cloneSourceY === null) return;
-
-    const layer = editableRasterLayer(doc);
-    if (!layer?.visible) return;
-
-    const before = layer.pixels.slice();
-    const opts: CloneStampOptions = {
-      srcX: cloneSourceX,
-      srcY: cloneSourceY,
-      dstX,
-      dstY,
-      radius: radius ?? 20,
-    };
-    cloneStampDab(layer.pixels, doc.width, doc.height, opts);
-
-    if (!pixelsEqual(before, layer.pixels)) {
-      get().commitEdit('クローン', layer.id, before);
-    }
-  },
-  moveActiveLayer: (dx, dy) => {
-    const { doc } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.locked) return;
-    const before = layer.pixels.slice();
-    const moved = moveLayerPixels(layer.pixels, doc.width, doc.height, Math.round(dx), Math.round(dy));
-    layer.pixels.set(moved);
-    get().commitEdit('レイヤー移動', layer.id, before);
   },
   placeTextAt: (x, y, text) => {
     const { doc, primary } = get();
@@ -2178,53 +2116,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
       get().commitEdit('グラデーション', layer.id, before);
     }
   },
-  fillWithNoise: (opts) => {
-    const { doc } = get();
-    const layer = editableRasterLayer(doc);
-    if (!layer) return;
-
-    const before = layer.pixels.slice();
-    const next = noiseToGrayscale(generateNoiseField({
-      width: doc.width,
-      height: doc.height,
-      scale: opts?.scale ?? 24,
-      seed: opts?.seed ?? 1,
-    }), doc.width, doc.height);
-    layer.pixels.set(next);
-
-    if (!pixelsEqual(before, layer.pixels)) {
-      get().commitEdit('ノイズ生成', layer.id, before);
-    }
-  },
-  fillWithCellular: (opts) => {
-    const { doc } = get();
-    const layer = editableRasterLayer(doc);
-    if (!layer) return;
-
-    const before = layer.pixels.slice();
-    const next = worleyToGrayscale(worleyField({
-      width: doc.width,
-      height: doc.height,
-      cellSize: opts?.cellSize ?? 32,
-      seed: opts?.seed ?? 1,
-    }), doc.width, doc.height);
-    layer.pixels.set(next);
-
-    if (!pixelsEqual(before, layer.pixels)) {
-      get().commitEdit('セルラーノイズ生成', layer.id, before);
-    }
-  },
-  applyKaleidoscope: (opts) => {
-    const { doc } = get();
-    const layer = editableRasterLayer(doc);
-    if (!layer) return;
-
-    const before = layer.pixels.slice();
-    const next = kaleidoscope(layer.pixels, doc.width, doc.height, { segments: 6, ...opts });
-    layer.pixels.set(next);
-    get().commitEdit('万華鏡', layer.id, before);
-  },
-
   undo: () => {
     const state = get();
     const frameId = focusedFrameId(state.timeline);
