@@ -1,3 +1,4 @@
+import { scheduleSnapshotRelease } from './snapshot-timer';
 import { create, type StoreApi } from 'zustand';
 import {
   createTimeline,
@@ -10,7 +11,7 @@ import { tweenFrames, type EasingLike } from '../anim/tween';
 import { encodeGif, type GifFrameInput } from '../io/gif';
 import { type PlaybackMode } from '../anim/playback';
 import { flattenRGBA } from '../io/png';
-import { downloadBlob } from '../io/files';
+import { downloadBytes, downloadText } from '../io/files';
 import { applyLut as applyLutToPixels, type Lut3D } from '../color/lut';
 import { parseCubeLut, writeCubeLut } from '../io/cube';
 import { LUT_PRESETS, type LutPresetName } from '../color/lut-presets';
@@ -148,7 +149,7 @@ import { kaleidoscope, type KaleidoscopeOptions } from '../tools/kaleidoscope';
 import { stampTip, pngRgbaToTipAlpha } from '../engine/tip-stamp';
 import { tipStampAngle } from '../engine/stroke-stamp';
 import { stampScatteredTip } from '../engine/tip-scatter';
-import { samplePressureCurve, selectBrushPressureCurves } from '../io/sut-pressure';
+import { samplePressureCurve } from '../domain/pressure-curve';
 import {
   addPreset,
   createPresetLibrary,
@@ -261,10 +262,11 @@ interface MaskIdentity { key: string; deleted?: true }
 const maskViews = new WeakMap<Uint8ClampedArray, {
   mask: Layer['mask']; width: number; height: number; owner: MaskIdentity;
 }>();
-type PageHistory = History & { maskOwners: Record<string, MaskIdentity> };
+type PageHistory = History & { maskOwners: Record<string, MaskIdentity>; space: object };
 function createPageHistory(): PageHistory {
   const pageHistory = new History(60) as PageHistory;
   pageHistory.maskOwners = {};
+  pageHistory.space = {};
   return pageHistory;
 }
 let maskSource: { doc: PaintDocument; project: PaintBook; state?: AppState } | undefined;
@@ -292,13 +294,11 @@ let history = createPageHistory();
 const SNAPSHOT_PARK_LIMIT = 64 * 1024 * 1024;
 const SNAPSHOT_IDLE_MS = 750;
 let parkedSnapshot: Uint8ClampedArray | null = null;
-let parkedSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
+let cancelSnapshotRelease: (() => void) | undefined;
 
 function clearParkedSnapshot(): void {
-  if (parkedSnapshotTimer !== null) {
-    clearTimeout(parkedSnapshotTimer);
-    parkedSnapshotTimer = null;
-  }
+  cancelSnapshotRelease?.();
+  cancelSnapshotRelease = undefined;
   parkedSnapshot = null;
 }
 
@@ -306,13 +306,11 @@ function parkSnapshot(buffer: Uint8ClampedArray): void {
   if (buffer.length > SNAPSHOT_PARK_LIMIT) return;
   clearParkedSnapshot();
   parkedSnapshot = buffer;
-  const timer = setTimeout(() => {
-    parkedSnapshotTimer = null;
+  cancelSnapshotRelease = scheduleSnapshotRelease(() => {
+    cancelSnapshotRelease = undefined;
     parkedSnapshot = null;
   }, SNAPSHOT_IDLE_MS);
-  // Do not keep a Node test process alive just for the idle release.
-  (timer as unknown as { unref?: () => void }).unref?.();
-  parkedSnapshotTimer = timer;
+  if (!cancelSnapshotRelease) parkedSnapshot = null;
 }
 
 /** Take a full snapshot for beginStroke, refreshing a parked buffer when the size matches. */
@@ -1205,6 +1203,7 @@ interface FrameOwner {
   pageId: string;
   frameId: string;
   pageHistory: PageHistory;
+  space?: object;
   width: number;
   height: number;
 }
@@ -1217,10 +1216,16 @@ interface MaskStroke extends FrameOwner {
 }
 
 type GetAppState = StoreApi<AppState>['getState'];
+interface StoreStage {
+  pageHistory?: PageHistory;
+  space?: object;
+  commit?: () => void;
+  mask?: MaskStroke | null;
+}
 type SetAppState = (
   update: Parameters<StoreApi<AppState>['setState']>[0],
   replace?: boolean,
-  stage?: { pageHistory?: PageHistory; commit?: () => void; mask?: MaskStroke | null },
+  stage?: StoreStage,
 ) => void;
 
 function committedMaskState(state: AppState): AppState {
@@ -1241,7 +1246,10 @@ function frameOwner(state: AppState): FrameOwner | undefined {
   const { doc, timeline } = state;
   const frame = timeline.frames[timeline.currentIndex];
   if (!frame) return undefined;
-  return { pageId: doc.id, frameId: frame.id, pageHistory: history, width: doc.width, height: doc.height };
+  return {
+    pageId: doc.id, frameId: frame.id, pageHistory: history, space: history.space,
+    width: doc.width, height: doc.height,
+  };
 }
 
 function sameDimensions(a: { width: number; height: number }, b: { width: number; height: number }): boolean {
@@ -1263,20 +1271,21 @@ function strokeBlocksEdits(state: AppState): boolean {
   return state.isStroking && activeStrokeMatches(state);
 }
 
-function setWithStrokeRecovery(set: SetAppState, patch: Partial<AppState>): void {
+function setWithStrokeRecovery(set: SetAppState, patch: Partial<AppState>, stage?: StoreStage): void {
   const state = useStore.getState();
   const closing = patch.isStroking === false;
   if (!closing && (!state.isStroking || (
-    activeStrokeMatches(state)
+    !stage?.space && activeStrokeMatches(state)
     && activeStrokeMatches({ doc: patch.doc ?? state.doc, timeline: patch.timeline ?? state.timeline })
   ))) {
-    set(patch);
+    set(patch, undefined, stage);
     return;
   }
   const strokes = [activeStroke, activeLiquifyStroke] as const;
   activeStroke = activeLiquifyStroke = null;
   try {
-    set({ ...patch, isStroking: false, previewRev: closing ? state.previewRev : state.previewRev + 1 });
+    set({ ...patch, isStroking: false, previewRev: closing ? state.previewRev : state.previewRev + 1 },
+      undefined, stage);
   } catch (error) {
     if (useStore.getState() === state) {
       [activeStroke, activeLiquifyStroke] = strokes;
@@ -1344,7 +1353,7 @@ function resolveOwnedFrame(state: AppState, owner: FrameOwner) {
   if (history !== owner.pageHistory || doc.id !== owner.pageId) return HISTORY_CONFLICT;
   const index = uniqueOwnerIndex(timeline.frames, owner.frameId);
   if (index < 0) return HISTORY_CONFLICT;
-  if (!sameDimensions(doc, owner)) return SOURCE_DIMS_DECLINED;
+  if (!sameDimensions(doc, owner) || (owner.space && owner.space !== history.space)) return SOURCE_DIMS_DECLINED;
   const active = index === timeline.currentIndex;
   return { index, active, layers: active ? doc.layers : timeline.frames[index].layers };
 }
@@ -1352,25 +1361,18 @@ function resolveOwnedFrame(state: AppState, owner: FrameOwner) {
 interface FrameChange {
   layers: Layer[];
   activeLayerId?: LayerId | null;
-  stage?: () => () => void;
+  stage?: Pick<StoreStage, 'commit'>;
 }
 
 function prepareHistoryPublication(
   set: SetAppState,
-  ownerHistory: History,
+  pageHistory: PageHistory,
   patch: Partial<AppState>,
-  stage?: () => () => void,
+  stage?: StoreStage,
 ): HistoryPublication {
   const state = useStore.getState();
-  // Zustand assigns the new state before invoking synchronous subscribers.
   return new HistoryPublication(() => {
-    const rollback = stage?.();
-    try {
-      setWithStrokeRecovery(set, { ...patch, ...historyFlags(ownerHistory, patch.timeline ?? state.timeline) });
-    } catch (error) {
-      if (useStore.getState() === state) rollback?.();
-      throw error;
-    }
+    setWithStrokeRecovery(set, patch, { ...stage, pageHistory });
   }, () => useStore.getState() !== state);
 }
 
@@ -1422,12 +1424,9 @@ function layerContentEquals(a: Layer, b: Layer): boolean {
   return pixelsEqual(pixelsA, pixelsB) && pixelsEqual(maskA, maskB) && metadataEquals(metadataA, metadataB);
 }
 
-function saveRemovedLayer(previous: Layer, removed: Layer, save: (snapshot: Layer) => void): () => () => void {
+function saveRemovedLayer(removed: Layer, save: (snapshot: Layer) => void): () => void {
   const snapshot = cloneLayerSnapshot(removed);
-  return () => {
-    save(snapshot);
-    return () => { save(previous); };
-  };
+  return () => save(snapshot);
 }
 
 function publishLayerChange(
@@ -1460,7 +1459,7 @@ function insertLayer(get: GetAppState, set: SetAppState, label: string, layer: L
       return {
         layers: next,
         activeLayerId,
-        stage: saveRemovedLayer(snapshot, layers[index], (saved) => { snapshot = saved; }),
+        stage: { commit: saveRemovedLayer(layers[index], (saved) => { snapshot = saved; }) },
       };
     }
     if (undo) return HISTORY_CONFLICT;
@@ -1652,12 +1651,16 @@ function changeDocumentDimensions(
   const state = get();
   const owner = frameOwner(state);
   if (!owner) return;
+  const { pageId, frameId, pageHistory } = owner;
   let entry = createResizeEntry(state.doc, { width, height }, dx, dy);
+  // Replay can branch from a different space with compatible dimensions.
+  // Remember both ends of each edge so only its inverse restores that space.
+  const spaces = new WeakMap<object, object>();
 
   const prepare = (undo: boolean) => {
     const state = get();
     const { doc, timeline } = state;
-    if (doc.id !== owner.pageId || history !== owner.pageHistory) return HISTORY_CONFLICT;
+    if (doc.id !== pageId || history !== pageHistory) return HISTORY_CONFLICT;
     // Liquify samples write their in-progress preview into the layer cache.
     const liquify = strokeBlocksEdits(state) ? activeLiquifyStroke : null;
     const source = liquify ? {
@@ -1672,18 +1675,35 @@ function changeDocumentDimensions(
       timeline: result.timeline,
       rev: state.rev + 1,
     };
-    return prepareHistoryPublication(set, owner.pageHistory, changed, () => {
-      const previous = entry;
-      entry = result.entry;
-      return () => { entry = previous; };
+    const sourceSpace = pageHistory.space;
+    const existingTarget = spaces.get(sourceSpace);
+    const targetSpace = existingTarget ?? {};
+    const publication = prepareHistoryPublication(set, pageHistory, changed, {
+      space: targetSpace,
+      commit: () => { entry = result.entry; },
     });
+    if (existingTarget) return publication;
+
+    return new HistoryPublication(() => {
+      // Register both directions before the store can publish the new space.
+      // A failed write leaves neither direction available to a later retry.
+      try {
+        spaces.set(sourceSpace, targetSpace).set(targetSpace, sourceSpace);
+        publication.publish();
+      } finally {
+        if (!publication.wasPublished()) {
+          spaces.delete(sourceSpace);
+          spaces.delete(targetSpace);
+        }
+      }
+    }, publication.wasPublished);
   };
 
   const publication = prepare(false);
   if (typeof publication !== 'object') return;
-  owner.pageHistory.push({
+  pageHistory.push({
     label,
-    ownerFrame: owner.frameId,
+    ownerFrame: frameId,
     pageWide: true,
     forgetFrame: (frameId) => {
       entry.outsideFrom.frames.delete(frameId);
@@ -2159,6 +2179,7 @@ function setActiveDocument(baseSet: StoreApi<AppState>['setState']): SetAppState
     const patch = typeof update === 'function' ? update(state) : update;
     if (patch === state || patch === raw) return raw;
 
+    const space = stage?.space;
     const stamped = stage?.mask;
     let mask = stamped === undefined ? activeMaskStroke : stamped;
     let next = patch;
@@ -2188,12 +2209,13 @@ function setActiveDocument(baseSet: StoreApi<AppState>['setState']): SetAppState
     }
     doc ??= state.doc;
 
-    const pageHistory = stage?.pageHistory ?? history;
+    const stagedHistory = stage?.pageHistory;
+    const pageHistory = stagedHistory ?? history;
     const timeline = next.timeline ?? state.timeline;
     let source: typeof maskSource;
     if (mask) {
       const layer = findLayer(doc, mask.layerId);
-      if ((next.pageSession ?? state.pageSession) !== mask.pageSession || project.id !== state.project.id
+      if (space || (next.pageSession ?? state.pageSession) !== mask.pageSession || project.id !== state.project.id
         || !matchesFrame(doc, timeline, mask, pageHistory) || !layer || layer.mask !== mask.mask) {
         mask = false;
         next = { ...next, isStroking: false, previewRev: state.previewRev + 1 };
@@ -2210,7 +2232,7 @@ function setActiveDocument(baseSet: StoreApi<AppState>['setState']): SetAppState
         mask = null;
       }
     }
-    if (next.timeline !== undefined) next = { ...next, ...historyFlags(pageHistory, timeline) };
+    if (next.timeline !== undefined || stagedHistory) next = { ...next, ...historyFlags(pageHistory, timeline) };
     // Complete the Zustand merge before changing any sidecars. The underlying
     // setter receives a full replacement, then assigns it and notifies.
     const assigned = replace ? next : Object.assign({}, raw, next);
@@ -2221,6 +2243,7 @@ function setActiveDocument(baseSet: StoreApi<AppState>['setState']): SetAppState
 
     // Assignment is next. Install sidecars first so nested subscribers can use the same owner.
     if (doc.id !== state.doc.id || project.id !== state.project.id) clearParkedSnapshot();
+    if (space) pageHistory.space = space;
     stage?.commit?.();
     // Canonical masks are copy-on-write. Record each new preview once, without
     // retaining its owner/history or allocating another full mask per sample.
@@ -2430,9 +2453,7 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
       flattenRGBA({ ...doc, layers: frame.layers }).data;
     const frames = buildGifFrameInputs(savedTimeline.frames, flatten);
     const bytes = encodeGif({ width, height, frames, loop: 0 });
-    const buffer = new ArrayBuffer(bytes.byteLength);
-    new Uint8Array(buffer).set(bytes);
-    downloadBlob(new Blob([buffer], { type: 'image/gif' }), `${doc.name}.gif`);
+    downloadBytes(bytes, 'image/gif', `${doc.name}.gif`);
   },
   setPlaybackMode: (mode) => set({ playbackMode: mode }),
   setOnionSkin: (on) => set({ onionSkinEnabled: on }),
@@ -2468,6 +2489,7 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
     // フォールバック経路(findPressureCurves)は normalize に依らず挙動不変なので、
     // Effector を持たない従来 .sut(=実サンプルの大半)ではバイト同一を維持する。
     try {
+      const { selectBrushPressureCurves } = await import('../io/sut-pressure');
       const curves = selectBrushPressureCurves(bytes, { normalize: true });
       if (curves.length >= 2) {
         settings.pressureSizeCurve = curves[0];
@@ -3056,7 +3078,7 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
       return {
         layers: remaining,
         activeLayerId,
-        stage: saveRemovedLayer(snapshot, layers[currentIndex], (saved) => { snapshot = saved; }),
+        stage: { commit: saveRemovedLayer(layers[currentIndex], (saved) => { snapshot = saved; }) },
       };
     });
 
@@ -3078,6 +3100,8 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
       return;
     }
 
+    // Renaming tracks metadata independently of the coordinate space.
+    owner.space = undefined;
     const previousName = layer.name;
     const publication = replaceOwnedLayer(get, set, owner, id, (target) => ({ ...target, ...patch }));
     if (typeof publication !== 'object') return;
@@ -3652,7 +3676,7 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
     const { currentLut } = get();
     if (!currentLut) return;
     const text = lutToCubeText(currentLut, title);
-    downloadBlob(new Blob([text], { type: 'text/plain' }), `${title ?? 'hit-paint'}.cube`);
+    downloadText(text, 'text/plain', `${title ?? 'hit-paint'}.cube`);
   },
 
   fillWithGradient: (spec) => {

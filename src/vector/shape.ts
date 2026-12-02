@@ -1,24 +1,9 @@
 import type { RGBA } from '../types';
 import { rasterizeFill, rasterizeStroke, type PathPoint, type VectorPath } from './path';
 
-export type ShapeKind = 'rect' | 'rounded-rect' | 'ellipse' | 'polygon' | 'star' | 'line';
+import type { ShapeData, ShapeKind, ShapeStyle } from '../types';
 
-export interface ShapeStyle {
-  fill?: RGBA | null;
-  stroke?: { color: RGBA; width: number } | null;
-}
-
-export interface ShapeData {
-  shape: ShapeKind;
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  cornerRadius?: number;
-  sides?: number;
-  innerRatio?: number;
-  style: ShapeStyle;
-}
+export type { ShapeData, ShapeKind, ShapeStyle } from '../types';
 
 const DEFAULT_SHAPE_DATA: ShapeData = {
   shape: 'rect',

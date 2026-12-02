@@ -9,14 +9,9 @@
  * 決定論: 乱数を一切使わず、入力のみから出力が一意に定まる。
  */
 
-/**
- * 二次テクスチャと主αの合成方法。
- * - 'multiply': combined = a*s — 二次が暗い(s小)所で主αを削る(掠れ)。
- * - 'subtract': combined = clamp01(a - s) — 二次の値だけ主αを引く(より強い間引き)。
- * - 'min'     : combined = min(a, s) — 二次でαに上限(マスク)をかける。
- * - 'screen'  : combined = 1-(1-a)(1-s) — 二次が明るい所で主αを足す(盛る)。
- */
-export type DualBlendMode = 'multiply' | 'subtract' | 'min' | 'screen';
+import type { DualBlendMode } from '../types';
+
+export type { DualBlendMode } from '../types';
 
 /** 0..1 にクランプ。 */
 function clamp01(v: number): number {

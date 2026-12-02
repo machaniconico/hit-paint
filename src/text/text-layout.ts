@@ -36,7 +36,9 @@ function lineWidthOf(charCount: number, scale: number, letterSpacing: number): n
   return charCount * GLYPH_WIDTH * scale + (charCount - 1) * letterSpacing;
 }
 
-export type TextAlign = 'left' | 'center' | 'right' | 'justify';
+import type { TextAlign } from '../types';
+
+export type { TextAlign } from '../types';
 
 export interface LayoutOptions {
   /** グリフ拡大率(整数想定, 既定 1)。 */

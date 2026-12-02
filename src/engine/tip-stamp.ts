@@ -8,12 +8,9 @@
  * すべて純粋配列(Float32Array)操作のみで完結し、canvas/DOM に依存しない。
  */
 
-/** スタンプ先端のアルファ形状。data: width*height、各要素 0..1(1=完全不透明)。 */
-export interface TipAlpha {
-  width: number;
-  height: number;
-  data: Float32Array;
-}
+import type { TipAlpha } from '../types';
+
+export type { TipAlpha } from '../types';
 
 /** 1 スタンプ分のクリップ済み走査範囲を両端を含む画素座標で受け取る。 */
 export type StampBoundsReporter = (

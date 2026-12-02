@@ -20,15 +20,12 @@ import type { BrushSettings } from '../types';
  * node_modules; in the browser it is expected to be served from the web root.
  */
 function wasmLocate(): string {
-  // Under jsdom (vitest) `window` exists, so we key off node's `process`
-  // instead: in node we resolve the wasm from node_modules; in a real browser
-  // bundle it is served from the web root.
-  const isNode =
-    typeof process !== 'undefined' &&
-    !!(process as unknown as { versions?: { node?: string } }).versions?.node;
-  if (isNode) {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    return require('path').join(process.cwd(), 'node_modules/sql.js/dist/sql-wasm.wasm');
+  // Vitest uses a Node runtime even when its tests run with jsdom.
+  const { process } = globalThis as {
+    process?: { versions?: { node?: string }; cwd(): string };
+  };
+  if (process?.versions?.node) {
+    return `${process.cwd()}/node_modules/sql.js/dist/sql-wasm.wasm`;
   }
   return '/sql-wasm.wasm';
 }

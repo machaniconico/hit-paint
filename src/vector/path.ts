@@ -1,16 +1,6 @@
-export interface PathPoint {
-  x: number;
-  y: number;
-  outX?: number;
-  outY?: number;
-  inX?: number;
-  inY?: number;
-}
+import type { PathPoint, VectorPath } from '../types';
 
-export interface VectorPath {
-  points: PathPoint[];
-  closed: boolean;
-}
+export type { PathPoint, VectorPath } from '../types';
 
 interface Point {
   x: number;

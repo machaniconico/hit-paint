@@ -1,4 +1,4 @@
-import type { RGBA } from '../types';
+import type { RGBA, TextLayerData, TextPathInput } from '../types';
 import { drawGlyphCell, measureText, renderText } from './index';
 import { layoutText, type TextAlign } from './text-layout';
 import { layoutVerticalText } from './text-vertical';
@@ -17,26 +17,7 @@ import type { VectorPath, PathPoint } from '../vector/path';
  *   未収録文字(日本語等)はネイティブフォントの alpha カバレッジを同一の合成計算へ通す。
  */
 
-/** pathPoints の保持形式: VectorPath そのもの、または PathPoint 配列(closed=false 既定)。 */
-export type TextPathInput = VectorPath | PathPoint[];
-
-export interface TextLayerData {
-  text: string;
-  x: number;
-  y: number;
-  color: RGBA;
-  scale?: number;
-  letterSpacing?: number;
-  // --- US-4604 拡張(いずれも optional, 未指定で従来挙動) ---
-  /** 水平整列(layoutText の align)。'left' 既定相当。 */
-  align?: TextAlign;
-  /** 折り返し基準幅(px)。指定時 layoutText で語折り返し+整列。 */
-  maxWidth?: number;
-  /** true で縦書き(layoutVerticalText)。 */
-  vertical?: boolean;
-  /** 指定時テキストをこのパスに沿わせる(layoutTextOnPath)。VectorPath か PathPoint 配列。 */
-  pathPoints?: TextPathInput;
-}
+export type { TextLayerData, TextPathInput } from '../types';
 
 const DEFAULT_TEXT_LAYER_DATA: TextLayerData = {
   text: '',

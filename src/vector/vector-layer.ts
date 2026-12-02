@@ -10,23 +10,9 @@ import {
 
 export type { PathPoint, VectorPath } from './path';
 
-export interface VectorStroke {
-  color: RGBA;
-  width: number;
-  dash?: number[];
-  dashArray?: number[];
-  dashOffset?: number;
-}
+import type { VectorLayerData, VectorStroke, VectorSubpath } from '../types';
 
-export interface VectorSubpath {
-  path: VectorPath;
-  fill?: RGBA | null;
-  stroke?: VectorStroke | null;
-}
-
-export interface VectorLayerData {
-  subpaths: VectorSubpath[];
-}
+export type { VectorLayerData, VectorStroke, VectorSubpath } from '../types';
 
 export type VectorRasterLayer = Layer & {
   kind: 'raster';

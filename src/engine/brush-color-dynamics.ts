@@ -14,21 +14,9 @@
  */
 
 import { rgbToHsv, hsvToRgb } from '../color/color';
-import type { RGBA } from '../types';
+import type { ColorDynamicsConfig, RGBA } from '../types';
 
-/**
- * カラーダイナミクス設定。各値 0..1。
- * - hueJitter:   色相を ±hueJitter*180°(=最大全周片側180°)振る度合い。
- * - satJitter:   彩度を ±satJitter 振る度合い(HSV s, 0..1 クランプ)。
- * - valueJitter: 明度を ±valueJitter 振る度合い(HSV v, 0..1 クランプ)。
- * - fgBgJitter:  前景(base)と背景(opts.bg)を混ぜる最大混合率。
- */
-export interface ColorDynamicsConfig {
-  hueJitter: number;
-  satJitter: number;
-  valueJitter: number;
-  fgBgJitter: number;
-}
+export type { ColorDynamicsConfig } from '../types';
 
 /** applyColorDynamics の追加オプション。 */
 export interface ColorDynamicsOpts {

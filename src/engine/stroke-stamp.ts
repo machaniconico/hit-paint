@@ -18,7 +18,8 @@
 
 import type { PointerSample } from '../types';
 import { stampTip, type TipAlpha } from './tip-stamp';
-import { samplePressureCurve, type PressureCurve } from '../io/sut-pressure';
+import { samplePressureCurve } from '../domain/pressure-curve';
+import type { PressureCurve } from '../types';
 
 /**
  * seed と step から決定論的に 0..1 未満の値を返す整数ハッシュ(US-3901)。

@@ -5,10 +5,6 @@
  * dependency-free so it can be the single source of truth for the data model.
  */
 
-import type { TextLayerData } from '../text/text-layer';
-import type { ShapeData } from '../vector/shape';
-import type { VectorLayerData } from '../vector/vector-layer';
-
 // ---------------------------------------------------------------------------
 // Color
 // ---------------------------------------------------------------------------
@@ -26,6 +22,130 @@ export interface HSV {
   h: number;
   s: number;
   v: number;
+}
+
+// ---------------------------------------------------------------------------
+// Geometry / text / brush port types (canonical; domain modules re-export)
+// ---------------------------------------------------------------------------
+
+export interface PathPoint {
+  x: number;
+  y: number;
+  outX?: number;
+  outY?: number;
+  inX?: number;
+  inY?: number;
+}
+
+export interface VectorPath {
+  points: PathPoint[];
+  closed: boolean;
+}
+
+export type TextAlign = 'left' | 'center' | 'right' | 'justify';
+
+export type TextPathInput = VectorPath | PathPoint[];
+
+export interface TextLayerData {
+  text: string;
+  x: number;
+  y: number;
+  color: RGBA;
+  scale?: number;
+  letterSpacing?: number;
+  align?: TextAlign;
+  maxWidth?: number;
+  vertical?: boolean;
+  pathPoints?: TextPathInput;
+}
+
+export type ShapeKind = 'rect' | 'rounded-rect' | 'ellipse' | 'polygon' | 'star' | 'line';
+
+export interface ShapeStyle {
+  fill?: RGBA | null;
+  stroke?: { color: RGBA; width: number } | null;
+}
+
+export interface ShapeData {
+  shape: ShapeKind;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  cornerRadius?: number;
+  sides?: number;
+  innerRatio?: number;
+  style: ShapeStyle;
+}
+
+export interface VectorStroke {
+  color: RGBA;
+  width: number;
+  dash?: number[];
+  dashArray?: number[];
+  dashOffset?: number;
+}
+
+export interface VectorSubpath {
+  path: VectorPath;
+  fill?: RGBA | null;
+  stroke?: VectorStroke | null;
+}
+
+export interface VectorLayerData {
+  subpaths: VectorSubpath[];
+}
+
+export interface TipAlpha {
+  width: number;
+  height: number;
+  data: Float32Array;
+}
+
+export interface PressureCurve {
+  points: number[];
+}
+
+export interface ColorDynamicsConfig {
+  hueJitter: number;
+  satJitter: number;
+  valueJitter: number;
+  fgBgJitter: number;
+}
+
+export type DualBlendMode = 'multiply' | 'subtract' | 'min' | 'screen';
+
+export interface NativeGlyphBitmap {
+  /** 論理セル幅(呼び出し側が要求した targetWidth。スクラッチ解像度とは独立)。 */
+  width: number;
+  /** 論理セル高さ(呼び出し側が要求した targetHeight)。 */
+  height: number;
+  /**
+   * 論理セル座標 (0 <= x < width, 0 <= y < height) のカバレッジ(0..255)を返す。
+   * 通常サイズではスクラッチ=論理セルの等倍参照、上限超過時はスクラッチへの
+   * 最近傍サンプリングになる。
+   */
+  sampleAlpha(x: number, y: number): number;
+}
+
+/** The common fields of a binary download, including native Blob objects. */
+export interface BlobPayload {
+  readonly type: string;
+  readonly size: number;
+  arrayBuffer(): Promise<ArrayBuffer>;
+}
+
+export interface PickedFile {
+  buffer: ArrayBuffer;
+  name: string;
+}
+
+/** DOM-free RGBA frame returned by headless compositors. */
+export interface PixelFrame {
+  readonly data: Uint8ClampedArray<ArrayBuffer>;
+  readonly width: number;
+  readonly height: number;
+  readonly colorSpace: 'srgb' | 'display-p3';
 }
 
 // ---------------------------------------------------------------------------
@@ -159,11 +279,11 @@ export interface BrushSettings {
    * .sut 配布ブラシ由来の任意形状 tip(US-3804)。truthy のとき数式 dab の代わりに
    * この tip 形状をスタンプする。undefined/null なら従来通り。
    */
-  tip?: import('../engine/tip-stamp').TipAlpha | null;
+  tip?: TipAlpha | null;
   /** 筆圧→サイズ倍率カーブ(.sut)。なければ素通り。 */
-  pressureSizeCurve?: import('../io/sut-pressure').PressureCurve | null;
+  pressureSizeCurve?: PressureCurve | null;
   /** 筆圧→flow 倍率カーブ(.sut)。なければ素通り。 */
-  pressureFlowCurve?: import('../io/sut-pressure').PressureCurve | null;
+  pressureFlowCurve?: PressureCurve | null;
   /** tip の基準回転(ラジアン)。 */
   tipAngle?: number;
   /** tip をストローク進行方向へ追従回転させる。 */
@@ -179,7 +299,7 @@ export interface BrushSettings {
    * HSV 空間で決定論ジッタ + 前景/背景ブレンドする。undefined なら従来どおり
    * 単色コミット(バイト同一)。
    */
-  colorDynamics?: import('../engine/brush-color-dynamics').ColorDynamicsConfig | null;
+  colorDynamics?: ColorDynamicsConfig | null;
   /**
    * デュアルブラシ(US-4402/4404)。tip ブラシのαバッファを二次テクスチャで変調する。
    * undefined なら無変調(従来どおり)。secondary は行優先 0..1 の Float32Array。
@@ -188,7 +308,7 @@ export interface BrushSettings {
     secondary: Float32Array;
     secondaryWidth: number;
     secondaryHeight: number;
-    mode: import('../engine/dual-brush').DualBlendMode;
+    mode: DualBlendMode;
     strength: number;
   } | null;
   /**

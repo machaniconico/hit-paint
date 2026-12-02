@@ -5,7 +5,7 @@ import {
   grayscale,
   invertColors,
 } from '../filters';
-import type { AdjustmentSpec, BlendMode, Layer, LayerId, PaintDocument } from '../types';
+import type { AdjustmentSpec, BlendMode, Layer, LayerId, PaintDocument, PixelFrame } from '../types';
 
 /** Per-channel blend function on normalized 0..1 backdrop(b) and source(s). */
 type BlendFn = (b: number, s: number) => number;
@@ -31,15 +31,15 @@ const BLENDS: Record<BlendMode, BlendFn> = {
 };
 
 /**
- * Composite all visible layers of `doc` into a fresh ImageData (straight alpha).
- * Compositing order is bottom (layers[0]) to top. Clipping layers are masked by
- * the alpha of the first non-clipping layer beneath them.
+ * Composite all visible layers of `doc` into a fresh DOM-free pixel frame
+ * (straight alpha). Compositing order is bottom (layers[0]) to top. Clipping
+ * layers are masked by the alpha of the first non-clipping layer beneath them.
  */
-export function composite(doc: PaintDocument): ImageData {
+export function composite(doc: PaintDocument): PixelFrame {
   const { width, height } = doc;
   const out = new Uint8ClampedArray(width * height * 4); // starts transparent
   renderLayers(doc, out);
-  return new ImageData(out, width, height);
+  return { data: out, width, height, colorSpace: 'srgb' };
 }
 
 /** Flatten a document into a single opaque-over-white RGBA buffer. */
