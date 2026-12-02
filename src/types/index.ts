@@ -362,6 +362,16 @@ export interface BrushSettings {
    * 値が大きいほど軌跡が滑らかになり、追従に遅延が生じる。
    */
   stabilizer?: number;
+  /**
+   * ストロークの入り/抜きテーパー長(document px)。.sut 由来のステージング。
+   * undefined なら従来どおりテーパー無し。各長さは 0 で「その側は無効」。
+   */
+  taper?: {
+    /** 入りテーパー長(document px) */
+    inLength: number;
+    /** 抜きテーパー長(document px) */
+    outLength: number;
+  };
 }
 
 export const DEFAULT_BRUSH: BrushSettings = {

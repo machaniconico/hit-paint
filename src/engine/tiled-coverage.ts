@@ -146,6 +146,55 @@ export class TiledCoverageBuffer {
     return dense;
   }
 
+  /**
+   * Replace one plane's contents with another buffer's plane. If this plane is
+   * already dense, its Float32Array identity is retained and overwritten in
+   * place. Otherwise a sparse source is transferred without densifying.
+   */
+  adoptPlane(source: TiledCoverageBuffer, plane = 0): void {
+    this.checkPlane(plane);
+    source.checkPlane(plane);
+    if (this.width !== source.width || this.height !== source.height) {
+      throw new RangeError('TiledCoverageBuffer: dimensions do not match');
+    }
+
+    const target = this.planes[plane];
+    const incoming = source.planes[plane];
+    if (target instanceof Float32Array) {
+      if (incoming instanceof Float32Array) {
+        target.set(incoming);
+      } else if (incoming) {
+        target.fill(0);
+        this.copySparseInto(incoming, target);
+      } else {
+        target.fill(0);
+      }
+      source.planes[plane] = null;
+      return;
+    }
+
+    this.planes[plane] = incoming;
+    source.planes[plane] = null;
+  }
+
+  private copySparseInto(source: SparsePlane, target: Float32Array): void {
+    const tiles = source.tiles;
+    for (let tileIndex = 0; tileIndex < tiles.length; tileIndex += 1) {
+      const tile = tiles[tileIndex];
+      if (!tile) continue;
+
+      const tileRow = (tileIndex / this.tileCols) | 0;
+      const tileCol = tileIndex - tileRow * this.tileCols;
+      const copyWidth = this.tileWidth(tileCol);
+      const copyHeight = this.tileHeight(tileRow);
+      let offset = TILE_SIZE * (tileRow * this.width + tileCol);
+      for (let row = 0; row < copyHeight; row += 1, offset += this.width) {
+        const start = row * copyWidth;
+        target.set(tile.subarray(start, start + copyWidth), offset);
+      }
+    }
+  }
+
   isDense(plane = 0): boolean {
     this.checkPlane(plane);
     return this.planes[plane] instanceof Float32Array;

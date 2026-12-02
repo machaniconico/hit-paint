@@ -108,14 +108,39 @@ export function accumulateCoverage(
 export type StrokePreview = Pick<StoreStrokeEngine, 'width' | 'height' | 'getBounds' | 'isErase' | 'commit'>
   & { coverage: ArrayLike<number> };
 
+interface TaperDab {
+  x: number;
+  y: number;
+  pressure: number;
+  distance: number;
+  direction: number | null;
+}
+
+// Taper candidates are private and coverage only grows while stamping.
+class TaperCoverageBuffer extends TiledCoverageBuffer {
+  hasInk = false;
+
+  constructor(width: number, height: number, private readonly opacity: number) {
+    super(width, height, 5);
+  }
+
+  override set(index: number, value: number, plane = 0): void {
+    super.set(index, value, plane);
+    if (!this.hasInk && plane === 0 && Math.fround(value) * this.opacity * 255 > 0.5) {
+      this.hasInk = true;
+    }
+  }
+}
+
 export class StoreStrokeEngine {
   readonly width: number;
   readonly height: number;
-  private readonly buf: TiledCoverageBuffer;
+  private buf: TiledCoverageBuffer;
   readonly preview: StrokePreview;
 
   /** レガシーアクセス時のみ、以降も共有する可変な実配列を返す。 */
   get coverage(): Float32Array {
+    this.legacyCoverageExposed = true;
     return this.buf.materialize();
   }
 
@@ -149,6 +174,23 @@ export class StoreStrokeEngine {
   private last: PointerSample | null = null;
   private residual = 0;
   private dabStep = 0;
+  /**
+   * 可視ストロークテーパー(Phase 1 R2)。両長さは document px。
+   * 0/未指定/不正値は「その端を絞らない」= 従来経路。
+   */
+  private readonly taperIn: number;
+  private readonly taperOut: number;
+  private readonly taperActive: boolean;
+  /** ストローク開始からの累積経路長(px)。out テーパーの終端基準に使う。 */
+  private strokeDistance = 0;
+  /** out/taper 有効時のみ、finish で再生するための打点列。 */
+  private taperDabs: TaperDab[] | null = null;
+  private taperFinalized = false;
+  /** 開始側テーパーをライブ形状へ反映済みか(初回タップ可視性のため遅延)。 */
+  private liveInTaper = false;
+  private pendingInTaper: TaperCoverageBuffer | null = null;
+  /** 明示的なレガシー coverage 取り出しがあったか(独立書き込み保護用)。 */
+  private legacyCoverageExposed = false;
   /** ストローク進行方向(ラジアン)。先頭シード打点など方向未定義時は null(US-3904)。 */
   private lastDirAngle: number | null = null;
   /**
@@ -184,6 +226,14 @@ export class StoreStrokeEngine {
     this.erase = erase;
     this.symmetry = symmetry;
     this.dynamics = dynamics;
+    const taper = brush.taper;
+    this.taperIn = taper && Number.isFinite(taper.inLength) && taper.inLength > 0
+      ? taper.inLength
+      : 0;
+    this.taperOut = taper && Number.isFinite(taper.outLength) && taper.outLength > 0
+      ? taper.outLength
+      : 0;
+    this.taperActive = this.taperIn > 0 || this.taperOut > 0;
     // 平面0=被覆, 1..4=R,G,B,coverage加重。短いストロークは 64px タイルのまま疎に保つ。
     this.buf = new TiledCoverageBuffer(width, height, 5);
     const buf = this.buf;
@@ -284,7 +334,7 @@ export class StoreStrokeEngine {
     }
   }
 
-  private stamp(x: number, y: number, pressure: number): void {
+  private stamp(x: number, y: number, pressure: number, taperFactor = 1): void {
     const sizePressure = this.brush.pressureSize ? Math.max(0.05, pressure) : 1;
     const opacityPressure = this.brush.pressureOpacity ? Math.max(0.05, pressure) : 1;
     const dab = applyDynamics(
@@ -321,7 +371,7 @@ export class StoreStrokeEngine {
       const flowCurve = this.brush.pressureFlowCurve;
       const sizeScale = sizeCurve ? samplePressureCurve(sizeCurve, pressure) : 1;
       const flowScale = flowCurve ? samplePressureCurve(flowCurve, pressure) : 1;
-      const tipSize = dab.size * sizeScale;
+      const tipSize = dab.size * sizeScale * taperFactor;
       const tipFlow = flow * flowScale;
       // 回転 = 方向追従(lastDirAngle) + 基準角 + 角度ジッタ(US-3904 ライブ配線)。
       // 新フィールド未設定なら tipStampAngle は 0 を返し、従来(rotation:0)と同一。
@@ -385,8 +435,48 @@ export class StoreStrokeEngine {
       ? [{ x: dab.x, y: dab.y }]
       : mirrorPoints(dab.x, dab.y, this.symmetry);
     for (const point of points) {
-      this.stampCoverage(point.x, point.y, dab.size, flow, dabColor);
+      this.stampCoverage(point.x, point.y, dab.size * taperFactor, flow, dabColor);
     }
+  }
+
+  // Keep the initial dab visible until entry taper can produce visible ink.
+  // Exit taper uses the final path length, so it only affects release.
+  private emitDab(
+    x: number,
+    y: number,
+    pressure: number,
+    distance: number,
+    direction: number | null,
+  ): void {
+    if (this.taperActive) {
+      (this.taperDabs ??= []).push({ x, y, pressure, distance, direction });
+    }
+    if (this.taperIn > 0) {
+      const factor = this.taperFactorAt(distance, this.strokeDistance, false);
+      if (this.liveInTaper) {
+        this.stamp(x, y, pressure, factor);
+        return;
+      }
+      if (factor > 0) {
+        // Build the start-taper candidate incrementally while keeping live ink visible.
+        const pending = (this.pendingInTaper ??= this.createTaperCandidate());
+        const savedBuf = this.buf;
+        const savedStep = this.dabStep;
+        try {
+          this.buf = pending;
+          this.stamp(x, y, pressure, factor);
+        } finally {
+          this.buf = savedBuf;
+          this.dabStep = savedStep;
+        }
+      }
+    }
+    this.stamp(x, y, pressure);
+  }
+
+  private createTaperCandidate(): TaperCoverageBuffer {
+    // Meaningful coverage changes at least one 8-bit alpha value on an empty layer.
+    return new TaperCoverageBuffer(this.width, this.height, this.brush.opacity);
   }
 
   addSample(s: PointerSample): void {
@@ -400,11 +490,12 @@ export class StoreStrokeEngine {
   /** 有効なストローク補正の遅延分をコミット前に吐き切る。無効時は no-op。 */
   finishStroke(): void {
     this.stabilizer?.finish();
+    this.finalizeTaper();
   }
 
   private addRawSample(s: PointerSample): void {
     if (!this.last) {
-      this.stamp(s.x, s.y, s.pressure);
+      this.emitDab(s.x, s.y, s.pressure, 0, this.lastDirAngle);
       this.last = s;
       return;
     }
@@ -424,6 +515,7 @@ export class StoreStrokeEngine {
     if (dist > 0) {
       this.lastDirAngle = Math.atan2(dy, dx);
     }
+    const segmentStartDistance = this.strokeDistance;
     let traveled = -this.residual;
     while (traveled + step <= dist) {
       traveled += step;
@@ -431,10 +523,94 @@ export class StoreStrokeEngine {
       const px = prev.x + dx * t;
       const py = prev.y + dy * t;
       const pr = prev.pressure + (s.pressure - prev.pressure) * t;
-      this.stamp(px, py, pr);
+      this.emitDab(px, py, pr, segmentStartDistance + traveled, this.lastDirAngle);
     }
+    this.strokeDistance = segmentStartDistance + dist;
     this.residual = dist - traveled;
     this.last = s;
+
+    if (this.pendingInTaper?.hasInk) {
+      this.replaceTaperCoverage(this.pendingInTaper);
+      this.liveInTaper = true;
+      this.pendingInTaper = null;
+    }
+  }
+
+  // Evaluate the linear ramps at the dab's recorded position along the path.
+
+  private taperFactorAt(distance: number, total: number, includeOut: boolean): number {
+    let factor = 1;
+    if (this.taperIn > 0) {
+      factor *= Math.min(1, Math.max(0, distance / this.taperIn));
+    }
+    if (includeOut && this.taperOut > 0) {
+      factor *= Math.min(1, Math.max(0, (total - distance) / this.taperOut));
+    }
+    return factor;
+  }
+
+  // Replay from the original step and direction for deterministic jitter.
+  private replayDabs(target: TiledCoverageBuffer, includeOut: boolean): void {
+    const dabs = this.taperDabs;
+    if (!dabs) return;
+    const savedBuf = this.buf;
+    const savedStep = this.dabStep;
+    const savedDir = this.lastDirAngle;
+    try {
+      this.buf = target;
+      this.dabStep = 0;
+      this.lastDirAngle = null;
+      for (const dab of dabs) {
+        this.lastDirAngle = dab.direction;
+        const factor = includeOut || this.liveInTaper
+          ? this.taperFactorAt(dab.distance, this.strokeDistance, includeOut)
+          : 1;
+        this.stamp(dab.x, dab.y, dab.pressure, factor);
+      }
+    } finally {
+      this.buf = savedBuf;
+      this.dabStep = savedStep;
+      this.lastDirAngle = savedDir;
+    }
+  }
+
+  /** バッファ内容を打点列から作り直し、レガシー配列の同一性と書き込みを保つ。 */
+  private replaceTaperCoverage(rebuilt: TiledCoverageBuffer): void {
+    let preserved: Map<number, number> | null = null;
+    if (this.legacyCoverageExposed) {
+      const expected = new TiledCoverageBuffer(this.width, this.height, 5);
+      this.replayDabs(expected, false);
+      preserved = new Map();
+      for (let index = 0; index < this.buf.length; index += 1) {
+        const current = this.buf.get(index);
+        if (current !== expected.get(index)) preserved.set(index, current);
+      }
+    }
+
+    for (let plane = 0; plane < 5; plane += 1) {
+      this.buf.adoptPlane(rebuilt, plane);
+    }
+
+    if (preserved && preserved.size > 0) {
+      if (this.buf.isDense(0)) {
+        const dense = this.buf.materialize(0);
+        for (const [index, value] of preserved) dense[index] = value;
+      } else {
+        for (const [index, value] of preserved) this.buf.set(index, value, 0);
+      }
+    }
+  }
+
+  private finalizeTaper(): void {
+    if (!this.taperActive || this.taperFinalized) return;
+    this.taperFinalized = true;
+    this.pendingInTaper = null;
+    if (this.taperOut <= 0 || !this.taperDabs || this.taperDabs.length <= 1) return;
+
+    const rebuilt = this.createTaperCandidate();
+    this.replayDabs(rebuilt, true);
+    // If the release taper removes all meaningful ink, retain the existing live stroke.
+    if (rebuilt.hasInk) this.replaceTaperCoverage(rebuilt);
   }
 
   /**

@@ -275,5 +275,21 @@ export function sutToBrushSettings(brush: SutBrush): BrushSettings {
     settings.tipScatterDensity = Math.max(2, Math.min(16, Math.round(brush.sprayDensity)));
   }
 
+  // --- Stroke taper: BrushUseIn/Out が有効かつ長さが正の有限値のときだけ付与 ---
+  // 単位は不定だが、HIT Paint 側では document px として扱う前提でそのまま写像する。
+  // 無効側は 0(従来はテーパー無し)。両側とも無効なら taper 自体を付けず、
+  // 既存 .sut の出力オブジェクトを完全に後方互換に保つ。
+  const taperInLength =
+    brush.useIn && Number.isFinite(brush.inLength) && brush.inLength > 0
+      ? brush.inLength
+      : 0;
+  const taperOutLength =
+    brush.useOut && Number.isFinite(brush.outLength) && brush.outLength > 0
+      ? brush.outLength
+      : 0;
+  if (taperInLength > 0 || taperOutLength > 0) {
+    settings.taper = { inLength: taperInLength, outLength: taperOutLength };
+  }
+
   return settings;
 }

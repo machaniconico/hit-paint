@@ -147,18 +147,28 @@ export const createToolSlice = (set: ToolSet, get: ToolGet): ToolSlice => ({
       // カーブ抽出失敗は無視。
     }
 
-    set((state) => ({
-      brush: { ...state.brush, ...settings },
-      brushPresets: addPreset(state.brushPresets, {
-        name: sut.name || 'Imported SUT Brush',
-        settings,
-      }),
-    }));
+    set((state) => {
+      const merged: BrushSettings = { ...state.brush, ...settings };
+      // 省略された taper は継承しない(前回インポート/プリセットの値を残さない)。
+      if (settings.taper === undefined) delete merged.taper;
+      return {
+        brush: merged,
+        brushPresets: addPreset(state.brushPresets, {
+          name: sut.name || 'Imported SUT Brush',
+          settings,
+        }),
+      };
+    });
   },
   applyBrushPreset: (id) => {
     const preset: BrushPreset | undefined = get().brushPresets.presets.find((item) => item.id === id);
     if (!preset) return;
-    set({ brush: { ...get().brush, ...preset.settings } });
+    set((state) => {
+      const merged: BrushSettings = { ...state.brush, ...preset.settings };
+      // プリセットが taper を持たない場合は現在の taper を消す(レガシー復元)。
+      if (preset.settings.taper === undefined) delete merged.taper;
+      return { brush: merged };
+    });
   },
   setSymmetry: (patch) => set({ symmetry: { ...get().symmetry, ...patch } }),
   setDynamics: (patch) => set({ dynamics: { ...get().dynamics, ...patch } }),
