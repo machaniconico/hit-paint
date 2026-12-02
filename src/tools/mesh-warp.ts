@@ -1,3 +1,5 @@
+import { rgbaIndex } from '../core/pixel-utils';
+
 export interface MeshGrid {
   cols: number;
   rows: number;
@@ -7,10 +9,6 @@ export interface MeshGrid {
 type Point = { x: number; y: number };
 
 const EPSILON = 1e-7;
-
-function rgbaIndex(x: number, y: number, width: number): number {
-  return (y * width + x) * 4;
-}
 
 function clamp(value: number, min: number, max: number): number {
   if (value < min) return min;

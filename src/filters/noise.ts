@@ -2,6 +2,7 @@ import {
   blendChannel,
   clampByte as clamp255,
   maskCoverage,
+  pixelCount,
 } from './pixel-utils';
 
 type Mask = Uint8ClampedArray | null | undefined;
@@ -24,10 +25,6 @@ const BAYER_4X4 = [
   3, 11, 1, 9,
   15, 7, 13, 5,
 ];
-
-function pixelCount(pixels: Uint8ClampedArray, width: number, height: number): number {
-  return Math.max(0, Math.min(width * height, Math.floor(pixels.length / 4)));
-}
 
 function clampAmount(amount: number): number {
   if (!Number.isFinite(amount) || amount <= 0) return 0;

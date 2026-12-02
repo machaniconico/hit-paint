@@ -1,4 +1,5 @@
 import type { RGBA } from '../types';
+import { clamp01, clampByte as clamp255 } from '../core/pixel-utils';
 
 export interface GradientStop {
   offset: number;
@@ -17,18 +18,6 @@ export interface GradientSpec {
 }
 
 const TWO_PI = Math.PI * 2;
-
-function clamp01(value: number): number {
-  if (value <= 0) return 0;
-  if (value >= 1) return 1;
-  return value;
-}
-
-function clamp255(value: number): number {
-  if (value <= 0) return 0;
-  if (value >= 255) return 255;
-  return Math.round(value);
-}
 
 function blendChannel(original: number, filtered: number, coverage: number): number {
   if (coverage <= 0) return clamp255(original);

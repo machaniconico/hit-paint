@@ -1,3 +1,5 @@
+import { rgbaIndex } from '../core/pixel-utils';
+
 export interface KaleidoscopeOptions {
   segments: number;
   cx?: number;
@@ -6,10 +8,6 @@ export interface KaleidoscopeOptions {
 }
 
 const TWO_PI = Math.PI * 2;
-
-function rgbaIndex(x: number, y: number, width: number): number {
-  return (y * width + x) * 4;
-}
 
 function clamp(value: number, min: number, max: number): number {
   if (value < min) return min;

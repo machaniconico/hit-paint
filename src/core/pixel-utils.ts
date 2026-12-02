@@ -49,6 +49,10 @@ export function rgbaIndex(x: number, y: number, width: number): number {
   return (y * width + x) * 4;
 }
 
+export function pixelCount(pixels: Uint8ClampedArray, width: number, height: number): number {
+  return Math.max(0, Math.min(width * height, Math.floor(pixels.length / 4)));
+}
+
 export function rgbIndex(x: number, y: number, width: number): number {
   return (y * width + x) * 3;
 }

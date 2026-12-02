@@ -3,11 +3,8 @@ import {
   byteLuma as luma,
   clampByte as clamp255,
   maskCoverage,
+  pixelCount,
 } from './pixel-utils';
-
-function pixelCount(px: Uint8ClampedArray, w: number, h: number): number {
-  return Math.max(0, Math.min(w * h, Math.floor(px.length / 4)));
-}
 
 function buildEqualizeLut(
   px: Uint8ClampedArray,

@@ -2,6 +2,7 @@ import {
   blendChannel,
   byteLuma as luma,
   maskCoverage,
+  pixelCount,
 } from './pixel-utils';
 
 export interface Histogram {
@@ -25,10 +26,6 @@ function clampClipPercent(value: number | undefined): number {
   if (value <= 0) return 0;
   if (value >= 50) return 50;
   return value;
-}
-
-function pixelCount(pixels: Uint8ClampedArray, width: number, height: number): number {
-  return Math.max(0, Math.min(width * height, Math.floor(pixels.length / 4)));
 }
 
 function stretch(value: number, min: number, max: number): number {

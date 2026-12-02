@@ -1,3 +1,5 @@
+import { clampFiniteByte as clamp255, rgbaIndex } from '../core/pixel-utils';
+
 export interface CloneStampOptions {
   srcX: number; srcY: number;   // 複製元中心
   dstX: number; dstY: number;   // 複製先中心
@@ -11,16 +13,6 @@ function clamp01(value: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0;
   if (value >= 1) return 1;
   return value;
-}
-
-function clamp255(value: number): number {
-  if (!Number.isFinite(value) || value <= 0) return 0;
-  if (value >= 255) return 255;
-  return Math.round(value);
-}
-
-function rgbaIndex(x: number, y: number, width: number): number {
-  return 4 * (y * width + x);
 }
 
 export function cloneStampDab(

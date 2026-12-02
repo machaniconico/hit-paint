@@ -1,3 +1,5 @@
+import { rgbaIndex } from '../core/pixel-utils';
+
 export interface Quad {
   x0: number; y0: number;
   x1: number; y1: number;
@@ -6,10 +8,6 @@ export interface Quad {
 }
 
 const EPSILON = 1e-10;
-
-function rgbaIndex(x: number, y: number, width: number): number {
-  return (y * width + x) * 4;
-}
 
 function quadArea(q: Quad): number {
   return 0.5 * (

@@ -60,6 +60,8 @@ import { unsharpMask } from '../../filters/unsharp';
 import { vignette, type VignetteOptions } from '../../filters/vignette';
 import { autoWhiteBalance, type WhiteBalanceOptions } from '../../filters/white-balance';
 
+const EMPTY: Readonly<Record<string, never>> = Object.create(null);
+
 export interface LayerEffectOptionMap {
   'drop-shadow': Partial<DropShadowOptions>;
   stroke: Partial<StrokeOutlineOptions>;
@@ -233,52 +235,52 @@ export const createFilterSlice = (
 
     switch (kind) {
       case 'drop-shadow': {
-        const effectOpts = opts as LayerEffectOptionMap['drop-shadow'] | undefined;
+        const effectOpts = (opts ?? EMPTY) as LayerEffectOptionMap['drop-shadow'];
         next = dropShadow(layer.pixels, doc.width, doc.height, {
-          dx: effectOpts?.dx ?? 4,
-          dy: effectOpts?.dy ?? 4,
-          blur: effectOpts?.blur ?? 4,
-          color: effectOpts?.color ?? BLACK,
-          opacity: effectOpts?.opacity ?? 0.5,
+          dx: effectOpts.dx ?? 4,
+          dy: effectOpts.dy ?? 4,
+          blur: effectOpts.blur ?? 4,
+          color: effectOpts.color ?? BLACK,
+          opacity: effectOpts.opacity ?? 0.5,
         });
         break;
       }
       case 'stroke': {
-        const effectOpts = opts as LayerEffectOptionMap['stroke'] | undefined;
+        const effectOpts = (opts ?? EMPTY) as LayerEffectOptionMap['stroke'];
         next = strokeOutline(layer.pixels, doc.width, doc.height, {
-          size: effectOpts?.size ?? 2,
-          color: effectOpts?.color ?? primary,
-          position: effectOpts?.position,
+          size: effectOpts.size ?? 2,
+          color: effectOpts.color ?? primary,
+          position: effectOpts.position,
         });
         break;
       }
       case 'glow': {
-        const effectOpts = opts as LayerEffectOptionMap['glow'] | undefined;
+        const effectOpts = (opts ?? EMPTY) as LayerEffectOptionMap['glow'];
         next = outerGlow(layer.pixels, doc.width, doc.height, {
-          blur: effectOpts?.blur ?? 6,
-          color: effectOpts?.color ?? primary,
-          opacity: effectOpts?.opacity ?? 0.6,
+          blur: effectOpts.blur ?? 6,
+          color: effectOpts.color ?? primary,
+          opacity: effectOpts.opacity ?? 0.6,
         });
         break;
       }
       case 'inner-shadow': {
-        const effectOpts = opts as LayerEffectOptionMap['inner-shadow'] | undefined;
+        const effectOpts = (opts ?? EMPTY) as LayerEffectOptionMap['inner-shadow'];
         next = innerShadow(layer.pixels, doc.width, doc.height, {
-          dx: effectOpts?.dx ?? 4,
-          dy: effectOpts?.dy ?? 4,
-          blur: effectOpts?.blur ?? 4,
-          color: effectOpts?.color ?? BLACK,
-          opacity: effectOpts?.opacity ?? 0.5,
+          dx: effectOpts.dx ?? 4,
+          dy: effectOpts.dy ?? 4,
+          blur: effectOpts.blur ?? 4,
+          color: effectOpts.color ?? BLACK,
+          opacity: effectOpts.opacity ?? 0.5,
         });
         break;
       }
       case 'bevel-emboss': {
-        const effectOpts = opts as LayerEffectOptionMap['bevel-emboss'] | undefined;
+        const effectOpts = (opts ?? EMPTY) as LayerEffectOptionMap['bevel-emboss'];
         next = bevelEmboss(layer.pixels, doc.width, doc.height, {
-          depth: effectOpts?.depth ?? 1,
-          blur: effectOpts?.blur ?? 3,
-          angle: effectOpts?.angle ?? 135,
-          opacity: effectOpts?.opacity ?? 0.7,
+          depth: effectOpts.depth ?? 1,
+          blur: effectOpts.blur ?? 3,
+          angle: effectOpts.angle ?? 135,
+          opacity: effectOpts.opacity ?? 0.7,
         });
         break;
       }
@@ -328,6 +330,7 @@ export const createFilterSlice = (
 
     const before = layer.pixels.slice();
     const selectionMask = doc.selection?.mask ?? null;
+    const options = opts ?? EMPTY;
 
     switch (name) {
       case 'blur':
@@ -352,10 +355,10 @@ export const createFilterSlice = (
         break;
       }
       case 'brightness-contrast': {
-        const filterOpts = opts as Partial<BrightnessContrastOptions> | undefined;
+        const filterOpts = options as Partial<BrightnessContrastOptions>;
         adjustBrightnessContrast(layer.pixels, doc.width, doc.height, {
-          brightness: filterOpts?.brightness ?? 10,
-          contrast: filterOpts?.contrast ?? 10,
+          brightness: filterOpts.brightness ?? 10,
+          contrast: filterOpts.contrast ?? 10,
         }, selectionMask);
         break;
       }
@@ -366,90 +369,90 @@ export const createFilterSlice = (
         grayscale(layer.pixels, doc.width, doc.height, selectionMask);
         break;
       case 'hue-saturation': {
-        const filterOpts = opts as Partial<HueSaturationOptions> | undefined;
+        const filterOpts = options as Partial<HueSaturationOptions>;
         adjustHueSaturation(layer.pixels, doc.width, doc.height, {
-          hue: filterOpts?.hue ?? 0,
-          saturation: filterOpts?.saturation ?? 20,
+          hue: filterOpts.hue ?? 0,
+          saturation: filterOpts.saturation ?? 20,
         }, selectionMask);
         break;
       }
       case 'levels': {
-        const filterOpts = opts as Partial<LevelsOptions> | undefined;
+        const filterOpts = options as Partial<LevelsOptions>;
         adjustLevels(layer.pixels, doc.width, doc.height, {
-          inBlack: filterOpts?.inBlack ?? 16,
-          inWhite: filterOpts?.inWhite ?? 239,
-          gamma: filterOpts?.gamma ?? 1,
-          outBlack: filterOpts?.outBlack ?? 0,
-          outWhite: filterOpts?.outWhite ?? 255,
+          inBlack: filterOpts.inBlack ?? 16,
+          inWhite: filterOpts.inWhite ?? 239,
+          gamma: filterOpts.gamma ?? 1,
+          outBlack: filterOpts.outBlack ?? 0,
+          outWhite: filterOpts.outWhite ?? 255,
         }, selectionMask);
         break;
       }
       case 'sharpen': {
-        const filterOpts = opts as Partial<SharpenOptions> | undefined;
-        sharpen(layer.pixels, doc.width, doc.height, { amount: filterOpts?.amount ?? 0.75 }, selectionMask);
+        const filterOpts = options as Partial<SharpenOptions>;
+        sharpen(layer.pixels, doc.width, doc.height, { amount: filterOpts.amount ?? 0.75 }, selectionMask);
         break;
       }
       case 'unsharp': {
-        const filterOpts = opts as FilterOptionMap['unsharp'] | undefined;
+        const filterOpts = options as FilterOptionMap['unsharp'];
         unsharpMask(layer.pixels, doc.width, doc.height, {
-          amount: filterOpts?.amount ?? 1,
-          radius: filterOpts?.radius ?? 1,
-          threshold: filterOpts?.threshold,
+          amount: filterOpts.amount ?? 1,
+          radius: filterOpts.radius ?? 1,
+          threshold: filterOpts.threshold,
         }, selectionMask);
         break;
       }
       case 'threshold': {
-        const filterOpts = opts as Partial<ThresholdOptions> | undefined;
-        threshold(layer.pixels, doc.width, doc.height, { level: filterOpts?.level ?? 128 }, selectionMask);
+        const filterOpts = options as Partial<ThresholdOptions>;
+        threshold(layer.pixels, doc.width, doc.height, { level: filterOpts.level ?? 128 }, selectionMask);
         break;
       }
       case 'sketch': {
-        const filterOpts = opts as FilterOptionMap['sketch'] | undefined;
+        const filterOpts = options as FilterOptionMap['sketch'];
         pencilSketch(layer.pixels, doc.width, doc.height, {
-          blurRadius: filterOpts?.blurRadius ?? 6,
-          strength: filterOpts?.strength,
+          blurRadius: filterOpts.blurRadius ?? 6,
+          strength: filterOpts.strength,
           mask: selectionMask,
         });
         break;
       }
       case 'adaptive-threshold': {
-        const filterOpts = opts as FilterOptionMap['adaptive-threshold'] | undefined;
+        const filterOpts = options as FilterOptionMap['adaptive-threshold'];
         adaptiveThreshold(layer.pixels, doc.width, doc.height, {
-          radius: filterOpts?.radius ?? 8,
-          bias: filterOpts?.bias,
+          radius: filterOpts.radius ?? 8,
+          bias: filterOpts.bias,
           mask: selectionMask,
         });
         break;
       }
       case 'posterize': {
-        const filterOpts = opts as Partial<PosterizeOptions> | undefined;
-        posterize(layer.pixels, doc.width, doc.height, { levels: filterOpts?.levels ?? 4 }, selectionMask);
+        const filterOpts = options as Partial<PosterizeOptions>;
+        posterize(layer.pixels, doc.width, doc.height, { levels: filterOpts.levels ?? 4 }, selectionMask);
         break;
       }
       case 'sepia':
         sepia(layer.pixels, doc.width, doc.height, selectionMask);
         break;
       case 'auto-levels': {
-        const filterOpts = opts as FilterOptionMap['auto-levels'] | undefined;
+        const filterOpts = options as FilterOptionMap['auto-levels'];
         autoLevels(layer.pixels, doc.width, doc.height, {
-          clipPercent: filterOpts?.clipPercent ?? 0,
+          clipPercent: filterOpts.clipPercent ?? 0,
           mask: selectionMask,
         });
         break;
       }
       case 'auto-contrast': {
-        const filterOpts = opts as FilterOptionMap['auto-contrast'] | undefined;
+        const filterOpts = options as FilterOptionMap['auto-contrast'];
         autoContrast(layer.pixels, doc.width, doc.height, {
-          clipPercent: filterOpts?.clipPercent ?? 0,
+          clipPercent: filterOpts.clipPercent ?? 0,
           mask: selectionMask,
         });
         break;
       }
       case 'white-balance': {
-        const filterOpts = opts as FilterOptionMap['white-balance'] | undefined;
+        const filterOpts = options as FilterOptionMap['white-balance'];
         autoWhiteBalance(layer.pixels, doc.width, doc.height, {
           ...filterOpts,
-          mask: filterOpts?.mask ?? selectionMask,
+          mask: filterOpts.mask ?? selectionMask,
         });
         break;
       }
@@ -460,40 +463,40 @@ export const createFilterSlice = (
         emboss(layer.pixels, doc.width, doc.height, { mask: selectionMask });
         break;
       case 'mosaic': {
-        const filterOpts = opts as FilterOptionMap['mosaic'] | undefined;
+        const filterOpts = options as FilterOptionMap['mosaic'];
         pixelate(layer.pixels, doc.width, doc.height, {
-          blockSize: filterOpts?.blockSize ?? 4,
+          blockSize: filterOpts.blockSize ?? 4,
           mask: selectionMask,
         });
         break;
       }
       case 'ordered-dither': {
-        const filterOpts = opts as FilterOptionMap['ordered-dither'] | undefined;
+        const filterOpts = options as FilterOptionMap['ordered-dither'];
         orderedDither(layer.pixels, doc.width, doc.height, {
-          levels: filterOpts?.levels ?? 4,
+          levels: filterOpts.levels ?? 4,
           mask: selectionMask,
         });
         break;
       }
       case 'quantize': {
-        const filterOpts = opts as FilterOptionMap['quantize'] | undefined;
-        applyQuantize(layer.pixels, doc.width, doc.height, filterOpts?.maxColors ?? 16, selectionMask);
+        const filterOpts = options as FilterOptionMap['quantize'];
+        applyQuantize(layer.pixels, doc.width, doc.height, filterOpts.maxColors ?? 16, selectionMask);
         break;
       }
       case 'color-balance': {
-        const filterOpts = opts as FilterOptionMap['color-balance'] | undefined;
+        const filterOpts = options as FilterOptionMap['color-balance'];
         adjustColorBalance(layer.pixels, doc.width, doc.height, {
-          shadows: filterOpts?.shadows,
-          midtones: filterOpts?.midtones ?? [8, 0, -8],
-          highlights: filterOpts?.highlights,
+          shadows: filterOpts.shadows,
+          midtones: filterOpts.midtones ?? [8, 0, -8],
+          highlights: filterOpts.highlights,
           mask: selectionMask,
         });
         break;
       }
       case 'gradient-map': {
-        const filterOpts = opts as FilterOptionMap['gradient-map'] | undefined;
+        const filterOpts = options as FilterOptionMap['gradient-map'];
         gradientMap(layer.pixels, doc.width, doc.height, {
-          stops: filterOpts?.stops ?? [
+          stops: filterOpts.stops ?? [
             { t: 0, color: { r: 24, g: 35, b: 80, a: 255 } },
             { t: 1, color: { r: 255, g: 236, b: 184, a: 255 } },
           ],
@@ -502,16 +505,16 @@ export const createFilterSlice = (
         break;
       }
       case 'curves': {
-        const filterOpts = opts as FilterOptionMap['curves'] | undefined;
+        const filterOpts = options as FilterOptionMap['curves'];
         applyCurves(layer.pixels, doc.width, doc.height, {
-          rgb: filterOpts?.rgb ?? [
+          rgb: filterOpts.rgb ?? [
             { x: 0, y: 0 },
             { x: 128, y: 148 },
             { x: 255, y: 255 },
           ],
-          r: filterOpts?.r,
-          g: filterOpts?.g,
-          b: filterOpts?.b,
+          r: filterOpts.r,
+          g: filterOpts.g,
+          b: filterOpts.b,
           mask: selectionMask,
         });
         break;
@@ -520,36 +523,36 @@ export const createFilterSlice = (
         equalizeHistogram(layer.pixels, doc.width, doc.height, selectionMask);
         break;
       case 'gamma': {
-        const filterOpts = opts as FilterOptionMap['gamma'] | undefined;
+        const filterOpts = options as FilterOptionMap['gamma'];
         adjustGamma(layer.pixels, doc.width, doc.height, {
-          gamma: filterOpts?.gamma ?? 1.5,
+          gamma: filterOpts.gamma ?? 1.5,
         }, selectionMask);
         break;
       }
       case 'motion-blur': {
-        const filterOpts = opts as FilterOptionMap['motion-blur'] | undefined;
+        const filterOpts = options as FilterOptionMap['motion-blur'];
         motionBlur(layer.pixels, doc.width, doc.height, {
-          angle: filterOpts?.angle ?? 0,
-          distance: filterOpts?.distance ?? 8,
+          angle: filterOpts.angle ?? 0,
+          distance: filterOpts.distance ?? 8,
         }, selectionMask);
         break;
       }
       case 'zoom-blur': {
-        const filterOpts = opts as FilterOptionMap['zoom-blur'] | undefined;
+        const filterOpts = options as FilterOptionMap['zoom-blur'];
         zoomBlur(layer.pixels, doc.width, doc.height, {
           cx: (doc.width - 1) / 2,
           cy: (doc.height - 1) / 2,
-          strength: filterOpts?.strength ?? 0.35,
+          strength: filterOpts.strength ?? 0.35,
         }, selectionMask);
         break;
       }
       case 'replace-color': {
-        const filterOpts = opts as FilterOptionMap['replace-color'] | undefined;
+        const filterOpts = options as FilterOptionMap['replace-color'];
         replaceColor(layer.pixels, doc.width, doc.height, {
-          from: filterOpts?.from ?? get().primary,
-          to: filterOpts?.to ?? get().secondary,
-          tolerance: filterOpts?.tolerance ?? get().fillTolerance,
-          fuzziness: filterOpts?.fuzziness,
+          from: filterOpts.from ?? get().primary,
+          to: filterOpts.to ?? get().secondary,
+          tolerance: filterOpts.tolerance ?? get().fillTolerance,
+          fuzziness: filterOpts.fuzziness,
         }, selectionMask);
         break;
       }
@@ -597,20 +600,20 @@ export const createFilterSlice = (
         break;
       }
       case 'duotone': {
-        const filterOpts = opts as FilterOptionMap['duotone'] | undefined;
+        const filterOpts = options as FilterOptionMap['duotone'];
         duotone(layer.pixels, doc.width, doc.height, {
-          shadow: duotoneTuple(filterOpts?.shadow ?? { r: 20, g: 20, b: 60, a: 255 }),
-          highlight: duotoneTuple(filterOpts?.highlight ?? { r: 255, g: 240, b: 200, a: 255 }),
+          shadow: duotoneTuple(filterOpts.shadow ?? { r: 20, g: 20, b: 60, a: 255 }),
+          highlight: duotoneTuple(filterOpts.highlight ?? { r: 255, g: 240, b: 200, a: 255 }),
           mask: selectionMask,
         });
         break;
       }
       case 'chromakey': {
-        const filterOpts = opts as FilterOptionMap['chromakey'] | undefined;
+        const filterOpts = options as FilterOptionMap['chromakey'];
         chromaKey(layer.pixels, doc.width, doc.height, {
-          key: filterOpts?.key ?? { r: 0, g: 255, b: 0, a: 255 },
-          tolerance: filterOpts?.tolerance ?? 80,
-          softness: filterOpts?.softness ?? 40,
+          key: filterOpts.key ?? { r: 0, g: 255, b: 0, a: 255 },
+          tolerance: filterOpts.tolerance ?? 80,
+          softness: filterOpts.softness ?? 40,
           mask: selectionMask,
         });
         break;

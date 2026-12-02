@@ -1,4 +1,5 @@
 import type { Layer, RGBA } from '../types';
+import { clamp01 } from '../core/pixel-utils';
 import {
   flattenPath,
   rasterizeDashedStroke,
@@ -29,12 +30,6 @@ declare module '../types' {
 const DEFAULT_VECTOR_LAYER_DATA: VectorLayerData = {
   subpaths: [],
 };
-
-function clamp01(v: number): number {
-  if (v <= 0) return 0;
-  if (v >= 1) return 1;
-  return v;
-}
 
 function clampByte(v: number): number {
   if (v <= 0) return 0;
