@@ -1,4 +1,5 @@
 import { scheduleSnapshotRelease } from './snapshot-timer';
+import { createToolSlice, defaultSymmetry, type ToolSlice } from './slices/tool-slice';
 import { create, type StoreApi } from 'zustand';
 import {
   createTimeline,
@@ -15,10 +16,9 @@ import { applyLut as applyLutToPixels, type Lut3D } from '../color/lut';
 import { parseCubeLut, writeCubeLut } from '../io/cube';
 import { LUT_PRESETS, type LutPresetName } from '../color/lut-presets';
 import type {
-  AdjustmentSpec, BrushSettings, Layer, LayerId, PaintBook, PaintDocument, PointerSample, RGBA, ToolId, Viewport,
+  AdjustmentSpec, BrushSettings, Layer, LayerId, PaintBook, PaintDocument, PointerSample, RGBA,
 } from '../types';
 import type { TextLayerData } from '../text/text-layer';
-import { DEFAULT_BRUSH, IDENTITY_VIEWPORT } from '../types';
 import {
   createAdjustmentLayer, createDocument, createRasterLayer, createLayerMask, createGroupLayer,
   findLayer, activeLayer, layerIndex, uid,
@@ -26,7 +26,7 @@ import {
 import { createTextLayer, createShapeLayer, createVectorLayer } from '../domain/layer-factories';
 import { addToGroup, removeFromGroup } from '../core/group-ops';
 import { HISTORY_CONFLICT, SOURCE_DIMS_DECLINED, History, HistoryPublication, pixelDiffCommand, type Command, type HistoryDecline } from '../core/history';
-import { BLACK, WHITE } from '../color/color';
+import { BLACK } from '../color/color';
 import { floodFill, fillRegion } from '../tools/fill';
 import { fillLinearGradient } from '../tools/gradient';
 import { bloatDab, pinchDab, pushDab } from '../tools/liquify';
@@ -121,13 +121,6 @@ import { generateNoiseField, noiseToGrayscale } from '../engine/perlin';
 import { cloneStampDab, type CloneStampOptions } from '../tools/clone-stamp';
 import { createMeshGrid, meshWarp, type MeshGrid } from '../tools/mesh-warp';
 import { perspectiveWarp, type Quad } from '../tools/perspective';
-import {
-  addSwatch,
-  harmony,
-  moveSwatch,
-  removeSwatch,
-  type HarmonyScheme,
-} from '../color/palette';
 import { flattenPath, rasterizeFill, rasterizeStroke, type PathPoint, type VectorPath } from '../vector/path';
 import {
   bevelEmboss,
@@ -143,15 +136,7 @@ import {
 } from '../core/layer-effects';
 import { serializeProject, deserializeProject, type ShapeSideRepair } from '../io/project';
 import { createPaintBook, deserializePaintBook, isValidPageSize, serializePaintBook } from '../io/book';
-import { extractPalette, type Swatch } from '../color/swatches';
 import { kaleidoscope, type KaleidoscopeOptions } from '../tools/kaleidoscope';
-import { pngRgbaToTipAlpha } from '../engine/tip-stamp';
-import {
-  addPreset,
-  createPresetLibrary,
-  type BrushPreset,
-  type BrushPresetLibrary,
-} from '../engine/brush-presets';
 import {
   StoreStrokeEngine as StoreStrokeEngineBase,
   type StrokePreview,
@@ -186,7 +171,7 @@ type StoreDuotoneOptions = Omit<DuotoneOptions, 'shadow' | 'highlight'> & {
   shadow: DuotoneColor;
   highlight: DuotoneColor;
 };
-export type LiquifyMode = 'push' | 'bloat' | 'pinch';
+export type { LiquifyMode } from './slices/tool-slice';
 
 /** Map keyboard modifiers to a selection combine mode (shared by all selection tools). */
 export function selectionCombineMode(e: { shiftKey: boolean; altKey: boolean }): SelectionCombineMode {
@@ -342,24 +327,6 @@ function captureStrokeSnapshot(pixels: Uint8ClampedArray): Uint8ClampedArray {
     return parked;
   }
   return pixels.slice();
-}
-
-function defaultSymmetry(width: number, height: number): SymmetryConfig {
-  return {
-    mode: 'none',
-    centerX: width / 2,
-    centerY: height / 2,
-    slices: 6,
-  };
-}
-
-function defaultDynamics(): DynamicsConfig {
-  return {
-    sizeJitter: 0,
-    opacityJitter: 0,
-    scatter: 0,
-    seed: 0,
-  };
 }
 
 function duotoneTuple(color: DuotoneColor): DuotoneOptions['shadow'] {
@@ -1367,22 +1334,12 @@ export function applyLutToBuffer(
   applyLutToPixels(pixels, width, height, lut);
 }
 
-export interface AppState {
+export interface AppState extends ToolSlice {
   doc: PaintDocument;
   project: PaintBook;
   pageSession: number;
   timeline: Timeline;
   onionSkinEnabled: boolean;
-  viewport: Viewport;
-  tool: ToolId;
-  brush: BrushSettings;
-  brushPresets: BrushPresetLibrary;
-  symmetry: SymmetryConfig;
-  dynamics: DynamicsConfig;
-  primary: RGBA;
-  secondary: RGBA;
-  liquifyMode: LiquifyMode;
-  swatches: RGBA[];
   /** 0..255 color match tolerance for the fill tool */
   fillTolerance: number;
   cloneSourceX: number | null;
@@ -1431,35 +1388,6 @@ export interface AppState {
   /** アニメ再生モードを設定する(US-4204)。 */
   setPlaybackMode: (mode: PlaybackMode) => void;
   setOnionSkin: (on: boolean) => void;
-
-  // tool & brush & color
-  setTool: (t: ToolId) => void;
-  setBrush: (patch: Partial<BrushSettings>) => void;
-  importSutBrush: (
-    bytes: Uint8Array,
-    opts?: {
-      decodeTip?: (
-        png: Uint8Array,
-      ) => Promise<{ data: Uint8ClampedArray; width: number; height: number } | null>;
-    },
-  ) => Promise<void>;
-  applyBrushPreset: (id: string) => void;
-  setSymmetry: (patch: Partial<SymmetryConfig>) => void;
-  setDynamics: (patch: Partial<DynamicsConfig>) => void;
-  setPrimary: (c: RGBA) => void;
-  setSecondary: (c: RGBA) => void;
-  setLiquifyMode: (mode: LiquifyMode) => void;
-  swapColors: () => void;
-  addSwatchAction: () => void;
-  removeSwatchAction: (index: number) => void;
-  moveSwatchAction: (from: number, to: number) => void;
-  selectSwatch: (index: number) => void;
-  generateHarmony: (scheme: HarmonyScheme) => void;
-  activeLayerSwatches: (count?: number) => Swatch[];
-
-  // viewport
-  setViewport: (patch: Partial<Viewport>) => void;
-  resetViewport: () => void;
 
   // painting
   beginStroke: (s: PointerSample) => void;
@@ -1773,21 +1701,12 @@ function setActiveDocument(baseSet: StoreApi<AppState>['setState']): SetAppState
 }
 
 const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
+  ...createToolSlice(set, get),
   doc: initialDocument,
   project: createPaintBook(initialDocument),
   pageSession: 0,
   timeline: timelineFromLayers(initialDocument.layers),
   onionSkinEnabled: false,
-  viewport: { ...IDENTITY_VIEWPORT },
-  tool: 'brush',
-  brush: { ...DEFAULT_BRUSH },
-  brushPresets: createPresetLibrary(),
-  symmetry: defaultSymmetry(1280, 720),
-  dynamics: defaultDynamics(),
-  primary: { ...BLACK },
-  secondary: { ...WHITE },
-  liquifyMode: 'push',
-  swatches: [],
   fillTolerance: 32,
   cloneSourceX: null,
   cloneSourceY: null,
@@ -1969,89 +1888,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
   },
   setPlaybackMode: (mode) => set({ playbackMode: mode }),
   setOnionSkin: (on) => set({ onionSkinEnabled: on }),
-
-  setTool: (t) => set({ tool: t }),
-  setBrush: (patch) => set({ brush: { ...get().brush, ...patch } }),
-  importSutBrush: async (bytes, opts) => {
-    const { parseSutBrush, sutToBrushSettings } = await import('../io/sut');
-    const sut = await parseSutBrush(bytes);
-    const settings = sutToBrushSettings(sut);
-
-    // 任意形状 tip(PNG)を取り出してデコード。失敗しても throw せず tip 無しで続行。
-    if (opts?.decodeTip) {
-      try {
-        const { extractPngFromBlob } = await import('../io/sut-tip');
-        const png = extractPngFromBlob(bytes);
-        if (png) {
-          const decoded = await opts.decodeTip(png);
-          if (decoded && decoded.width > 0 && decoded.height > 0) {
-            settings.tip = pngRgbaToTipAlpha(decoded.data, decoded.width, decoded.height);
-          }
-        }
-      } catch {
-        // tip デコード失敗は無視(従来通りの数式 dab で動く)。
-      }
-    }
-
-    // 筆圧カーブを抽出。選択ロジック(厳密 Effector 抽出 + 従来署名走査への
-    // フォールバック、偽陽性/恒等カーブのガード)は selectBrushPressureCurves に
-    // 集約されている(US-4003/US-4004)。
-    // normalize:true で、厳密 Effector 経路は (x,y) ペアを等間隔再サンプルした
-    // 正規化カーブを返す(US-4101/US-4104)。x が非一様なカーブで形状を歪めない。
-    // フォールバック経路(findPressureCurves)は normalize に依らず挙動不変なので、
-    // Effector を持たない従来 .sut(=実サンプルの大半)ではバイト同一を維持する。
-    try {
-      const { selectBrushPressureCurves } = await import('../io/sut-pressure');
-      const curves = selectBrushPressureCurves(bytes, { normalize: true });
-      if (curves.length >= 2) {
-        settings.pressureSizeCurve = curves[0];
-        settings.pressureFlowCurve = curves[1];
-      } else if (curves.length === 1) {
-        settings.pressureSizeCurve = curves[0];
-      }
-    } catch {
-      // カーブ抽出失敗は無視。
-    }
-
-    set((state) => ({
-      brush: { ...state.brush, ...settings },
-      brushPresets: addPreset(state.brushPresets, {
-        name: sut.name || 'Imported SUT Brush',
-        settings,
-      }),
-    }));
-  },
-  applyBrushPreset: (id) => {
-    const preset: BrushPreset | undefined = get().brushPresets.presets.find((item) => item.id === id);
-    if (!preset) return;
-    set({ brush: { ...get().brush, ...preset.settings } });
-  },
-  setSymmetry: (patch) => set({ symmetry: { ...get().symmetry, ...patch } }),
-  setDynamics: (patch) => set({ dynamics: { ...get().dynamics, ...patch } }),
-  setPrimary: (c) => set({ primary: c }),
-  setSecondary: (c) => set({ secondary: c }),
-  setLiquifyMode: (mode) => set({ liquifyMode: mode }),
-  swapColors: () => set({ primary: get().secondary, secondary: get().primary }),
-  addSwatchAction: () => set({ swatches: addSwatch(get().swatches, get().primary) }),
-  removeSwatchAction: (index) => set({ swatches: removeSwatch(get().swatches, index) }),
-  moveSwatchAction: (from, to) => set({ swatches: moveSwatch(get().swatches, from, to) }),
-  selectSwatch: (index) => {
-    const color = get().swatches[index];
-    if (color) set({ primary: { ...color } });
-  },
-  generateHarmony: (scheme) => {
-    const colors = harmony(get().primary, scheme);
-    set({ swatches: colors.reduce((list, color) => addSwatch(list, color), get().swatches) });
-  },
-  activeLayerSwatches: (count) => {
-    const { doc } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.kind !== 'raster') return [];
-    return extractPalette(layer.pixels, doc.width, doc.height, count ?? 8);
-  },
-
-  setViewport: (patch) => set({ viewport: { ...get().viewport, ...patch } }),
-  resetViewport: () => set({ viewport: { ...IDENTITY_VIEWPORT } }),
 
   beginStroke: (s) => {
     const state = get();
