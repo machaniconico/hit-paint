@@ -132,3 +132,5 @@ export function extractPngFromBlob(blob: Uint8Array): Uint8Array | null {
 export function listPngOffsets(blob: Uint8Array): number[] {
   return collectPngRanges(blob).map((range) => range.start);
 }
+
+export { pngRgbaToTipAlpha } from '../engine/tip-alpha';

@@ -20,7 +20,6 @@ import {
 } from '../../engine/brush-presets';
 import type { SymmetryConfig } from '../../engine/symmetry';
 import type { DynamicsConfig } from '../../engine/brush-dynamics';
-import { pngRgbaToTipAlpha } from '../../engine/tip-stamp';
 
 export type LiquifyMode = 'push' | 'bloat' | 'pinch';
 
@@ -114,7 +113,7 @@ export const createToolSlice = (set: ToolSet, get: ToolGet): ToolSlice => ({
     // 任意形状 tip(PNG)を取り出してデコード。失敗しても throw せず tip 無しで続行。
     if (opts?.decodeTip) {
       try {
-        const { extractPngFromBlob } = await import('../../io/sut-tip');
+        const { extractPngFromBlob, pngRgbaToTipAlpha } = await import('../../io/sut-tip');
         const png = extractPngFromBlob(bytes);
         if (png) {
           const decoded = await opts.decodeTip(png);
