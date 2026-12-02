@@ -1,9 +1,9 @@
 import { scheduleSnapshotRelease } from './snapshot-timer';
-import { createToolSlice, defaultSymmetry } from './slices/tool-slice';
+import { createToolSlice } from './slices/tool-slice';
 import { createSelectionSlice } from './slices/selection-slice';
 import { createLayerSlice, editableRasterLayer } from './slices/layer-slice';
 import {
-  createAnimationSlice, timelineFromLayers, clampTimelineIndex, snapshotCurrentTimelineFrame,
+  createAnimationSlice, clampTimelineIndex, snapshotCurrentTimelineFrame,
 } from './slices/animation-slice';
 import { createFilterSlice } from './slices/filter-slice';
 import { createRasterSlice, floodFillRaster, paintLiquifyDab } from './slices/raster-slice';
@@ -12,8 +12,9 @@ import { createDocumentSlice } from './slices/document-slice';
 import { createBookSlice } from './slices/book-slice';
 import { createHistorySlice } from './slices/history-slice';
 import type { AppState, LayerEditDataSnapshot } from './app-state';
+import { createPageLifecycle, inactiveTimelines, incrementWorkspaceRevision } from './page-lifecycle';
 import {
-  committedMaskDocument, focusedFrameId, historyFlags, maskOwner, matchesFrame, sameDimensions, setActiveDocument,
+  focusedFrameId, historyFlags, maskOwner, matchesFrame, sameDimensions, setActiveDocument,
   type FrameOwner, type GetAppState, type MaskSource, type MaskStroke, type MaskViews, type PageHistory,
   type SetAppState, type StoreStage,
 } from './state-publication';
@@ -35,12 +36,9 @@ export type {
   FilterOptionMap, FilterName, FilterOptions,
 } from './slices/filter-slice';
 import { create } from 'zustand';
-import {
-  removeFrame as removeTimelineFrame,
-  type Timeline,
-} from '../anim/timeline';
+import { removeFrame as removeTimelineFrame } from '../anim/timeline';
 import type {
-  BrushSettings, Layer, LayerId, PaintBook, PaintDocument, PointerSample, RGBA,
+  BrushSettings, Layer, LayerId, PaintDocument, PointerSample, RGBA,
 } from '../types';
 import type { TextLayerData } from '../text/text-layer';
 import {
@@ -53,8 +51,6 @@ import { blurDab, burnDab, dodgeDab, sharpenDab } from '../engine/effect-brush';
 import { applyResizeEntry, createResizeEntry } from '../core/resize-entry';
 import type { SymmetryConfig } from '../engine/symmetry';
 import type { DynamicsConfig } from '../engine/brush-dynamics';
-import { deserializeProject, type ShapeSideRepair } from '../io/project';
-import { createPaintBook, deserializePaintBook } from '../io/book';
 import {
   StoreStrokeEngine as StoreStrokeEngineBase,
   type StrokePreview,
@@ -407,7 +403,7 @@ function paintLayerMaskDab(get: GetAppState, set: SetAppState, x: number, y: num
       maskViews.delete(current.pending.mask);
       activeMaskStroke = live.isStroking ? { ...current, mask: current.pending.mask, pending: undefined } : null;
       maskSource = undefined;
-      workspaceRevision += 1;
+      incrementWorkspaceRevision();
       // The pixels have already notified. Publish the history flags on that state.
       Object.assign(live, historyFlags(pageHistory, live.timeline));
     }
@@ -572,77 +568,10 @@ function changeDocumentDimensions(
 }
 
 const initialDocument = createDocument();
-let loadRequest = 0;
-let workspaceRevision = 0;
-const inactiveTimelines = new Map<string, {
-  timeline: Timeline;
-  onionSkinEnabled: boolean;
-  history: PageHistory;
-}>();
 
-function switchActivePage(
-  set: SetAppState,
-  state: AppState,
-  doc: PaintDocument,
-  project: PaintBook,
-  preserveTimelines = false,
-  loadRepairs?: ShapeSideRepair[],
-): void {
-  const pageState = preserveTimelines ? inactiveTimelines.get(doc.id) : undefined;
-  const timeline = pageState?.timeline ?? timelineFromLayers(doc.layers);
-  const pageHistory = pageState?.history ?? createPageHistory();
-  set({
-    doc,
-    project,
-    pageSession: state.pageSession + 1,
-    timeline,
-    onionSkinEnabled: pageState?.onionSkinEnabled ?? false,
-    symmetry: defaultSymmetry(doc.width, doc.height),
-    rev: state.rev + 1,
-    isStroking: false,
-    historyNotice: null,
-    cloneSourceX: null,
-    cloneSourceY: null,
-    maskEditMode: false,
-    penPath: null,
-    ...(loadRepairs && { loadRepairs }),
-  }, undefined, {
-    pageHistory,
-    commit: () => {
-      if (preserveTimelines) {
-        if (project.pages.some((page) => page.id === state.doc.id)) {
-          inactiveTimelines.set(state.doc.id, {
-            timeline: state.timeline, onionSkinEnabled: state.onionSkinEnabled, history,
-          });
-        }
-        inactiveTimelines.delete(doc.id);
-      } else {
-        inactiveTimelines.clear();
-      }
-      history = pageHistory;
-      clearParkedSnapshot();
-      activeStroke = activeLiquifyStroke = null;
-    },
-  });
-}
-
-async function applyLatestLoad<T>(pending: Promise<T | null>, apply: (value: T) => void): Promise<boolean> {
-  const request = ++loadRequest;
-  const revision = workspaceRevision;
-  const isCurrent = () => request === loadRequest && revision === workspaceRevision;
-  let result: T | null;
-  try {
-    result = await pending;
-  } catch (error) {
-    if (!isCurrent()) return false;
-    throw error;
-  }
-  if (!isCurrent() || result === null) return false;
-  apply(result);
-  return true;
-}
-
-const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
+const createAppState = (
+  set: SetAppState, get: GetAppState, pageLifecycle: ReturnType<typeof createPageLifecycle>,
+): AppState => ({
   ...createToolSlice(set, get),
   ...createSelectionSlice(set, get),
   ...createAnimationSlice(set, get, {
@@ -667,8 +596,7 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
   }),
   ...createBookSlice(set, get, {
     initialDocument,
-    switchActivePage: (state, doc, project, preserveTimelines) =>
-      switchActivePage(set, state, doc, project, preserveTimelines),
+    switchActivePage: pageLifecycle.switchActivePage,
   }),
   ...createHistorySlice(set, get, {
     focusedFrameId,
@@ -685,42 +613,7 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
   penPath: null,
   loadRepairs: [],
 
-  loadDocument: (doc) => {
-    const state = get();
-    doc = committedMaskDocument(maskViews, inactiveTimelines, doc);
-    switchActivePage(set, state, doc, createPaintBook(doc), false, []);
-  },
-  loadDocumentAsync: (pending) => applyLatestLoad(pending, get().loadDocument),
-  loadProjectJson: (json) => {
-    loadRequest += 1;
-    const loadRepairs: ShapeSideRepair[] = [];
-    const doc = deserializeProject(json, (repair) => loadRepairs.push(repair));
-    switchActivePage(set, get(), doc, createPaintBook(doc), false, loadRepairs);
-  },
-  loadBookJson: (json) => {
-    loadRequest += 1;
-    const loadRepairs: ShapeSideRepair[] = [];
-    const project = deserializePaintBook(json, (repair) => loadRepairs.push(repair));
-    const doc = project.pages.find((page) => page.id === project.activePageId);
-    if (!doc) throw new Error('Missing active page');
-    switchActivePage(set, get(), doc, project, false, loadRepairs);
-  },
-  loadBookJsonAsync: (pending) => applyLatestLoad(pending, get().loadBookJson),
-  removePage: (pageId) => {
-    const state = get();
-    const { project } = state;
-    if (project.pages.length <= 1) return false;
-    const pageIndex = project.pages.findIndex((page) => page.id === pageId);
-    if (pageIndex < 0) return false;
-    const pages = project.pages.filter((page) => page.id !== pageId);
-    if (pageId === project.activePageId) {
-      const doc = pages[Math.min(pageIndex, pages.length - 1)];
-      switchActivePage(set, state, doc, { ...project, pages, activePageId: doc.id }, true);
-    } else {
-      set({ project: { ...project, pages } }, undefined, { commit: () => { inactiveTimelines.delete(pageId); } });
-    }
-    return true;
-  },
+  ...pageLifecycle.actions,
   removeAnimFrame: (index) => {
     const state = get();
     const { doc, timeline } = state;
@@ -1015,10 +908,21 @@ export const useStore = create<AppState>((baseSet, get, api) => {
     set activeMaskStroke(stroke) { activeMaskStroke = stroke; },
     get maskSource() { return maskSource; },
     set maskSource(source) { maskSource = source; },
-    incrementWorkspaceRevision: () => { workspaceRevision += 1; },
+    incrementWorkspaceRevision,
     clearParkedSnapshot,
     clearActiveStrokes: () => { activeStroke = activeLiquifyStroke = null; },
   });
   api.setState = set;
-  return createAppState(set, () => committedMaskState(get()));
+  const getCommittedState = () => committedMaskState(get());
+  const pageLifecycle = createPageLifecycle(set, getCommittedState, {
+    maskViews,
+    createPageHistory,
+    get history() { return history; },
+    commitPageHistory: (pageHistory) => {
+      history = pageHistory;
+      clearParkedSnapshot();
+      activeStroke = activeLiquifyStroke = null;
+    },
+  });
+  return createAppState(set, getCommittedState, pageLifecycle);
 });
