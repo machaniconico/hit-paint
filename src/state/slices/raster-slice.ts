@@ -96,6 +96,7 @@ export function floodFillRaster(
 ): void {
   const layer = activeLayer(doc);
   if (!layer?.pixels || layer.locked) return;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
   const ix = Math.floor(x), iy = Math.floor(y);
   if (ix < 0 || iy < 0 || ix >= doc.width || iy >= doc.height) return;
   const pixels = layer.pixels.slice();

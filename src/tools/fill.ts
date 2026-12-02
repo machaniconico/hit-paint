@@ -70,8 +70,11 @@ export function floodFill(
   tolerance: number,
   selection?: Uint8ClampedArray | null,
 ): boolean {
-  // 座標境界チェック
-  if (sx < 0 || sx >= width || sy < 0 || sy >= height) return false;
+  // 座標境界チェック (NaN / Infinity / 小数は割り当て前に拒否)
+  if (
+    !Number.isInteger(sx) || !Number.isInteger(sy) ||
+    sx < 0 || sx >= width || sy < 0 || sy >= height
+  ) return false;
 
   const seedIdx = idx(sx, sy, width);
   const sr = pixels[seedIdx];
