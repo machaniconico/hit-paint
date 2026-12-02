@@ -293,3 +293,63 @@ export function sutToBrushSettings(brush: SutBrush): BrushSettings {
 
   return settings;
 }
+
+export interface SutBrushReadOptions {
+  decodeTip?: (
+    png: Uint8Array,
+  ) => Promise<{ data: Uint8ClampedArray; width: number; height: number } | null>;
+  /** Prepare a private multiresolution snapshot when a tip is decoded. */
+  tipMinification?: 'mip';
+}
+
+export async function readSutBrushSettings(bytes: Uint8Array, opts?: SutBrushReadOptions) {
+  const mode = opts?.tipMinification;
+  if (mode !== undefined && mode !== 'mip') {
+    throw new RangeError('Unknown tip minification mode');
+  }
+
+  const sut = await parseSutBrush(bytes);
+  const settings = sutToBrushSettings(sut);
+
+  if (opts?.decodeTip) {
+    try {
+      const { extractPngFromBlob, pngRgbaToTipAlpha } = await import('./sut-tip');
+      const png = extractPngFromBlob(bytes);
+      if (png) {
+        const decoded = await opts.decodeTip(png);
+        if (decoded && mode === 'mip') {
+          const { createMipTip, validateTipDimensions } = await import('../engine/tip-mip-chain');
+          const { width, height, data } = decoded;
+          validateTipDimensions(width, height, data.length, 4);
+          settings.tip = createMipTip(pngRgbaToTipAlpha(data, width, height));
+        } else if (decoded && decoded.width > 0 && decoded.height > 0) {
+          settings.tip = pngRgbaToTipAlpha(decoded.data, decoded.width, decoded.height);
+        }
+      }
+    } catch (error) {
+      if (mode === 'mip') throw error;
+      // Keep the untextured brush when optional legacy tip decoding fails.
+    }
+  }
+
+  // 筆圧カーブを抽出。選択ロジック(厳密 Effector 抽出 + 従来署名走査への
+  // フォールバック、偽陽性/恒等カーブのガード)は selectBrushPressureCurves に
+  // 集約されている(US-4003/US-4004)。
+  // normalize:true で、厳密 Effector 経路は (x,y) ペアを等間隔再サンプルした
+  // 正規化カーブを返す(US-4101/US-4104)。x が非一様なカーブで形状を歪めない。
+  // フォールバック経路(findPressureCurves)は normalize に依らず挙動不変なので、
+  // Effector を持たない従来 .sut(=実サンプルの大半)ではバイト同一を維持する。
+  try {
+    const { selectBrushPressureCurves } = await import('./sut-pressure');
+    const curves = selectBrushPressureCurves(bytes, { normalize: true });
+    if (curves.length >= 2) {
+      settings.pressureSizeCurve = curves[0];
+      settings.pressureFlowCurve = curves[1];
+    } else if (curves.length === 1) {
+      settings.pressureSizeCurve = curves[0];
+    }
+  } catch {
+    // カーブ抽出失敗は無視。
+  }
+  return { settings, name: sut.name };
+}

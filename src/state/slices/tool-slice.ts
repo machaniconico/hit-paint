@@ -1,3 +1,4 @@
+import type { SutBrushReadOptions } from '../../io/sut';
 import type {
   BrushSettings, PaintDocument, RGBA, ToolId, Viewport,
 } from '../../types';
@@ -58,11 +59,7 @@ export interface ToolSlice {
   setBrush: (patch: Partial<BrushSettings>) => void;
   importSutBrush: (
     bytes: Uint8Array,
-    opts?: {
-      decodeTip?: (
-        png: Uint8Array,
-      ) => Promise<{ data: Uint8ClampedArray; width: number; height: number } | null>;
-    },
+    opts?: SutBrushReadOptions,
   ) => Promise<void>;
   applyBrushPreset: (id: string) => void;
   setSymmetry: (patch: Partial<SymmetryConfig>) => void;
@@ -106,45 +103,8 @@ export const createToolSlice = (set: ToolSet, get: ToolGet): ToolSlice => ({
   setTool: (t) => set({ tool: t }),
   setBrush: (patch) => set({ brush: { ...get().brush, ...patch } }),
   importSutBrush: async (bytes, opts) => {
-    const { parseSutBrush, sutToBrushSettings } = await import('../../io/sut');
-    const sut = await parseSutBrush(bytes);
-    const settings = sutToBrushSettings(sut);
-
-    // 任意形状 tip(PNG)を取り出してデコード。失敗しても throw せず tip 無しで続行。
-    if (opts?.decodeTip) {
-      try {
-        const { extractPngFromBlob, pngRgbaToTipAlpha } = await import('../../io/sut-tip');
-        const png = extractPngFromBlob(bytes);
-        if (png) {
-          const decoded = await opts.decodeTip(png);
-          if (decoded && decoded.width > 0 && decoded.height > 0) {
-            settings.tip = pngRgbaToTipAlpha(decoded.data, decoded.width, decoded.height);
-          }
-        }
-      } catch {
-        // tip デコード失敗は無視(従来通りの数式 dab で動く)。
-      }
-    }
-
-    // 筆圧カーブを抽出。選択ロジック(厳密 Effector 抽出 + 従来署名走査への
-    // フォールバック、偽陽性/恒等カーブのガード)は selectBrushPressureCurves に
-    // 集約されている(US-4003/US-4004)。
-    // normalize:true で、厳密 Effector 経路は (x,y) ペアを等間隔再サンプルした
-    // 正規化カーブを返す(US-4101/US-4104)。x が非一様なカーブで形状を歪めない。
-    // フォールバック経路(findPressureCurves)は normalize に依らず挙動不変なので、
-    // Effector を持たない従来 .sut(=実サンプルの大半)ではバイト同一を維持する。
-    try {
-      const { selectBrushPressureCurves } = await import('../../io/sut-pressure');
-      const curves = selectBrushPressureCurves(bytes, { normalize: true });
-      if (curves.length >= 2) {
-        settings.pressureSizeCurve = curves[0];
-        settings.pressureFlowCurve = curves[1];
-      } else if (curves.length === 1) {
-        settings.pressureSizeCurve = curves[0];
-      }
-    } catch {
-      // カーブ抽出失敗は無視。
-    }
+    const { readSutBrushSettings } = await import('../../io/sut');
+    const { settings, name } = await readSutBrushSettings(bytes, opts);
 
     set((state) => {
       const merged: BrushSettings = { ...state.brush, ...settings };
@@ -153,7 +113,7 @@ export const createToolSlice = (set: ToolSet, get: ToolGet): ToolSlice => ({
       return {
         brush: merged,
         brushPresets: addPreset(state.brushPresets, {
-          name: sut.name || 'Imported SUT Brush',
+          name: name || 'Imported SUT Brush',
           settings,
         }),
       };

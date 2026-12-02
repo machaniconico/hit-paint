@@ -31,8 +31,15 @@ export type StampBoundsReporter = (
 
 export { pngRgbaToTipAlpha } from './tip-alpha';
 
+type TipSampler = (x: number, y: number) => number;
+const preparedSamplers = new WeakMap<TipAlpha, (size: number) => TipSampler>();
+
+export function registerTipSampler(tip: TipAlpha, sampler: (size: number) => TipSampler): void {
+  preparedSamplers.set(tip, sampler);
+}
+
 /** tip 座標 (sx, sy) を bilinear サンプル。範囲外は 0。 */
-function sampleTip(tip: TipAlpha, sx: number, sy: number): number {
+export function sampleTip(tip: TipAlpha, sx: number, sy: number): number {
   const { width, height, data } = tip;
   // 完全に範囲外なら早期 0。
   if (sx < -0.5 || sy < -0.5 || sx > width - 0.5 || sy > height - 0.5) {
@@ -126,6 +133,10 @@ export function stampTip(
 
   if (minX > maxX || minY > maxY) return;
 
+  // 明示的に準備されたサンプラがあれば、この stamp の size で一度だけ選ぶ。
+  // 無ければ従来どおり tip.data を bilinear サンプルする。
+  const sampleAlpha = preparedSamplers.get(tip)?.(size);
+
   // 実際に走査するクリップ済み範囲を通知する(no-op / 完全に範囲外なら未到達)。
   opts.onBounds?.(minX, minY, maxX, maxY);
 
@@ -153,7 +164,7 @@ export function stampTip(
       const sx = (flipX ? -rx : rx) * invScale + tipCx - 0.5;
       const sy = ry * invScale + tipCy - 0.5;
 
-      const a = sampleTip(tip, sx, sy);
+      const a = sampleAlpha ? sampleAlpha(sx, sy) : sampleTip(tip, sx, sy);
       if (a <= 0) continue;
 
       const v = a * flow;
