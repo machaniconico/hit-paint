@@ -9,10 +9,14 @@ import { createFilterSlice } from './slices/filter-slice';
 import { createRasterSlice, floodFillRaster, paintLiquifyDab } from './slices/raster-slice';
 import { createEditableLayerSlice } from './slices/editable-layer-slice';
 import { createDocumentSlice } from './slices/document-slice';
-import { createBookSlice, withBookPage } from './slices/book-slice';
+import { createBookSlice } from './slices/book-slice';
 import { createHistorySlice } from './slices/history-slice';
 import type { AppState, LayerEditDataSnapshot } from './app-state';
-import { selectionChanged, structureChanged } from './revision-counters';
+import {
+  committedMaskDocument, focusedFrameId, historyFlags, maskOwner, matchesFrame, sameDimensions, setActiveDocument,
+  type FrameOwner, type GetAppState, type MaskSource, type MaskStroke, type MaskViews, type PageHistory,
+  type SetAppState, type StoreStage,
+} from './state-publication';
 export type { AppState } from './app-state';
 export {
   pointsAlongPath, strokeToOutlinePath, outlineVectorData, transformVectorData,
@@ -30,7 +34,7 @@ export type {
   LayerEffectOptionMap, LayerEffectKind, LayerEffectOptions,
   FilterOptionMap, FilterName, FilterOptions,
 } from './slices/filter-slice';
-import { create, type StoreApi } from 'zustand';
+import { create } from 'zustand';
 import {
   removeFrame as removeTimelineFrame,
   type Timeline,
@@ -43,7 +47,7 @@ import {
   createDocument, createRasterLayer, createLayerMask,
   findLayer, activeLayer, layerIndex,
 } from '../core/document';
-import { HISTORY_CONFLICT, SOURCE_DIMS_DECLINED, History, HistoryPublication, pixelDiffCommand, type Command } from '../core/history';
+import { HISTORY_CONFLICT, SOURCE_DIMS_DECLINED, History, HistoryPublication, pixelDiffCommand } from '../core/history';
 import { paintMaskDab } from '../tools/mask-paint';
 import { blurDab, burnDab, dodgeDab, sharpenDab } from '../engine/effect-brush';
 import { applyResizeEntry, createResizeEntry } from '../core/resize-entry';
@@ -109,19 +113,14 @@ let activeStroke: StrokeContext | null = null;
 let activeLiquifyStroke: LiquifyStrokeContext | null = null;
 // false records an invalidated gesture without keeping its history or buffers alive.
 let activeMaskStroke: MaskStroke | false | null = null;
-// Shared owner identity survives canonical buffer copies, but never retains history.
-interface MaskIdentity { key: string; deleted?: true }
-const maskViews = new WeakMap<Uint8ClampedArray, {
-  mask: Layer['mask']; width: number; height: number; owner: MaskIdentity;
-}>();
-type PageHistory = History & { maskOwners: Record<string, MaskIdentity>; space: object };
+const maskViews: MaskViews = new WeakMap();
 function createPageHistory(): PageHistory {
   const pageHistory = new History(60) as PageHistory;
   pageHistory.maskOwners = {};
   pageHistory.space = {};
   return pageHistory;
 }
-let maskSource: { doc: PaintDocument; project: PaintBook; state?: AppState } | undefined;
+let maskSource: MaskSource | undefined;
 /** 可変なライブストローク状態を返す。呼び出し時点で現ストロークを露出済みとして扱う。 */
 export const getActiveStroke = () => {
   if (activeStroke) activeStroke.coverageExposed = true;
@@ -175,47 +174,9 @@ function captureStrokeSnapshot(pixels: Uint8ClampedArray): Uint8ClampedArray {
   return pixels.slice();
 }
 
-interface FrameOwner {
-  pageId: string;
-  frameId: string;
-  pageHistory: PageHistory;
-  space?: object;
-  width: number;
-  height: number;
-}
-
-interface MaskStroke extends FrameOwner {
-  pageSession: number;
-  layerId: LayerId;
-  mask: Layer['mask'];
-  pending?: { mask: Uint8ClampedArray; commands: Command[] };
-}
-
-type GetAppState = StoreApi<AppState>['getState'];
-interface StoreStage {
-  pageHistory?: PageHistory;
-  space?: object;
-  commit?: () => void;
-  mask?: MaskStroke | null;
-}
-type SetAppState = (
-  update: Parameters<StoreApi<AppState>['setState']>[0],
-  replace?: boolean,
-  stage?: StoreStage,
-) => void;
-
 function committedMaskState(state: AppState): AppState {
   if (!maskSource) return state;
   return maskSource.state ??= { ...state, doc: maskSource.doc, project: maskSource.project };
-}
-
-function focusedFrameId(timeline: Timeline): string | undefined {
-  return timeline.frames[timeline.currentIndex]?.id;
-}
-
-function historyFlags(pageHistory: History, timeline: Timeline) {
-  const frameId = focusedFrameId(timeline);
-  return { canUndo: frameId !== undefined && pageHistory.canUndo(frameId), canRedo: pageHistory.canRedo() };
 }
 
 function frameOwner(state: AppState): FrameOwner | undefined {
@@ -228,19 +189,9 @@ function frameOwner(state: AppState): FrameOwner | undefined {
   };
 }
 
-function sameDimensions(a: { width: number; height: number }, b: { width: number; height: number }): boolean {
-  return a.width === b.width && a.height === b.height;
-}
-
-function matchesFrame(doc: PaintDocument, timeline: Timeline, owner: FrameOwner, pageHistory = history): boolean {
-  return doc.id === owner.pageId && pageHistory === owner.pageHistory
-    && focusedFrameId(timeline) === owner.frameId
-    && sameDimensions(doc, owner);
-}
-
 function activeStrokeMatches(state: Pick<AppState, 'doc' | 'timeline'>): boolean {
   const owner = activeStroke?.owner ?? activeLiquifyStroke?.owner ?? activeMaskStroke;
-  return !owner || matchesFrame(state.doc, state.timeline, owner);
+  return !owner || matchesFrame(state.doc, state.timeline, owner, history);
 }
 
 function strokeBlocksEdits(state: AppState): boolean {
@@ -401,7 +352,7 @@ function paintLayerMaskDab(get: GetAppState, set: SetAppState, x: number, y: num
   const { doc, brush, tool } = state;
   if (begin === undefined && activeMaskStroke && activeMaskStroke.pending
     && activeMaskStroke.layerId === doc.activeLayerId && state.pageSession === activeMaskStroke.pageSession
-    && matchesFrame(doc, state.timeline, activeMaskStroke)) begin = false;
+    && matchesFrame(doc, state.timeline, activeMaskStroke, history)) begin = false;
   const continuing = begin === false && activeMaskStroke ? activeMaskStroke : undefined;
   const owner = continuing || frameOwner(state);
   const layer = continuing ? findLayer(doc, continuing.layerId) : activeLayer(doc);
@@ -691,134 +642,6 @@ async function applyLatestLoad<T>(pending: Promise<T | null>, apply: (value: T) 
   return true;
 }
 
-// Keep the legacy document field and the active book page in sync in one
-// update, including changes made through the public Zustand setter.
-const WORKSPACE_REVISION_KEYS = ['rev', 'previewRev', 'isStroking', 'timeline', 'penPath'] as const;
-
-// Frame IDs survive page round trips; an inactive page keeps its focused frame.
-function maskOwner(state: AppState, doc: PaintDocument, layerId: LayerId): string {
-  const timeline = doc === state.doc ? state.timeline : inactiveTimelines.get(doc.id)?.timeline;
-  return JSON.stringify([state.project.id, doc.id, timeline && focusedFrameId(timeline), layerId]);
-}
-
-// Raw replacement honors the captured geometry, but keeps intentional deletion
-// and genuine current-owner masks. Explicit loads restore the snapshot itself.
-function committedMaskDocument(doc: PaintDocument, state?: AppState, bookId?: string): PaintDocument {
-  const source = state && state.project.id === bookId && state.project.pages.find((page) => page.id === doc.id);
-  if (doc === source) return doc;
-  let clean = doc;
-  for (const layer of doc.layers) {
-    const view = layer.mask && maskViews.get(layer.mask);
-    if (view) {
-      const { mask: original, owner } = view;
-      const deleted = state && owner.deleted;
-      const current = state && source && sameDimensions(source, view)
-        && maskOwner(state, source, layer.id) === owner.key && findLayer(source, layer.id);
-      const mask = !deleted && sameDimensions(doc, view)
-        ? current ? current.mask : original : undefined;
-      clean = withLayerPatch(clean, layer, { mask });
-    }
-  }
-  return clean;
-}
-
-function setActiveDocument(baseSet: StoreApi<AppState>['setState'], getPublished: GetAppState): SetAppState {
-  function deriveRevisions(assigned: AppState): AppState {
-    // A public updater can publish synchronously before returning its patch.
-    const before = getPublished();
-    assigned.selectionRev = before.selectionRev + (selectionChanged(before.doc.selection, assigned.doc.selection) ? 1 : 0);
-    assigned.structureRev = before.structureRev + (structureChanged(before, assigned) ? 1 : 0);
-    return assigned;
-  }
-  return (update, replace, stage) => baseSet((raw) => {
-    const state = committedMaskState(raw);
-    const patch = typeof update === 'function' ? update(state) : update;
-    if (patch === state || patch === raw) {
-      return raw === getPublished() ? raw : deriveRevisions({ ...raw });
-    }
-
-    const space = stage?.space;
-    const stamped = stage?.mask;
-    let mask = stamped === undefined ? activeMaskStroke : stamped;
-    let next = patch;
-    let project = patch.project ?? state.project;
-    let doc = patch.doc;
-    // Store actions can also receive rendered previews, including retired references.
-    // Normalize replacements before staging the next preview, leaving preview-only updates alone.
-    if (doc) doc = committedMaskDocument(doc, state, project.id);
-    if (patch.project) {
-      for (const page of project.pages) {
-        const clean = committedMaskDocument(page, state, project.id);
-        if (clean !== page) project = withBookPage(project, page, clean);
-      }
-    }
-    if (doc || patch.project || maskSource || (mask && mask.pending)) {
-      const activePage = project.pages.find((page) => page.id === project.activePageId);
-      if (!activePage) throw new Error('Missing active page');
-      doc ??= activePage;
-      if (doc !== activePage) {
-        const { id } = doc;
-        if (id !== activePage.id && project.pages.some((page) => page.id === id)) {
-          throw new Error('Duplicate page ID');
-        }
-        project = { ...withBookPage(project, activePage, doc), activePageId: id };
-      }
-      next = { ...patch, doc, project };
-    }
-    doc ??= state.doc;
-
-    const stagedHistory = stage?.pageHistory;
-    const pageHistory = stagedHistory ?? history;
-    const timeline = next.timeline ?? state.timeline;
-    let source: typeof maskSource;
-    if (mask) {
-      const layer = findLayer(doc, mask.layerId);
-      if (space || (next.pageSession ?? state.pageSession) !== mask.pageSession || project.id !== state.project.id
-        || !matchesFrame(doc, timeline, mask, pageHistory) || !layer || layer.mask !== mask.mask) {
-        mask = false;
-        next = { ...next, isStroking: false, previewRev: state.previewRev + 1 };
-      } else if (mask.pending) {
-        const pendingMask = mask.pending.mask;
-        source = { doc, project };
-        if (mask === activeMaskStroke && doc === state.doc && project === state.project) {
-          next = { ...next, doc: raw.doc, project: raw.project };
-        } else {
-          const preview = withLayerPatch(doc, layer, { mask: pendingMask });
-          next = { ...next, doc: preview, project: withBookPage(project, doc, preview) };
-        }
-      } else if (next.isStroking === false) {
-        mask = null;
-      }
-    }
-    if (next.timeline !== undefined || stagedHistory) next = { ...next, ...historyFlags(pageHistory, timeline) };
-    // Complete the Zustand merge before changing any sidecars. The underlying
-    // setter receives a full replacement, then assigns it and notifies.
-    // Derive from the actual public states, including any rendered mask preview.
-    const assigned = deriveRevisions(Object.assign({}, replace ? null : raw, next) as AppState);
-    if (!stamped && (doc !== state.doc || project !== state.project
-      || WORKSPACE_REVISION_KEYS.some((key) => next[key] !== undefined && next[key] !== state[key]))) {
-      workspaceRevision += 1;
-    }
-
-    // Assignment is next. Install sidecars first so nested subscribers can use the same owner.
-    if (doc.id !== state.doc.id || project.id !== state.project.id) clearParkedSnapshot();
-    if (space) pageHistory.space = space;
-    stage?.commit?.();
-    // Canonical masks are copy-on-write. Record each new preview once, without
-    // retaining its owner/history or allocating another full mask per sample.
-    if (stamped?.pending) {
-      const owners = stamped.pageHistory.maskOwners;
-      const key = maskOwner(state, state.doc, stamped.layerId);
-      const owner = owners[key] ??= { key };
-      maskViews.set(stamped.pending.mask, { mask: stamped.mask, width: stamped.width, height: stamped.height, owner });
-    }
-    if (stamped) activeStroke = activeLiquifyStroke = null;
-    activeMaskStroke = mask;
-    maskSource = source;
-    return assigned;
-  }, true);
-}
-
 const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
   ...createToolSlice(set, get),
   ...createSelectionSlice(set, get),
@@ -864,7 +687,7 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
 
   loadDocument: (doc) => {
     const state = get();
-    doc = committedMaskDocument(doc);
+    doc = committedMaskDocument(maskViews, inactiveTimelines, doc);
     switchActivePage(set, state, doc, createPaintBook(doc), false, []);
   },
   loadDocumentAsync: (pending) => applyLatestLoad(pending, get().loadDocument),
@@ -1172,7 +995,7 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
     set({ doc: withLayerPatch(doc, layer, { mask: undefined }), rev: state.rev + 1 }, undefined, {
       commit: () => {
         const owners = history.maskOwners;
-        const owner = owners[maskOwner(state, doc, id)];
+        const owner = owners[maskOwner(inactiveTimelines, state, doc, id)];
         if (owner) {
           owner.deleted = true;
           delete owners[owner.key];
@@ -1183,7 +1006,19 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
 });
 
 export const useStore = create<AppState>((baseSet, get, api) => {
-  const set = setActiveDocument(baseSet, get);
+  const set = setActiveDocument(baseSet, get, {
+    committedMaskState,
+    inactiveTimelines,
+    maskViews,
+    get history() { return history; },
+    get activeMaskStroke() { return activeMaskStroke; },
+    set activeMaskStroke(stroke) { activeMaskStroke = stroke; },
+    get maskSource() { return maskSource; },
+    set maskSource(source) { maskSource = source; },
+    incrementWorkspaceRevision: () => { workspaceRevision += 1; },
+    clearParkedSnapshot,
+    clearActiveStrokes: () => { activeStroke = activeLiquifyStroke = null; },
+  });
   api.setState = set;
   return createAppState(set, () => committedMaskState(get()));
 });
