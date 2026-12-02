@@ -254,6 +254,22 @@ export interface PaintBook {
 }
 
 // ---------------------------------------------------------------------------
+// Animation timeline
+// ---------------------------------------------------------------------------
+
+export interface Frame {
+  id: string;
+  layers: Layer[];
+  durationMs: number;
+}
+
+export interface Timeline {
+  frames: Frame[];
+  currentIndex: number;
+  fps: number;
+}
+
+// ---------------------------------------------------------------------------
 // Brush engine
 // ---------------------------------------------------------------------------
 

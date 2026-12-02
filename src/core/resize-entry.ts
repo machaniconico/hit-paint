@@ -1,7 +1,5 @@
-import type { Timeline } from '../anim/timeline';
-import type { Layer, LayerId, PaintDocument, Selection } from '../types';
+import type { Layer, LayerId, PaintDocument, PathPoint, Selection, Timeline } from '../types';
 import { fitsShapeVertexBudget } from '../vector/shape';
-import type { PathPoint } from '../vector/path';
 import { copyMappedBuffer, mappedOverlap, type CropRect } from './doc-ops';
 import { SOURCE_DIMS_DECLINED } from './history';
 

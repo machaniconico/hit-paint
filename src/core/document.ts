@@ -1,9 +1,15 @@
-import type { AdjustmentSpec, Layer, LayerId, PaintDocument, RGBA } from '../types';
-import type { TextLayerData } from '../text/text-layer';
+import type {
+  AdjustmentSpec,
+  Layer,
+  LayerId,
+  PaintDocument,
+  RGBA,
+  ShapeData,
+  TextLayerData,
+  VectorLayerData,
+} from '../types';
 import { rasterizeTextLayer } from '../text/text-layer';
-import type { ShapeData } from '../vector/shape';
 import { rasterizeShape } from '../vector/shape';
-import type { VectorLayerData } from '../vector/vector-layer';
 import { rasterizeVectorLayer } from '../vector/vector-layer';
 
 let _counter = 0;
