@@ -6,7 +6,8 @@ import { createCanvasImageData } from './platform/browser/image-data';
 import { rasterizeNativeGlyph } from './platform/browser/native-glyph';
 import * as fileServices from './platform/browser/services';
 import { scheduleIdleRelease } from './platform/browser/timers';
-import { registerSnapshotTimer } from './state/snapshot-timer';
+import { registerSnapshotTimer, registerStrokeDestination } from './state/snapshot-timer';
+import { useStore } from './state/store';
 import { registerNativeGlyphRasterizer } from './text/native-glyph';
 
 export function installBrowserCapabilities(): void {
@@ -28,4 +29,25 @@ export function installBrowserCapabilities(): void {
     },
   });
   registerSnapshotTimer(scheduleIdleRelease);
+  if (typeof Worker === 'function') {
+    const start = ({ doc }: ReturnType<typeof useStore.getState>) => {
+      const bytes = doc.width * doc.height * 4;
+      if (bytes < 16 * 1024 * 1024 || bytes > 64 * 1024 * 1024) return;
+      unsubscribe();
+      let hidden = false;
+      addEventListener('pagehide', () => { hidden = true; }, { once: true });
+      const load = () => {
+        if (hidden) return;
+        void import('./platform/browser/stroke-destination')
+          .then(({ connectStrokeDestination }) => {
+            if (!hidden) connectStrokeDestination(() => useStore.getState().doc, registerStrokeDestination);
+          })
+          .catch(() => {});
+      };
+      if (typeof requestIdleCallback === 'function') requestIdleCallback(load);
+      else setTimeout(load, 0);
+    };
+    const unsubscribe = useStore.subscribe(start);
+    start(useStore.getState());
+  }
 }

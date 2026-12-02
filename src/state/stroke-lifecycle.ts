@@ -7,7 +7,7 @@ import { pixelsEqual, withLayerPatch } from './layer-snapshots';
 import type { createMaskDab } from './mask-dab';
 import type { createOwnedFrameEdits } from './owned-frame-edits';
 import { paintLiquifyDab } from './slices/raster-slice';
-import { scheduleSnapshotRelease } from './snapshot-timer';
+import { scheduleSnapshotRelease, tryCopyStrokeDestination } from './snapshot-timer';
 import { matchesFrame, type FrameOwner, type GetAppState, type MaskStroke, type PageHistory, type SetAppState, type StoreStage } from './state-publication';
 
 export function createStrokeLifecycle(
@@ -248,7 +248,7 @@ export function createStrokeLifecycle(
         if (layer?.pixels) {
           // A bounded commit is safe while the coverage buffer stays private.
           const before = layer.pixels === st.pixelsAtStart ? st.before : layer.pixels.slice();
-          const pixels = layer.pixels.slice();
+          const pixels = tryCopyStrokeDestination(layer.pixels) ?? layer.pixels.slice();
           st.engine.finishStroke();
           st.engine.commit(pixels, st.color, doc.selection?.mask ?? null, !st.coverageExposed);
           const command = rasterStrokeCommand(

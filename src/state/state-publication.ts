@@ -7,6 +7,7 @@ import type { AppState } from './app-state';
 import { withLayerPatch } from './layer-snapshots';
 import { selectionChanged, structureChanged } from './revision-counters';
 import { withBookPage } from './slices/book-slice';
+import { invalidateStrokeDestination } from './snapshot-timer';
 
 // Shared owner identity survives canonical buffer copies, but never retains history.
 interface MaskIdentity { key: string; deleted?: true }
@@ -191,6 +192,16 @@ export function setActiveDocument(
     if (!stamped && (doc !== state.doc || project !== state.project
       || WORKSPACE_REVISION_KEYS.some((key) => next[key] !== undefined && next[key] !== state[key]))) {
       sidecars.incrementWorkspaceRevision();
+    }
+
+    if (invalidateStrokeDestination) {
+      const current = getPublished();
+      if (space || pageHistory !== sidecars.history || assigned.pageSession !== current.pageSession
+        || assigned.project.id !== current.project.id || assigned.doc.id !== current.doc.id
+        || !sameDimensions(assigned.doc, current.doc)
+        || focusedFrameId(assigned.timeline) !== focusedFrameId(current.timeline)) {
+        invalidateStrokeDestination();
+      }
     }
 
     // Assignment is next. Install sidecars first so nested subscribers can use the same owner.
