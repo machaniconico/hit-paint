@@ -4,6 +4,18 @@ import react from '@vitejs/plugin-react';
 // sql.js ships a wasm file that must be served; we copy it to /public during build.
 export default defineConfig({
   plugins: [react()],
+  resolve: {
+    alias: [
+      {
+        // Zustand v4 imports the legacy shim selector entry (with optional `.js`).
+        // React 18+ ships useSyncExternalStore natively, so point only that exact
+        // specifier at the package's official selector entry. Its selector and
+        // equality logic is identical, but it avoids bundling the shim fallback.
+        find: /^use-sync-external-store\/shim\/with-selector(?:\.js)?$/,
+        replacement: 'use-sync-external-store/with-selector',
+      },
+    ],
+  },
   build: {
     manifest: true,
     minify: 'terser',
