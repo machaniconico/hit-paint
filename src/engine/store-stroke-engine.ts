@@ -1,0 +1,489 @@
+import type {
+  BrushSettings, ColorDynamicsConfig, DualBlendMode, PointerSample, RGBA, TipAlpha,
+} from '../types';
+import type { SymmetryConfig } from './symmetry';
+import { mirrorPoints, mirrorPointsWithMeta } from './symmetry';
+import { applyDynamics, type DynamicsConfig } from './brush-dynamics';
+import { samplePressureCurve } from '../domain/pressure-curve';
+import { BLACK } from '../color/color';
+import { applyColorDynamics } from './brush-color-dynamics';
+import { applyDualBrush } from './dual-brush';
+import { buildupAlpha } from './airbrush';
+import { stampScatteredTip } from './tip-scatter';
+import { tipStampAngle } from './stroke-stamp';
+import { TiledCoverageBuffer } from './tiled-coverage';
+
+function dabFalloff(d: number, hardness: number, pixel: boolean): number {
+  if (d >= 1) return 0;
+  if (pixel) return 1;
+  const inner = hardness;
+  if (d <= inner) return 1;
+  const t = (d - inner) / (1 - inner);
+  return 1 - (t * t * (3 - 2 * t));
+}
+
+// ---------------------------------------------------------------------------
+// Wave42 ブラシダイナミクス配線 — 副作用無しの純粋ヘルパ群(US-4404)。
+//
+// store のストローク経路から呼ぶロジックの核を引数→戻り値の関数に切り出し、
+// jsdom(canvas 不可)でも純粋配列・数値で検証できるようにする。いずれも
+// 「設定が未指定(undefined/null) なら従来と完全一致」を保証する分岐を持つ。
+// ---------------------------------------------------------------------------
+
+/**
+ * 1打点の打点色を決定する。colorDynamics が未指定/null なら base をそのまま返し
+ * (バイト同一)、設定があれば applyColorDynamics 単体と完全一致する色を返す。
+ *
+ * seed/step は engine のストローク歩進(dabStep)に整合させて渡す。pressure/bg は
+ * 前景背景ブレンド・筆圧連動に使う(applyColorDynamics の opts へ素通し)。
+ */
+export function resolveDabColor(
+  base: RGBA,
+  cfg: ColorDynamicsConfig | null | undefined,
+  seed: number,
+  step: number,
+  opts?: { pressure?: number; bg?: RGBA },
+): RGBA {
+  if (!cfg) return { r: base.r, g: base.g, b: base.b, a: base.a };
+  return applyColorDynamics(base, cfg, seed, step, opts);
+}
+
+/** resolveDabColor に渡す dualBrush 設定の最小形(BrushSettings.dualBrush 相当)。 */
+export interface DualBrushModulation {
+  secondary: Float32Array;
+  secondaryWidth: number;
+  secondaryHeight: number;
+  mode: DualBlendMode;
+  strength: number;
+}
+
+/**
+ * tip ブラシのαバッファをデュアルブラシ二次テクスチャで変調する。設定が
+ * 未指定/null なら入力 alpha をそのまま返し(参照同一=従来経路バイト不変)、
+ * 設定があれば applyDualBrush 単体と完全一致した「新しい」Float32Array を返す。
+ */
+export function modulateTipAlpha(
+  alpha: Float32Array,
+  width: number,
+  height: number,
+  dual: DualBrushModulation | null | undefined,
+): Float32Array {
+  if (!dual) return alpha;
+  return applyDualBrush(
+    alpha,
+    width,
+    height,
+    dual.secondary,
+    dual.secondaryWidth,
+    dual.secondaryHeight,
+    dual.mode,
+    dual.strength,
+  );
+}
+
+/**
+ * coverage バッファへ 1 打点の寄与 contribution(0..1)を蓄積した結果を返す。
+ *
+ * - airbrushFlow が未指定/<=0 のとき: 従来どおり max 合成(prev と contribution の
+ *   大きい方)。既存ストロークとバイト同一。
+ * - airbrushFlow>0 のとき: エアブラシ滞留として buildupAlpha で prev から
+ *   ceiling へ向け指数飽和で積み上げる(dt=contribution を1ステップ滞留時間と見なす)。
+ *   contribution が大きい打点ほど速く ceiling へ近づく。決定論。
+ */
+export function accumulateCoverage(
+  prev: number,
+  contribution: number,
+  airbrushFlow: number | undefined,
+  airbrushCeiling: number | undefined,
+): number {
+  if (!airbrushFlow || airbrushFlow <= 0) {
+    return contribution > prev ? contribution : prev;
+  }
+  const ceiling = airbrushCeiling === undefined ? 1 : airbrushCeiling;
+  // 既に天井以上なら不変。contribution を滞留時間 dt と見なし指数飽和で積む。
+  return buildupAlpha(prev, airbrushFlow, contribution, ceiling);
+}
+
+export type StrokePreview = Pick<StoreStrokeEngine, 'width' | 'height' | 'getBounds' | 'isErase' | 'commit'>
+  & { coverage: ArrayLike<number> };
+
+export class StoreStrokeEngine {
+  readonly width: number;
+  readonly height: number;
+  private readonly buf: TiledCoverageBuffer;
+  readonly preview: StrokePreview;
+
+  /** レガシーアクセス時のみ、以降も共有する可変な実配列を返す。 */
+  get coverage(): Float32Array {
+    return this.buf.materialize();
+  }
+
+  /**
+   * これまでの全スタンプのクリップ済み走査範囲の和(両端含む整数画素)。
+   * ライブプレビューの走査/ImageData アップロードをこの範囲に限定するための
+   * 保守的なバウンディングボックス。スタンプが1つも無ければ空のまま。
+   */
+  private boundMinX = Infinity;
+  private boundMinY = Infinity;
+  private boundMaxX = -Infinity;
+  private boundMaxY = -Infinity;
+
+  /** tip スタンプから走査範囲を受け取る安定コールバック(スタンプごとに1回)。 */
+  private readonly reportBounds = (
+    minX: number,
+    minY: number,
+    maxX: number,
+    maxY: number,
+  ): void => {
+    if (minX < this.boundMinX) this.boundMinX = minX;
+    if (minY < this.boundMinY) this.boundMinY = minY;
+    if (maxX > this.boundMaxX) this.boundMaxX = maxX;
+    if (maxY > this.boundMaxY) this.boundMaxY = maxY;
+  };
+
+  private brush: BrushSettings;
+  private erase: boolean;
+  private symmetry: SymmetryConfig;
+  private dynamics: DynamicsConfig;
+  private last: PointerSample | null = null;
+  private residual = 0;
+  private dabStep = 0;
+  /** ストローク進行方向(ラジアン)。先頭シード打点など方向未定義時は null(US-3904)。 */
+  private lastDirAngle: number | null = null;
+  /**
+   * デュアルブラシ変調済み tip(US-4402/4404)。brush.dualBrush 設定があるときのみ
+   * 構築し、以降のスタンプではこれを使う。未設定なら null=従来 tip をそのまま使う。
+   */
+  private dualTip: import('../engine/tip-stamp').TipAlpha | null = null;
+  /**
+   * カラーダイナミクス用の per-pixel RGB 蓄積は buf の平面 1..4 (R,G,B,W) へ置く。
+   * brush.colorDynamics 設定時のみ有効化し、未設定なら単色コミット(バイト同一)。
+   */
+  /** カラーダイナミクスの前景背景ブレンド用背景色(設定時のみ)。 */
+  private bgColor: RGBA | null = null;
+  /** カラーダイナミクスのジッタ基準となる前景色(設定時のみ。既定は黒)。 */
+  private commitColor?: RGBA;
+
+  constructor(
+    width: number,
+    height: number,
+    brush: BrushSettings,
+    erase: boolean,
+    symmetry: SymmetryConfig,
+    dynamics: DynamicsConfig,
+    baseColor?: RGBA,
+    bg?: RGBA,
+    readPreviewDocumentSize?: () => { width: number; height: number },
+  ) {
+    this.width = width;
+    this.height = height;
+    this.brush = brush;
+    this.erase = erase;
+    this.symmetry = symmetry;
+    this.dynamics = dynamics;
+    // 平面0=被覆, 1..4=R,G,B,coverage加重。短いストロークは 64px タイルのまま疎に保つ。
+    this.buf = new TiledCoverageBuffer(width, height, 5);
+    const buf = this.buf;
+    const sparseCoverage = new Proxy({ length: buf.length } as ArrayLike<number>, {
+      get(target, key) {
+        if (key === 'length') return target.length;
+        if (typeof key !== 'string') return;
+        const index = +key;
+        if ((index | 0) === index && index >= 0 && index < target.length && String(index) === key) {
+          return buf.get(index);
+        }
+      },
+    });
+    this.preview = {
+      width,
+      height,
+      get coverage() {
+        if (buf.isDense()) return buf.materialize();
+        const bounds = this.getBounds();
+        if (bounds) {
+          const doc = readPreviewDocumentSize?.();
+          const scanArea = (doc ? doc.width : width) === width && (doc ? doc.height : height) === height
+            ? (bounds.w + 2) * (bounds.h + 2)
+            : buf.length;
+          // Chromium で 128² の疎読み出しは約 1.8ms。8K 未満に抑え、短い打点は疎に保つ。
+          if (scanArea >= 8_192) return buf.materialize();
+        }
+        return sparseCoverage;
+      },
+      getBounds: this.getBounds.bind(this),
+      isErase: this.isErase.bind(this),
+      commit: this.commit.bind(this),
+    };
+
+    // デュアルブラシ: tip がありかつ設定があれば α を変調した新 tip を1度だけ構築。
+    const dual = brush.dualBrush;
+    if (brush.tip && dual) {
+      const modData = modulateTipAlpha(
+        brush.tip.data,
+        brush.tip.width,
+        brush.tip.height,
+        dual,
+      );
+      this.dualTip = { width: brush.tip.width, height: brush.tip.height, data: modData };
+    }
+
+    // カラーダイナミクス: 設定があれば色平面を使う(実体は書き込み時に遅延確保)。
+    if (brush.colorDynamics) {
+      this.commitColor = baseColor ? { ...baseColor } : BLACK;
+      this.bgColor = bg ? { ...bg } : null;
+    }
+  }
+
+  private stampCoverage(x: number, y: number, size: number, flow: number, dabColor?: RGBA): void {
+    const radius = size / 2;
+    if (radius <= 0 || flow <= 0) return;
+    const pixel = this.brush.shape === 'pixel';
+    const x0 = Math.max(0, Math.floor(x - radius));
+    const x1 = Math.min(this.width - 1, Math.ceil(x + radius));
+    const y0 = Math.max(0, Math.floor(y - radius));
+    const y1 = Math.min(this.height - 1, Math.ceil(y + radius));
+    // 完全にキャンバス外の打点は走査しない(範囲も汚さない)。
+    if (x0 > x1 || y0 > y1) return;
+    // 実際に走査するクリップ済み範囲をバウンズへ加算する。
+    this.reportBounds(x0, y0, x1, y1);
+    const { airbrushFlow, airbrushCeiling } = this.brush;
+    const hardness = this.brush.shape === 'round' ? 0.95 : this.brush.hardness;
+
+    for (let py = y0; py <= y1; py += 1) {
+      for (let px = x0; px <= x1; px += 1) {
+        const dx = (px + 0.5 - x) / radius;
+        const dy = (py + 0.5 - y) / radius;
+        const d = Math.sqrt(dx * dx + dy * dy);
+        const a = dabFalloff(d, hardness, pixel) * flow;
+        if (a <= 0) continue;
+        const idx = py * this.width + px;
+        // 既定(airbrushFlow 未指定)は max 合成で従来とバイト同一。
+        // airbrushFlow>0 のときのみ滞留ビルドアップで積み上げる(US-4403/4404)。
+        const prev = this.buf.get(idx);
+        const next = accumulateCoverage(prev, a, airbrushFlow, airbrushCeiling);
+        if (next !== prev) this.buf.set(idx, next);
+        // カラーダイナミクス: 打点色を coverage 寄与 a で加重累積(設定時のみ)。
+        if (dabColor) {
+          this.buf.set(idx, this.buf.get(idx, 1) + dabColor.r * a, 1);
+          this.buf.set(idx, this.buf.get(idx, 2) + dabColor.g * a, 2);
+          this.buf.set(idx, this.buf.get(idx, 3) + dabColor.b * a, 3);
+          this.buf.set(idx, this.buf.get(idx, 4) + a, 4);
+        }
+      }
+    }
+  }
+
+  private stamp(x: number, y: number, pressure: number): void {
+    const sizePressure = this.brush.pressureSize ? Math.max(0.05, pressure) : 1;
+    const opacityPressure = this.brush.pressureOpacity ? Math.max(0.05, pressure) : 1;
+    const dab = applyDynamics(
+      {
+        size: sizePressure * this.brush.size,
+        opacity: this.brush.opacity,
+        x,
+        y,
+      },
+      this.dynamics,
+      this.dabStep,
+    );
+    // この打点の決定論 step(増分前の値)。カラーダイナミクスの seed に使う。
+    const colorStep = this.dabStep++;
+
+    const opacityScale = this.brush.opacity > 0 ? dab.opacity / this.brush.opacity : 1;
+    const flow = this.brush.flow * opacityPressure * opacityScale;
+
+    // カラーダイナミクス: 設定があるときのみ打点色を決定論ジッタ(未設定なら未使用)。
+    // seed=0 固定 + step=colorStep で applyColorDynamics 単体と完全一致する。
+    const dabColor = this.brush.colorDynamics
+      ? resolveDabColor(this.commitColor ?? BLACK, this.brush.colorDynamics, 0, colorStep, {
+          pressure,
+          bg: this.bgColor ?? undefined,
+        })
+      : undefined;
+
+    // .sut 配布ブラシの任意形状 tip があれば、数式 dab の代わりに tip をスタンプする。
+    // デュアルブラシ変調済み tip があればそれを優先する(US-4402/4404)。
+    const tip = this.dualTip ?? this.brush.tip;
+    if (tip) {
+      // 筆圧カーブがあれば size/flow に倍率を掛ける(無ければ素通り)。
+      const sizeCurve = this.brush.pressureSizeCurve;
+      const flowCurve = this.brush.pressureFlowCurve;
+      const sizeScale = sizeCurve ? samplePressureCurve(sizeCurve, pressure) : 1;
+      const flowScale = flowCurve ? samplePressureCurve(flowCurve, pressure) : 1;
+      const tipSize = dab.size * sizeScale;
+      const tipFlow = flow * flowScale;
+      // 回転 = 方向追従(lastDirAngle) + 基準角 + 角度ジッタ(US-3904 ライブ配線)。
+      // 新フィールド未設定なら tipStampAngle は 0 を返し、従来(rotation:0)と同一。
+      const rotation = tipStampAngle({
+        segmentAngle: this.lastDirAngle ?? undefined,
+        followStroke: this.brush.tipFollowStroke,
+        baseAngle: this.brush.tipAngle,
+        angleJitter: this.brush.tipAngleJitter,
+        seed: 1,
+        step: this.dabStep,
+      });
+      const scatter = this.brush.tipScatter ?? 0;
+      const density = this.brush.tipScatterDensity ?? 1;
+      // symmetry が有効な場合、各鏡映コピーへは回転角も鏡映変換して渡す(US-4004)。
+      // mode='none' は単一点 {flip:false, rotate:0} なので実回転 = rotation のまま
+      // 従来と完全一致する。
+      const metaPoints = this.symmetry.mode === 'none'
+        ? [{ x: dab.x, y: dab.y, flip: false, rotate: 0 }]
+        : mirrorPointsWithMeta(dab.x, dab.y, this.symmetry);
+      for (const point of metaPoints) {
+        // 鏡映コピー(flip)は tip 空間でも横方向反転(flipX)し、回転済みスタンプ
+        // 全体の「真の鏡像」を作る(US-4104)。
+        //
+        // 幾何(tip-stamp.ts の逆変換で実証): キャンバスの縦軸鏡映は
+        //   mirror_x( stamp(rotation=φ) ) == stamp(rotation=-φ, flipX=true)
+        // が厳密に成立する(角度を符号反転し、形状も横反転する)。両軸対称 tip では
+        // flipX が恒等になるため Wave38 では「角度のみ鏡映」で足りていたが、キラル
+        // (非対称)tip では形状反転が必須。
+        //
+        // mirrorPointsWithMeta の rotate は反転線の向きを表す(horizontal=π,
+        // vertical=0)。これを flipX(=横反転)基準の角度へ写すと、flip コピーの
+        // 実回転は (π - rotate) - θ になる:
+        //   - horizontal(rotate=π): (π-π)-θ = -θ → 縦軸鏡映(flipX, 角度 -θ)。
+        //   - vertical  (rotate=0): (π-0)-θ = π-θ → 横軸鏡映(flipX を 180° 回して
+        //     縦反転に転化, 角度 π-θ)。
+        // 非 flip コピー(both の 180° 回転 / radial / none)は従来どおり
+        // rotate + θ・flipX 無しで完全一致(mode='none' はバイト不変)。
+        const pointRotation = point.flip
+          ? Math.PI - point.rotate - rotation
+          : point.rotate + rotation;
+        // ミラー点ごとに seed を変えず、同じ散布パターンを使う。
+        stampScatteredTip(this.buf, this.width, this.height, tip, {
+          x: point.x,
+          y: point.y,
+          size: tipSize,
+          rotation: pointRotation,
+          flipX: point.flip,
+          flow: tipFlow,
+          scatter,
+          density,
+          seed: 1,
+          step: this.dabStep,
+          onBounds: this.reportBounds,
+        });
+      }
+      return;
+    }
+
+    // tip 無し経路: 従来どおり mirrorPoints のまま(バイト不変を厳守)。
+    const points = this.symmetry.mode === 'none'
+      ? [{ x: dab.x, y: dab.y }]
+      : mirrorPoints(dab.x, dab.y, this.symmetry);
+    for (const point of points) {
+      this.stampCoverage(point.x, point.y, dab.size, flow, dabColor);
+    }
+  }
+
+  addSample(s: PointerSample): void {
+    if (!this.last) {
+      this.stamp(s.x, s.y, s.pressure);
+      this.last = s;
+      return;
+    }
+
+    const prev = this.last;
+    const dx = s.x - prev.x;
+    const dy = s.y - prev.y;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    const avgPressure = (prev.pressure + s.pressure) / 2;
+    const size = (this.brush.pressureSize ? Math.max(0.05, avgPressure) : 1) * this.brush.size;
+    // tip + 筆圧サイズカーブがある場合のみ、stampStroke と同様に step へ筆圧倍率を
+    // 反映する(US-3904)。tip 無し or カーブ無しのときは従来計算と完全一致を保つ。
+    const sizeCurve = this.brush.tip ? this.brush.pressureSizeCurve : undefined;
+    const stepSize = sizeCurve ? size * samplePressureCurve(sizeCurve, avgPressure) : size;
+    const step = Math.max(0.5, this.brush.spacing * stepSize);
+    // セグメントの進行方向を更新(方向追従回転に使う。dist=0 なら向き不定で据え置き)。
+    if (dist > 0) {
+      this.lastDirAngle = Math.atan2(dy, dx);
+    }
+    let traveled = -this.residual;
+    while (traveled + step <= dist) {
+      traveled += step;
+      const t = traveled / dist;
+      const px = prev.x + dx * t;
+      const py = prev.y + dy * t;
+      const pr = prev.pressure + (s.pressure - prev.pressure) * t;
+      this.stamp(px, py, pr);
+    }
+    this.residual = dist - traveled;
+    this.last = s;
+  }
+
+  /**
+   * これまでのスタンプのクリップ済み走査範囲(両端含む)を返す。スタンプが
+   * 1つも無い(no-op / 完全に範囲外のみ)なら null。ライブプレビューはこの
+   * 範囲だけを走査・アップロードすればよい。
+   */
+  getBounds(): { x: number; y: number; w: number; h: number } | null {
+    if (this.boundMaxX < this.boundMinX || this.boundMaxY < this.boundMinY) return null;
+    return {
+      x: this.boundMinX,
+      y: this.boundMinY,
+      w: this.boundMaxX - this.boundMinX + 1,
+      h: this.boundMaxY - this.boundMinY + 1,
+    };
+  }
+
+  isErase(): boolean {
+    return this.erase;
+  }
+
+  commit(
+    target: Uint8ClampedArray,
+    color: RGBA,
+    selection?: Uint8ClampedArray | null,
+    stampBounds = false,
+  ): void {
+    const opacity = this.brush.opacity;
+    const width = this.width;
+    let bounds = { x: 0, y: 0, w: width, h: this.height };
+    // 公開経路はスタンプ外への配列の書き込みもコミットする。
+    if (stampBounds && Number.isFinite(opacity)) {
+      const stamped = this.getBounds();
+      if (!stamped) return;
+      if (stamped.w * stamped.h * 2 < this.buf.length) bounds = stamped;
+    }
+    const buf = this.buf;
+    const erase = this.erase;
+    const useColorBuf = this.commitColor !== undefined;
+    let rowStart = bounds.y * width + bounds.x;
+    for (let row = 0; row < bounds.h; row += 1, rowStart += width) {
+      const rowEnd = rowStart + bounds.w;
+      for (let i = rowStart; i < rowEnd; i += 1) {
+        let cov = buf.get(i) * opacity;
+        if (cov <= 0) continue;
+        if (selection) cov *= selection[i] / 255;
+        if (cov <= 0) continue;
+        const o = i * 4;
+        if (erase) {
+          target[o + 3] = target[o + 3] * (1 - cov);
+          continue;
+        }
+        // 既定: 単色 color。カラーダイナミクス時: coverage 加重平均した蓄積色。
+        let cr = color.r;
+        let cg = color.g;
+        let cb = color.b;
+        if (useColorBuf) {
+          const w = buf.get(i, 4);
+          if (w > 0) {
+            cr = buf.get(i, 1) / w;
+            cg = buf.get(i, 2) / w;
+            cb = buf.get(i, 3) / w;
+          }
+        }
+        const sa = cov;
+        const da = target[o + 3] / 255;
+        const oa = sa + da * (1 - sa);
+        if (oa <= 0) continue;
+        target[o] = (cr * sa + target[o] * da * (1 - sa)) / oa;
+        target[o + 1] = (cg * sa + target[o + 1] * da * (1 - sa)) / oa;
+        target[o + 2] = (cb * sa + target[o + 2] * da * (1 - sa)) / oa;
+        target[o + 3] = oa * 255;
+      }
+    }
+  }
+}
