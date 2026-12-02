@@ -11,6 +11,7 @@ import { createEditableLayerSlice } from './slices/editable-layer-slice';
 import { createDocumentSlice } from './slices/document-slice';
 import { createBookSlice, withBookPage } from './slices/book-slice';
 import type { AppState, LayerEditDataSnapshot } from './app-state';
+import { selectionChanged, structureChanged } from './revision-counters';
 export type { AppState } from './app-state';
 export {
   pointsAlongPath, strokeToOutlinePath, outlineVectorData, transformVectorData,
@@ -771,11 +772,20 @@ function committedMaskDocument(doc: PaintDocument, state?: AppState, bookId?: st
   return clean;
 }
 
-function setActiveDocument(baseSet: StoreApi<AppState>['setState']): SetAppState {
+function setActiveDocument(baseSet: StoreApi<AppState>['setState'], getPublished: GetAppState): SetAppState {
+  function deriveRevisions(assigned: AppState): AppState {
+    // A public updater can publish synchronously before returning its patch.
+    const before = getPublished();
+    assigned.selectionRev = before.selectionRev + (selectionChanged(before.doc.selection, assigned.doc.selection) ? 1 : 0);
+    assigned.structureRev = before.structureRev + (structureChanged(before, assigned) ? 1 : 0);
+    return assigned;
+  }
   return (update, replace, stage) => baseSet((raw) => {
     const state = committedMaskState(raw);
     const patch = typeof update === 'function' ? update(state) : update;
-    if (patch === state || patch === raw) return raw;
+    if (patch === state || patch === raw) {
+      return raw === getPublished() ? raw : deriveRevisions({ ...raw });
+    }
 
     const space = stage?.space;
     const stamped = stage?.mask;
@@ -833,7 +843,8 @@ function setActiveDocument(baseSet: StoreApi<AppState>['setState']): SetAppState
     if (next.timeline !== undefined || stagedHistory) next = { ...next, ...historyFlags(pageHistory, timeline) };
     // Complete the Zustand merge before changing any sidecars. The underlying
     // setter receives a full replacement, then assigns it and notifies.
-    const assigned = replace ? next : Object.assign({}, raw, next);
+    // Derive from the actual public states, including any rendered mask preview.
+    const assigned = deriveRevisions(Object.assign({}, replace ? null : raw, next) as AppState);
     if (!stamped && (doc !== state.doc || project !== state.project
       || WORKSPACE_REVISION_KEYS.some((key) => next[key] !== undefined && next[key] !== state[key]))) {
       workspaceRevision += 1;
@@ -885,6 +896,8 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
   pageSession: 0,
   rev: 0,
   previewRev: 0,
+  selectionRev: 0,
+  structureRev: 0,
   isStroking: false,
   canUndo: false,
   canRedo: false,
@@ -1277,7 +1290,7 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
 });
 
 export const useStore = create<AppState>((baseSet, get, api) => {
-  const set = setActiveDocument(baseSet);
+  const set = setActiveDocument(baseSet, get);
   api.setState = set;
   return createAppState(set, () => committedMaskState(get()));
 });

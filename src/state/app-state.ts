@@ -35,6 +35,8 @@ export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, Lay
    * オーバーレイだけを再描画し、committed な合成(compositeAuto)は再実行しない。
    */
   previewRev: number;
+  selectionRev: number;
+  structureRev: number;
   isStroking: boolean;
   canUndo: boolean;
   canRedo: boolean;
