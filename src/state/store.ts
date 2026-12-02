@@ -1,18 +1,21 @@
 import { scheduleSnapshotRelease } from './snapshot-timer';
 import { createToolSlice, defaultSymmetry, type ToolSlice } from './slices/tool-slice';
 import { createSelectionSlice, type SelectionSlice } from './slices/selection-slice';
+import {
+  createAnimationSlice, timelineFromLayers, clampTimelineIndex, snapshotCurrentTimelineFrame,
+  type AnimationSlice,
+} from './slices/animation-slice';
+import {
+  cloneLayerSnapshot, cloneLayerSnapshots, cloneTextLayerData, clonePathInput, cloneShapeData,
+  cloneVectorLayerData, validActiveLayerId,
+} from './layer-snapshots';
+export { buildTweenInsertion, buildGifFrameInputs } from './slices/animation-slice';
 import { create, type StoreApi } from 'zustand';
 import {
-  createTimeline,
-  insertFrame as insertTimelineFrame,
   removeFrame as removeTimelineFrame,
-  type Frame,
   type Timeline,
 } from '../anim/timeline';
-import { tweenFrames, type EasingLike } from '../anim/tween';
-import type { GifFrameInput } from '../io/gif';
-import { type PlaybackMode } from '../anim/playback';
-import { downloadBytes, downloadText } from '../io/files';
+import { downloadText } from '../io/files';
 import { applyLut as applyLutToPixels, type Lut3D } from '../color/lut';
 import { parseCubeLut, writeCubeLut } from '../io/cube';
 import { LUT_PRESETS, type LutPresetName } from '../color/lut-presets';
@@ -39,7 +42,7 @@ import type { ResizeCanvasOptions } from '../core/doc-ops';
 import { applyResizeEntry, createResizeEntry } from '../core/resize-entry';
 import { alignOffset, opaqueBounds, translatePixels, type AlignMode } from '../core/layer-bounds';
 import type { Selection } from '../types';
-import { blendBuffer, flattenToRGBA } from '../core/compositor';
+import { blendBuffer } from '../core/compositor';
 import { documentToSvg } from '../io/svg';
 import { renderText } from '../text';
 import { createTextLayerData, rasterizeTextLayer, updateTextLayerData } from '../text/text-layer';
@@ -262,7 +265,6 @@ function createPageHistory(): PageHistory {
   return pageHistory;
 }
 let maskSource: { doc: PaintDocument; project: PaintBook; state?: AppState } | undefined;
-let animFrameCounter = 0;
 /** 可変なライブストローク状態を返す。呼び出し時点で現ストロークを露出済みとして扱う。 */
 export const getActiveStroke = () => {
   if (activeStroke) activeStroke.coverageExposed = true;
@@ -346,21 +348,6 @@ function adjustmentLayerName(type: AdjustmentSpec['type']): string {
   }
 }
 
-function cloneTextLayerData(data: TextLayerData): TextLayerData {
-  return {
-    ...data,
-    color: { ...data.color },
-    // US-4604: pathPoints は VectorPath か PathPoint[] のいずれか。参照共有を避け deep clone。
-    pathPoints: data.pathPoints === undefined ? undefined : clonePathInput(data.pathPoints),
-  };
-}
-
-/** TextLayerData.pathPoints (VectorPath | PathPoint[]) を deep clone する。 */
-function clonePathInput(input: NonNullable<TextLayerData['pathPoints']>): NonNullable<TextLayerData['pathPoints']> {
-  if (Array.isArray(input)) return input.map((p) => ({ ...p }));
-  return { points: input.points.map((p) => ({ ...p })), closed: input.closed };
-}
-
 /**
  * US-4604 純粋ヘルパ: 既存 TextLayerData にレイアウト系 patch(align/maxWidth/vertical/pathPoints)を
  * 適用した新しい TextLayerData を返す(副作用なし・決定論)。
@@ -379,23 +366,6 @@ export function buildTextLayoutData(
     next.pathPoints = patch.pathPoints === undefined ? undefined : clonePathInput(patch.pathPoints);
   }
   return next;
-}
-
-function cloneShapeData(data: ShapeData): ShapeData {
-  return {
-    ...data,
-    style: {
-      fill: data.style.fill ? { ...data.style.fill } : data.style.fill,
-      stroke: data.style.stroke ? {
-        color: { ...data.style.stroke.color },
-        width: data.style.stroke.width,
-      } : data.style.stroke,
-    },
-  };
-}
-
-function cloneVectorLayerData(data: VectorLayerData): VectorLayerData {
-  return createVectorLayerData(data);
 }
 
 // ---------------------------------------------------------------------------
@@ -515,131 +485,6 @@ interface LayerEditDataSnapshot {
   sourceDims?: { width: number; height: number };
   shapeData?: ShapeData;
   vectorData?: VectorLayerData;
-}
-
-function cloneLayerSnapshot(layer: Layer): Layer {
-  return {
-    ...layer,
-    pixels: layer.pixels?.slice(),
-    mask: layer.mask?.slice(),
-    textData: layer.textData ? cloneTextLayerData(layer.textData) : undefined,
-    shapeData: layer.shapeData ? cloneShapeData(layer.shapeData) : undefined,
-    vectorData: layer.vectorData ? cloneVectorLayerData(layer.vectorData) : undefined,
-    children: layer.children ? [...layer.children] : undefined,
-    adjustment: layer.adjustment ? { ...layer.adjustment, opts: layer.adjustment.opts ? { ...layer.adjustment.opts } : undefined } : undefined,
-  };
-}
-
-function cloneLayerSnapshots(layers: Layer[]): Layer[] {
-  return layers.map(cloneLayerSnapshot);
-}
-
-function timelineFromLayers(layers: Layer[], fps = 12): Timeline {
-  const timeline = createTimeline(fps);
-  return {
-    ...timeline,
-    frames: [{
-      ...timeline.frames[0],
-      layers: cloneLayerSnapshots(layers),
-    }],
-    currentIndex: 0,
-  };
-}
-
-function clampTimelineIndex(timeline: Timeline, index: number): number {
-  const max = Math.max(0, timeline.frames.length - 1);
-  if (!Number.isFinite(index)) return 0;
-  return Math.max(0, Math.min(Math.trunc(index), max));
-}
-
-function snapshotCurrentTimelineFrame(timeline: Timeline, doc: PaintDocument): Timeline {
-  const safeTimeline = timeline.frames.length > 0 ? timeline : timelineFromLayers(doc.layers, timeline.fps);
-  const currentIndex = clampTimelineIndex(safeTimeline, safeTimeline.currentIndex);
-  return {
-    ...safeTimeline,
-    currentIndex,
-    frames: safeTimeline.frames.map((frame, index) => (
-      index === currentIndex ? { ...frame, layers: cloneLayerSnapshots(doc.layers) } : frame
-    )),
-  };
-}
-
-function nextAnimFrameId(): string {
-  animFrameCounter += 1;
-  return `anim_frame_${animFrameCounter}`;
-}
-
-function cloneFrame(frame: Frame): Frame {
-  return {
-    ...frame,
-    id: nextAnimFrameId(),
-    layers: cloneLayerSnapshots(frame.layers),
-  };
-}
-
-/**
- * Wave40 US-4204 — 中割り(tween)挿入の純粋ヘルパ。
- *
- * timeline の index 番フレームと次フレーム(index+1)の間に、tweenFrames で
- * count 枚の中割りフレームを生成して insertFrame で差し込んだ **新しい Timeline** を返す。
- * 副作用なし(元 timeline は不変)・決定論的(id は 'tween_<insertBase>_<n>' で命名)。
- *
- * - index が最終フレーム以降 / フレームが1枚以下 / count<=0 の場合は補間できないので
- *   元 timeline をそのまま(コピーで)返す。
- * - 中割りは insertFrame を index+1 から順に差し込む(挿入順を保つため後ろから入れる)。
- */
-export function buildTweenInsertion(
-  timeline: Timeline,
-  index: number,
-  count: number,
-  easing?: EasingLike,
-): Timeline {
-  const frames = timeline.frames;
-  const n = Math.max(0, Math.trunc(count));
-  if (n <= 0 || frames.length < 2) {
-    return { ...timeline, frames: [...frames] };
-  }
-  const from = clampTimelineIndex(timeline, index);
-  if (from >= frames.length - 1) {
-    return { ...timeline, frames: [...frames] };
-  }
-
-  const tweens = tweenFrames(frames[from], frames[from + 1], n, easing);
-  // 決定論的に再 id 化(複数回挿入しても衝突しないよう挿入位置を含める)。
-  const ided = tweens.map((frame, i) => ({
-    ...frame,
-    id: `tween_${from}_${i + 1}`,
-  }));
-
-  let next = timeline;
-  // 後ろから差し込むと前段の挿入で index がずれない。
-  for (let i = ided.length - 1; i >= 0; i -= 1) {
-    next = insertTimelineFrame(next, from + 1, ided[i]);
-  }
-  return next;
-}
-
-/**
- * Wave40 US-4204 — GIF フレーム配列組み立ての純粋ヘルパ。
- *
- * timeline.frames から encodeGif 用の { rgba, delayMs } 配列を作る。
- * RGBA 化は副作用を持つ flatten コールバックに委譲する(ImageData を使う本番経路は
- * jsdom で動かないため、テストではダミーの flatten を注入して検証できる)。
- * delayMs は各フレームの durationMs をそのまま採用する。
- */
-export function buildGifFrameInputs(
-  frames: Frame[],
-  flatten: (frame: Frame) => Uint8ClampedArray,
-): GifFrameInput[] {
-  return frames.map((frame) => ({
-    rgba: flatten(frame),
-    delayMs: frame.durationMs,
-  }));
-}
-
-function validActiveLayerId(layers: Layer[], preferred: LayerId | null): LayerId | null {
-  if (preferred && layers.some((layer) => layer.id === preferred)) return preferred;
-  return layers[layers.length - 1]?.id ?? null;
 }
 
 function textLayerDataEquals(a: TextLayerData, b: TextLayerData): boolean {
@@ -1321,12 +1166,10 @@ export function applyLutToBuffer(
   applyLutToPixels(pixels, width, height, lut);
 }
 
-export interface AppState extends ToolSlice, SelectionSlice {
+export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice {
   doc: PaintDocument;
   project: PaintBook;
   pageSession: number;
-  timeline: Timeline;
-  onionSkinEnabled: boolean;
   /** 0..255 color match tolerance for the fill tool */
   fillTolerance: number;
   cloneSourceX: number | null;
@@ -1344,8 +1187,6 @@ export interface AppState extends ToolSlice, SelectionSlice {
   canRedo: boolean;
   maskEditMode: boolean;
   penPath: VectorPath | null;
-  /** アニメ再生モード(once/loop/pingpong)。US-4204。 */
-  playbackMode: PlaybackMode;
   /** 現在のカラーグレーディング用 3D LUT(未選択なら null)。US-4304。 */
   currentLut: Lut3D | null;
 
@@ -1364,17 +1205,7 @@ export interface AppState extends ToolSlice, SelectionSlice {
   movePage: (fromIndex: number, toIndex: number) => boolean;
   removePage: (pageId: string) => boolean;
   exportSvg: () => string;
-  captureCurrentFrame: () => void;
-  addAnimFrame: () => void;
-  gotoAnimFrame: (index: number) => void;
   removeAnimFrame: (index: number) => void;
-  /** index 番フレームと次フレームの間に count 枚の中割りを挿入する(US-4204)。 */
-  insertTweenFrames: (index: number, count: number, easing?: EasingLike) => void;
-  /** 全フレームを RGBA 化しアニメ GIF を生成・ダウンロードする(US-4204, ブラウザ専用)。 */
-  exportGif: () => Promise<void>;
-  /** アニメ再生モードを設定する(US-4204)。 */
-  setPlaybackMode: (mode: PlaybackMode) => void;
-  setOnionSkin: (on: boolean) => void;
 
   // painting
   beginStroke: (s: PointerSample) => void;
@@ -1674,11 +1505,14 @@ function setActiveDocument(baseSet: StoreApi<AppState>['setState']): SetAppState
 const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
   ...createToolSlice(set, get),
   ...createSelectionSlice(set, get),
+  ...createAnimationSlice(set, get, {
+    initialLayers: initialDocument.layers,
+    strokeBlocksEdits: (state) => strokeBlocksEdits(state as AppState),
+    recover: (patch) => setWithStrokeRecovery(set, patch),
+  }),
   doc: initialDocument,
   project: createPaintBook(initialDocument),
   pageSession: 0,
-  timeline: timelineFromLayers(initialDocument.layers),
-  onionSkinEnabled: false,
   fillTolerance: 32,
   cloneSourceX: null,
   cloneSourceY: null,
@@ -1690,7 +1524,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
   historyNotice: null,
   maskEditMode: false,
   penPath: null,
-  playbackMode: 'loop',
   currentLut: null,
   loadRepairs: [],
 
@@ -1771,46 +1604,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
     return true;
   },
   exportSvg: () => documentToSvg(get().doc),
-  captureCurrentFrame: () => {
-    const { doc, timeline } = get();
-    set({ timeline: snapshotCurrentTimelineFrame(timeline, doc) });
-  },
-  addAnimFrame: () => {
-    const state = get();
-    if (strokeBlocksEdits(state)) return;
-    const { doc, timeline } = state;
-    const savedTimeline = snapshotCurrentTimelineFrame(timeline, doc);
-    const sourceFrame = savedTimeline.frames[savedTimeline.currentIndex];
-    const nextFrame = cloneFrame(sourceFrame);
-    const frames = [...savedTimeline.frames, nextFrame];
-    setWithStrokeRecovery(set, {
-      timeline: {
-        ...savedTimeline,
-        frames,
-        currentIndex: frames.length - 1,
-      },
-    });
-  },
-  gotoAnimFrame: (index) => {
-    const state = get();
-    if (strokeBlocksEdits(state)) return;
-    const { doc, timeline } = state;
-    const savedTimeline = snapshotCurrentTimelineFrame(timeline, doc);
-    const currentIndex = clampTimelineIndex(savedTimeline, index);
-    const layers = cloneLayerSnapshots(savedTimeline.frames[currentIndex].layers);
-    setWithStrokeRecovery(set, {
-      doc: {
-        ...doc,
-        layers,
-        activeLayerId: validActiveLayerId(layers, doc.activeLayerId),
-      },
-      timeline: {
-        ...savedTimeline,
-        currentIndex,
-      },
-      rev: get().rev + 1,
-    });
-  },
   removeAnimFrame: (index) => {
     const state = get();
     const { doc, timeline } = state;
@@ -1836,31 +1629,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
     });
     history.retireFrame(removedFrameId, publication, activeFrame.id);
   },
-  insertTweenFrames: (index, count, easing) => {
-    const state = get();
-    if (strokeBlocksEdits(state)) return;
-    const { doc, timeline } = state;
-    const savedTimeline = snapshotCurrentTimelineFrame(timeline, doc);
-    const previousFrames = new Set(savedTimeline.frames);
-    const inserted = buildTweenInsertion(savedTimeline, index, count, easing);
-    const frames = inserted.frames.map((frame) => previousFrames.has(frame) ? frame : { ...frame, id: nextAnimFrameId() });
-    setWithStrokeRecovery(set, { timeline: { ...inserted, frames } });
-  },
-  exportGif: async () => {
-    const { doc, timeline } = get();
-    const savedTimeline = snapshotCurrentTimelineFrame(timeline, doc);
-    const { width, height } = doc;
-    // フレームもファイル名も、エンコーダの読み込みを待つ前に確定する。
-    const frames = buildGifFrameInputs(savedTimeline.frames, (frame) =>
-      flattenToRGBA({ ...doc, layers: frame.layers }),
-    );
-    const filename = `${doc.name}.gif`;
-    const { encodeGif } = await import('../io/gif');
-    downloadBytes(encodeGif({ width, height, frames, loop: 0 }), 'image/gif', filename);
-  },
-  setPlaybackMode: (mode) => set({ playbackMode: mode }),
-  setOnionSkin: (on) => set({ onionSkinEnabled: on }),
-
   beginStroke: (s) => {
     const state = get();
     const { doc, brush, tool, primary, maskEditMode, symmetry, dynamics } = state;
