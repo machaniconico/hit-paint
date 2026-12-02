@@ -4,7 +4,7 @@ import react from '@vitejs/plugin-react';
 // sql.js ships a wasm file that must be served; we copy it to /public during build.
 export default defineConfig({
   plugins: [react()],
-  build: { manifest: true },
+  build: { manifest: true, minify: 'terser' },
   optimizeDeps: {
     include: ['sql.js'],
   },

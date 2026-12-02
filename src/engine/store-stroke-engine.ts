@@ -12,6 +12,7 @@ import { buildupAlpha } from './airbrush';
 import { stampScatteredTip } from './tip-scatter';
 import { tipStampAngle } from './stroke-stamp';
 import { TiledCoverageBuffer } from './tiled-coverage';
+import { createStrokeStabilizer, type StrokeStabilizer } from '../domain/stroke-stabilizer';
 
 function dabFalloff(d: number, hardness: number, pixel: boolean): number {
   if (d >= 1) return 0;
@@ -154,7 +155,7 @@ export class StoreStrokeEngine {
    * デュアルブラシ変調済み tip(US-4402/4404)。brush.dualBrush 設定があるときのみ
    * 構築し、以降のスタンプではこれを使う。未設定なら null=従来 tip をそのまま使う。
    */
-  private dualTip: import('../engine/tip-stamp').TipAlpha | null = null;
+  private dualTip: TipAlpha | null = null;
   /**
    * カラーダイナミクス用の per-pixel RGB 蓄積は buf の平面 1..4 (R,G,B,W) へ置く。
    * brush.colorDynamics 設定時のみ有効化し、未設定なら単色コミット(バイト同一)。
@@ -163,6 +164,8 @@ export class StoreStrokeEngine {
   private bgColor: RGBA | null = null;
   /** カラーダイナミクスのジッタ基準となる前景色(設定時のみ。既定は黒)。 */
   private commitColor?: RGBA;
+  /** ストローク補正(設定時のみ1エンジンにつき1つ構築)。無効時は null。 */
+  private readonly stabilizer: StrokeStabilizer | null = null;
 
   constructor(
     width: number,
@@ -231,6 +234,14 @@ export class StoreStrokeEngine {
     if (brush.colorDynamics) {
       this.commitColor = baseColor ? { ...baseColor } : BLACK;
       this.bgColor = bg ? { ...bg } : null;
+    }
+
+    // ストローク補正: 0/未指定は構築しない(従来経路をバイト同一で維持)。
+    if ((brush.stabilizer ?? 0) > 0) {
+      this.stabilizer = createStrokeStabilizer({
+        strength: brush.stabilizer!,
+        onSample: (sample) => this.addRawSample(sample),
+      });
     }
   }
 
@@ -379,6 +390,19 @@ export class StoreStrokeEngine {
   }
 
   addSample(s: PointerSample): void {
+    if (this.stabilizer) {
+      this.stabilizer.addSample(s);
+      return;
+    }
+    this.addRawSample(s);
+  }
+
+  /** 有効なストローク補正の遅延分をコミット前に吐き切る。無効時は no-op。 */
+  finishStroke(): void {
+    this.stabilizer?.finish();
+  }
+
+  private addRawSample(s: PointerSample): void {
     if (!this.last) {
       this.stamp(s.x, s.y, s.pressure);
       this.last = s;

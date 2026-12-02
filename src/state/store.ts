@@ -2142,6 +2142,7 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
       // A bounded commit is safe while the coverage buffer stays private.
       const before = layer.pixels === st.pixelsAtStart ? st.before : layer.pixels.slice();
       const pixels = layer.pixels.slice();
+      st.engine.finishStroke();
       st.engine.commit(pixels, st.color, doc.selection?.mask ?? null, !st.coverageExposed);
       const command = rasterStrokeCommand(
         get, set, owner, layerId, st.engine.isErase() ? '消しゴム' : 'ブラシ',

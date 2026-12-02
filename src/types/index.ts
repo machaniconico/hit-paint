@@ -334,6 +334,11 @@ export interface BrushSettings {
   airbrushFlow?: number;
   /** エアブラシ蓄積の上限α(0..1)。airbrushFlow>0 のときのみ使用。 */
   airbrushCeiling?: number;
+  /**
+   * ストローク補正の強さ(0..100)。0/未指定は補正なしで従来経路とバイト同一。
+   * 値が大きいほど軌跡が滑らかになり、追従に遅延が生じる。
+   */
+  stabilizer?: number;
 }
 
 export const DEFAULT_BRUSH: BrushSettings = {
@@ -347,6 +352,13 @@ export const DEFAULT_BRUSH: BrushSettings = {
   pressureOpacity: true,
 };
 
+/**
+ * Pointer device type.  The literal suggestions mirror the usual native
+ * `PointerEvent.pointerType` values while remaining compatible with any
+ * future/native string produced by the platform.
+ */
+export type PointerType = 'mouse' | 'pen' | 'touch' | (string & {});
+
 /** A single sampled pointer event along a stroke. */
 export interface PointerSample {
   /** document-space coordinates (px) */
@@ -357,6 +369,14 @@ export interface PointerSample {
   /** radians, optional pen tilt */
   tiltX?: number;
   tiltY?: number;
+  /** radians, pen altitude angle (0 = horizontal, PI/2 = perpendicular) */
+  altitude?: number;
+  /** radians, pen azimuth angle */
+  azimuth?: number;
+  /** degrees, pen twist */
+  twist?: number;
+  /** pointer device type; native `PointerEvent.pointerType` is compatible */
+  pointerType?: PointerType;
   /** ms timestamp (monotonic) */
   t: number;
 }
