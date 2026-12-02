@@ -119,6 +119,38 @@ describe('floodFill', () => {
     expect(getPixel(pixels, 2, 0, W)).toEqual({ r: 230, g: 0, b: 0, a: 255 });
   });
 
+  it('上下のスパンをたどり、斜め接触の領域へは広がらない', () => {
+    const width = 5;
+    const height = 4;
+    const pixels = transparentBuffer(width, height);
+    const mask = new Uint8ClampedArray([
+      1, 255,   0,  64, 255,
+      0,  64,   0, 255,   0,
+      0, 255, 128,   1,   0,
+      255, 0,   0,   0, 255,
+    ]);
+    const expected = [
+      1, 1, 0, 1, 1,
+      0, 1, 0, 1, 0,
+      0, 1, 1, 1, 0,
+      0, 0, 0, 0, 0,
+    ];
+
+    expect(floodFill(pixels, width, height, 0, 0, RED, 0, mask)).toBe(true);
+    for (const [index, filled] of expected.entries()) {
+      expect(getPixel(pixels, index % width, Math.floor(index / width), width))
+        .toEqual(filled ? RED : TRANSPARENT);
+    }
+  });
+
+  it('NaN tolerance では従来の距離除外判定を保つ', () => {
+    const pixels = new Uint8ClampedArray([0, 0, 0, 0, BLUE.r, BLUE.g, BLUE.b, BLUE.a]);
+
+    expect(floodFill(pixels, 2, 1, 0, 0, RED, NaN)).toBe(true);
+    expect(getPixel(pixels, 0, 0, 2)).toEqual(RED);
+    expect(getPixel(pixels, 1, 0, 2)).toEqual(RED);
+  });
+
   it('選択マスクが指定された場合、mask=0 の領域は塗りつぶさない', () => {
     const W = 4, H = 1;
     const pixels = transparentBuffer(W, H);
