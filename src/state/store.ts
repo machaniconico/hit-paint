@@ -1,4 +1,3 @@
-import { scheduleSnapshotRelease } from './snapshot-timer';
 import { createToolSlice } from './slices/tool-slice';
 import { createSelectionSlice } from './slices/selection-slice';
 import { createLayerSlice, editableRasterLayer } from './slices/layer-slice';
@@ -15,9 +14,9 @@ import { createOwnedFrameEdits } from './owned-frame-edits';
 import { createMaskDab } from './mask-dab';
 import { createPageLifecycle, inactiveTimelines, incrementWorkspaceRevision } from './page-lifecycle';
 import {
-  focusedFrameId, maskOwner, matchesFrame, setActiveDocument,
+  focusedFrameId, maskOwner, setActiveDocument,
   type FrameOwner, type GetAppState, type MaskSource, type MaskStroke, type MaskViews, type PageHistory,
-  type SetAppState, type StoreStage,
+  type SetAppState,
 } from './state-publication';
 export type { AppState } from './app-state';
 export {
@@ -35,18 +34,17 @@ export type {
 } from './slices/filter-slice';
 import { create } from 'zustand';
 import type {
-  BrushSettings, LayerId, PointerSample, RGBA,
+  BrushSettings, RGBA,
 } from '../types';
 import {
-  createDocument, findLayer, activeLayer,
+  createDocument, findLayer,
 } from '../core/document';
-import { History, pixelDiffCommand } from '../core/history';
+import { History } from '../core/history';
 import { blurDab, burnDab, dodgeDab, sharpenDab } from '../engine/effect-brush';
 import type { SymmetryConfig } from '../engine/symmetry';
 import type { DynamicsConfig } from '../engine/brush-dynamics';
 import {
   StoreStrokeEngine as StoreStrokeEngineBase,
-  type StrokePreview,
 } from '../engine/store-stroke-engine';
 export {
   resolveDabColor,
@@ -55,6 +53,7 @@ export {
 } from '../engine/store-stroke-engine';
 export type { DualBrushModulation } from '../engine/store-stroke-engine';
 
+import { createStrokeLifecycle } from './stroke-lifecycle';
 const readPreviewDocumentSize = () => useStore.getState().doc;
 
 export class StoreStrokeEngine extends StoreStrokeEngineBase {
@@ -77,29 +76,6 @@ export type { LiquifyMode } from './slices/tool-slice';
 /** Map keyboard modifiers to a selection combine mode (shared by all selection tools). */
 export { selectionCombineMode } from './slices/selection-slice';
 
-/** Transient, non-reactive stroke state (kept out of the reactive store). */
-interface StrokeContext {
-  owner: FrameOwner;
-  engine: StoreStrokeEngine;
-  layerId: LayerId;
-  before: Uint8ClampedArray; // snapshot for undo
-  pixelsAtStart: Uint8ClampedArray;
-  color: RGBA;
-  /**
-   * 外部(getActiveStroke 経由)へ可変な engine.coverage を露出したか。
-   * true の場合、スタンプ外への直接書き込みがあり得るため endStroke は全域コミットする。
-   */
-  coverageExposed: boolean;
-}
-interface LiquifyStrokeContext {
-  owner: FrameOwner;
-  layerId: LayerId;
-  before: Uint8ClampedArray;
-  lastX: number;
-  lastY: number;
-}
-let activeStroke: StrokeContext | null = null;
-let activeLiquifyStroke: LiquifyStrokeContext | null = null;
 // false records an invalidated gesture without keeping its history or buffers alive.
 let activeMaskStroke: MaskStroke | false | null = null;
 const maskViews: MaskViews = new WeakMap();
@@ -110,58 +86,7 @@ function createPageHistory(): PageHistory {
   return pageHistory;
 }
 let maskSource: MaskSource | undefined;
-/** 可変なライブストローク状態を返す。呼び出し時点で現ストロークを露出済みとして扱う。 */
-export const getActiveStroke = () => {
-  if (activeStroke) activeStroke.coverageExposed = true;
-  return activeStroke;
-};
-/** 描画プレビュー専用(読み取りのみ)。before は再利用専用で非公開のため含めない。 */
-export const getActiveStrokeForPreview = (): { engine: StrokePreview; color: RGBA } | null => {
-  if (!activeStroke) return null;
-  return { engine: activeStroke.engine.preview, color: activeStroke.color };
-};
-
 let history = createPageHistory();
-
-/**
- * Undo-snapshot scratch parking. A finished normal brush/eraser stroke can hand its
- * full `before` snapshot back once the history command has copied out the bounded
- * diff, letting the next stroke refresh the same allocation with `.set` instead of
- * paying for a fresh `slice`. At most one unexposed buffer is kept, bounded in size,
- * and dropped after a short idle window or on page/workspace switch.
- */
-const SNAPSHOT_PARK_LIMIT = 64 * 1024 * 1024;
-const SNAPSHOT_IDLE_MS = 750;
-let parkedSnapshot: Uint8ClampedArray | null = null;
-let cancelSnapshotRelease: (() => void) | undefined;
-
-function clearParkedSnapshot(): void {
-  cancelSnapshotRelease?.();
-  cancelSnapshotRelease = undefined;
-  parkedSnapshot = null;
-}
-
-function parkSnapshot(buffer: Uint8ClampedArray): void {
-  if (buffer.length > SNAPSHOT_PARK_LIMIT) return;
-  clearParkedSnapshot();
-  parkedSnapshot = buffer;
-  cancelSnapshotRelease = scheduleSnapshotRelease(() => {
-    cancelSnapshotRelease = undefined;
-    parkedSnapshot = null;
-  }, SNAPSHOT_IDLE_MS);
-  if (!cancelSnapshotRelease) parkedSnapshot = null;
-}
-
-/** Take a full snapshot for beginStroke, refreshing a parked buffer when the size matches. */
-function captureStrokeSnapshot(pixels: Uint8ClampedArray): Uint8ClampedArray {
-  const parked = parkedSnapshot;
-  clearParkedSnapshot();
-  if (parked !== null && parked.length === pixels.length) {
-    parked.set(pixels);
-    return parked;
-  }
-  return pixels.slice();
-}
 
 function committedMaskState(state: AppState): AppState {
   if (!maskSource) return state;
@@ -178,38 +103,9 @@ function frameOwner(state: AppState): FrameOwner | undefined {
   };
 }
 
-function activeStrokeMatches(state: Pick<AppState, 'doc' | 'timeline'>): boolean {
-  const owner = activeStroke?.owner ?? activeLiquifyStroke?.owner ?? activeMaskStroke;
-  return !owner || matchesFrame(state.doc, state.timeline, owner, history);
-}
-
-function strokeBlocksEdits(state: AppState): boolean {
-  return state.isStroking && activeStrokeMatches(state);
-}
-
-function setWithStrokeRecovery(set: SetAppState, patch: Partial<AppState>, stage?: StoreStage): void {
-  const state = useStore.getState();
-  const closing = patch.isStroking === false;
-  if (!closing && (!state.isStroking || (
-    !stage?.space && activeStrokeMatches(state)
-    && activeStrokeMatches({ doc: patch.doc ?? state.doc, timeline: patch.timeline ?? state.timeline })
-  ))) {
-    set(patch, undefined, stage);
-    return;
-  }
-  const strokes = [activeStroke, activeLiquifyStroke] as const;
-  activeStroke = activeLiquifyStroke = null;
-  try {
-    set({ ...patch, isStroking: false, previewRev: closing ? state.previewRev : state.previewRev + 1 },
-      undefined, stage);
-  } catch (error) {
-    if (useStore.getState() === state) {
-      [activeStroke, activeLiquifyStroke] = strokes;
-    }
-    throw error;
-  }
-}
-
+const strokeLifecycle = createStrokeLifecycle(() => useStore.getState(), () => history, () => activeMaskStroke);
+export const { getActiveStroke, getActiveStrokeForPreview } = strokeLifecycle;
+const { createStrokeActions, clearParkedSnapshot, clearActiveStrokes, getActiveLiquifyStroke, strokeBlocksEdits, setWithStrokeRecovery } = strokeLifecycle;
 const { prepareHistoryPublication, insertLayer, replaceOwnedLayer, recordLayerEdit, createLayerActions } =
   createOwnedFrameEdits(() => useStore.getState(), () => history, frameOwner, setWithStrokeRecovery, maskViews);
 
@@ -220,38 +116,6 @@ const paintLayerMaskDab = createMaskDab(frameOwner, replaceOwnedLayer, maskViews
   getRawState: () => useStore.getState(),
   resetMaskSource: () => { maskSource = undefined; },
 });
-
-// Build replay separately from publication so bounded diffs retain only their changed bytes.
-function rasterStrokeCommand(
-  get: GetAppState,
-  set: SetAppState,
-  owner: FrameOwner,
-  layerId: LayerId,
-  label: string,
-  before: Uint8ClampedArray,
-  after: Uint8ClampedArray,
-  reuseBefore: boolean,
-) {
-  const pixelLength = after.length;
-  let replayPixels: Uint8ClampedArray | undefined;
-  const command = pixelDiffCommand(label, () => replayPixels, before, after, reuseBefore ? parkSnapshot : undefined);
-  const replay = (apply: () => unknown) => replaceOwnedLayer(get, set, owner, layerId, (target) => {
-    if (target.pixels?.length !== pixelLength) return undefined;
-    replayPixels = target.pixels.slice();
-    try {
-      apply();
-      return { ...target, pixels: replayPixels };
-    } finally {
-      replayPixels = undefined;
-    }
-  });
-  return {
-    label,
-    ownerFrame: owner.frameId,
-    undo: () => replay(command.undo),
-    redo: () => replay(command.redo),
-  };
-}
 
 const initialDocument = createDocument();
 
@@ -301,111 +165,7 @@ const createAppState = (
 
   ...pageLifecycle.actions,
   removeAnimFrame,
-  beginStroke: (s) => {
-    const state = get();
-    const { doc, brush, tool, primary, maskEditMode, symmetry, dynamics } = state;
-    const owner = frameOwner(state);
-    const layer = activeLayer(doc);
-    if (!owner || !layer?.pixels || layer.locked || !layer.visible || (maskEditMode && layer.kind !== 'raster')) {
-      if (state.isStroking && !activeStrokeMatches(state)) setWithStrokeRecovery(set, {});
-      return;
-    }
-
-    // A new gesture on the current canvas can replace a stale preview.
-    if (maskEditMode) {
-      return paintLayerMaskDab(get, set, s.x, s.y, true);
-    }
-    activeStroke = activeLiquifyStroke = null;
-    if (tool === 'liquify') {
-      activeLiquifyStroke = {
-        owner,
-        layerId: layer.id,
-        before: layer.pixels.slice(),
-        lastX: s.x,
-        lastY: s.y,
-      };
-      paintLiquifyDab(get, set, s.x, s.y, 0, 0, true);
-      return;
-    }
-    const erase = tool === 'eraser';
-    const engine = new StoreStrokeEngine(
-      doc.width,
-      doc.height,
-      brush,
-      erase,
-      symmetry,
-      dynamics,
-      primary,
-      get().secondary,
-    );
-    engine.addSample(s);
-    activeStroke = {
-      owner,
-      engine,
-      layerId: layer.id,
-      before: captureStrokeSnapshot(layer.pixels),
-      pixelsAtStart: layer.pixels,
-      color: primary,
-      coverageExposed: false,
-    };
-    set({ isStroking: true, previewRev: get().previewRev + 1 }, undefined, { mask: null });
-  },
-  extendStroke: (s) => {
-    if (activeMaskStroke === false) return 'ignored:staleGesture';
-    if (!activeStrokeMatches(get())) return;
-    if (activeMaskStroke) {
-      if (!get().isStroking) return 'ignored:staleGesture';
-      return paintLayerMaskDab(get, set, s.x, s.y, false);
-    }
-    if (activeLiquifyStroke) {
-      const dx = s.x - activeLiquifyStroke.lastX;
-      const dy = s.y - activeLiquifyStroke.lastY;
-      activeLiquifyStroke.lastX = s.x;
-      activeLiquifyStroke.lastY = s.y;
-      get().liquifyDab(s.x, s.y, dx, dy);
-      return;
-    }
-    if (!activeStroke) return;
-    activeStroke.engine.addSample(s);
-    set({ previewRev: get().previewRev + 1 });
-  },
-  endStroke: () => {
-    const state = get();
-    if (activeMaskStroke === false || !activeStrokeMatches(state)) return 'ignored:staleGesture';
-    const { doc, rev } = state;
-    const closeStroke = (nextRev = rev) => setWithStrokeRecovery(set, { isStroking: false, rev: nextRev });
-    if (activeMaskStroke) return state.isStroking ? closeStroke() : 'ignored:staleGesture';
-    if (activeLiquifyStroke) {
-      const st = activeLiquifyStroke;
-      const layer = findLayer(doc, st.layerId);
-      if (!layer?.pixels || pixelsEqual(st.before, layer.pixels)) return closeStroke();
-      return recordLayerEdit(get, set, '液状化', st.layerId, { pixels: st.before, sourceDims: st.owner }, undefined, true);
-    }
-    const st = activeStroke;
-    if (!st) return 'ignored:staleGesture';
-    const { owner, layerId } = st;
-    const { pageHistory } = owner;
-    const layer = findLayer(doc, layerId);
-    if (layer?.pixels) {
-      // A bounded commit is safe while the coverage buffer stays private.
-      const before = layer.pixels === st.pixelsAtStart ? st.before : layer.pixels.slice();
-      const pixels = layer.pixels.slice();
-      st.engine.finishStroke();
-      st.engine.commit(pixels, st.color, doc.selection?.mask ?? null, !st.coverageExposed);
-      const command = rasterStrokeCommand(
-        get, set, owner, layerId, st.engine.isErase() ? '消しゴム' : 'ブラシ',
-        before, pixels, !st.coverageExposed,
-      );
-      const publication = prepareHistoryPublication(set, pageHistory, {
-        doc: withLayerPatch(doc, layer, { pixels }),
-        isStroking: false,
-        rev: rev + 1,
-      });
-      pageHistory.push(command, publication);
-      return;
-    }
-    closeStroke(rev + 1);
-  },
+  ...createStrokeActions(get, set, frameOwner, StoreStrokeEngine, paintLayerMaskDab, prepareHistoryPublication, recordLayerEdit, replaceOwnedLayer),
   paintActiveLayerMaskDab: (x, y) => paintLayerMaskDab(get, set, x, y),
   liquifyDab: (x, y, dx, dy) => paintLiquifyDab(get, set, x, y, dx, dy),
   floodFillAt: (x, y) => floodFillRaster(get(), x, y, (layer, pixels) => {
@@ -496,7 +256,7 @@ export const useStore = create<AppState>((baseSet, get, api) => {
     set maskSource(source) { maskSource = source; },
     incrementWorkspaceRevision,
     clearParkedSnapshot,
-    clearActiveStrokes: () => { activeStroke = activeLiquifyStroke = null; },
+    clearActiveStrokes,
   });
   api.setState = set;
   const getCommittedState = () => committedMaskState(get());
@@ -507,12 +267,12 @@ export const useStore = create<AppState>((baseSet, get, api) => {
     commitPageHistory: (pageHistory) => {
       history = pageHistory;
       clearParkedSnapshot();
-      activeStroke = activeLiquifyStroke = null;
+      clearActiveStrokes();
     },
   });
   const geometryHistory = createGeometryHistory(
     getCommittedState, set, frameOwner, strokeBlocksEdits, prepareHistoryPublication,
-    () => history, () => activeLiquifyStroke,
+    () => history, getActiveLiquifyStroke,
   );
   return createAppState(set, getCommittedState, pageLifecycle, geometryHistory);
 });
