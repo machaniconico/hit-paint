@@ -36,6 +36,9 @@ export default defineConfig(({ command }) => {
           inline: 1,
           passes: 3,
         },
+        format: {
+          ascii_only: true,
+        },
       },
     },
     optimizeDeps: {
