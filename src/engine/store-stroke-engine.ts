@@ -274,11 +274,19 @@ export class StoreStrokeEngine {
         const bounds = this.getBounds();
         if (bounds) {
           const doc = readPreviewDocumentSize?.();
-          const scanArea = (doc ? doc.width : width) === width && (doc ? doc.height : height) === height
-            ? (bounds.w + 2) * (bounds.h + 2)
-            : buf.length;
-          // Chromium で 128² の疎読み出しは約 1.8ms。8K 未満に抑え、短い打点は疎に保つ。
-          if (scanArea >= 8_192) return buf.materialize();
+          // 文書サイズ不一致は従来どおり全面密化してレガシー平坦参照を守る。
+          const sameSize = (doc ? doc.width : width) === width
+            && (doc ? doc.height : height) === height;
+          const scanArea = sameSize ? (bounds.w + 2) * (bounds.h + 2) : buf.length;
+          // Chromium で 128² の疎読み出しは約 1.8ms。短い打点は疎に保つ。
+          // ただし全面 Float32 平面が 32 MiB を超える大判では、8192 では最初の
+          // 128px 打点で 48 MiB を確保してしまうため、変換を 32768 まで遅らせる。
+          // 両しきい値とも走査範囲 >= しきい値(両端含む)で発動する。
+          const previewThreshold = sameSize
+            && buf.length * Float32Array.BYTES_PER_ELEMENT > 32 * 1024 * 1024
+            ? 32_768
+            : 8_192;
+          if (scanArea >= previewThreshold) return buf.materialize();
         }
         return sparseCoverage;
       },

@@ -1,5 +1,8 @@
 import { expect, it } from 'vitest';
 import { getActiveStroke, getActiveStrokeForPreview, useStore } from '../src/state/store';
+import { StoreStrokeEngine } from '../src/engine/store-stroke-engine';
+import type { BrushSettings } from '../src/types';
+import { DEFAULT_BRUSH } from '../src/types';
 
 it.each([true, false])('keeps legacy coverage writable and shared with preview and commit (initial stamp: %s)', (initialStamp) => {
   const store = useStore.getState();
@@ -85,6 +88,34 @@ it('promotes at 8,192 preview pixels and shares the typed plane with following d
   expect(sparse[next]).toBe(1);
   expect(getActiveStroke()!.engine.coverage).toBe(dense);
   store.endStroke();
+});
+
+it('delays preview densification to 32,768 pixels when the full plane exceeds 32 MiB', () => {
+  const width = 4096;
+  const height = 3072;
+  const brush: BrushSettings = {
+    ...DEFAULT_BRUSH,
+    size: 128, spacing: 1, opacity: 1, flow: 1, hardness: 1, shape: 'pixel',
+    pressureSize: false, pressureOpacity: false, tip: undefined,
+  };
+  const engine = new StoreStrokeEngine(
+    width, height, brush, false,
+    { mode: 'none', centerX: width / 2, centerY: height / 2 },
+    { sizeJitter: 0, opacityJitter: 0, scatter: 0, seed: 0 },
+  );
+  engine.addSample({ x: 300.5, y: 300.5, pressure: 1, t: 0 });
+  engine.addSample({ x: 340.5, y: 300.5, pressure: 1, t: 10 });
+
+  const bounds = engine.getBounds()!;
+  const scanArea = (bounds.w + 2) * (bounds.h + 2);
+  expect(scanArea).toBeGreaterThanOrEqual(8_192);
+  expect(scanArea).toBeLessThan(32_768);
+
+  const coverage = engine.preview.coverage;
+  expect(ArrayBuffer.isView(coverage)).toBe(false);
+  expect(coverage[300 * width + 300]).toBe(1);
+  expect(coverage[width - 1]).toBe(0);
+  expect(coverage[height * width - 1]).toBe(0);
 });
 
 it('returns the existing typed plane when a small document reaches the dense threshold', () => {
