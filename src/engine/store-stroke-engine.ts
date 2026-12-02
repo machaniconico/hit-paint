@@ -13,8 +13,12 @@ import { stampScatteredTip } from './tip-scatter';
 import { tipStampAngle } from './stroke-stamp';
 import { TiledCoverageBuffer } from './tiled-coverage';
 import { createStrokeStabilizer, type StrokeStabilizer } from '../domain/stroke-stabilizer';
+import { correctStrokeSamples, normalizePostCorrection, MAX_POST_CORRECTION_SAMPLES } from '../domain/stroke-post-correction';
+
+export { correctStrokeSamples };
 
 const WET_COVERAGE = { planes: 5, tiledColorPlanes: true } as const;
+const POST_REPLAY_COVERAGE = { planes: 5, tiled: true } as const;
 
 function dabFalloff(d: number, hardness: number, pixel: boolean): number {
   if (d >= 1) return 0;
@@ -138,8 +142,8 @@ interface TaperDab {
 class TaperCoverageBuffer extends TiledCoverageBuffer {
   hasInk = false;
 
-  constructor(width: number, height: number, private readonly opacity: number, wet: boolean) {
-    super(width, height, wet ? WET_COVERAGE : 5);
+  constructor(width: number, height: number, private readonly opacity: number, planes: 5 | typeof WET_COVERAGE | typeof POST_REPLAY_COVERAGE) {
+    super(width, height, planes);
   }
 
   override set(index: number, value: number, plane = 0): void {
@@ -254,6 +258,9 @@ export class StoreStrokeEngine {
   private readonly wetColorOffset?: RGBA;
   /** ストローク補正(設定時のみ1エンジンにつき1つ構築)。無効時は null。 */
   private readonly stabilizer: StrokeStabilizer | null = null;
+  private readonly postStrength: number;
+  private postSamples?: PointerSample[];
+  private sparseReplay = false;
 
   constructor(...[
     width, height, brush, erase, symmetry, dynamics,
@@ -265,6 +272,8 @@ export class StoreStrokeEngine {
     this.erase = erase;
     this.symmetry = symmetry;
     this.dynamics = dynamics;
+    this.postStrength = erase ? 0 : normalizePostCorrection(brush.postCorrection);
+    if (this.postStrength > 0) this.postSamples = [];
     const taper = brush.taper;
     this.taperIn = taper && Number.isFinite(taper.inLength) && taper.inLength > 0
       ? taper.inLength
@@ -601,7 +610,10 @@ export class StoreStrokeEngine {
 
   private createTaperCandidate(): TaperCoverageBuffer {
     // Meaningful coverage changes at least one 8-bit alpha value on an empty layer.
-    return new TaperCoverageBuffer(this.width, this.height, this.brush.opacity, this.wetSource !== undefined);
+    return new TaperCoverageBuffer(
+      this.width, this.height, this.brush.opacity,
+      this.sparseReplay ? POST_REPLAY_COVERAGE : this.wetSource ? WET_COVERAGE : 5,
+    );
   }
 
   addSample(s: PointerSample): void {
@@ -615,10 +627,68 @@ export class StoreStrokeEngine {
   /** 有効なストローク補正の遅延分をコミット前に吐き切る。無効時は no-op。 */
   finishStroke(): void {
     this.stabilizer?.finish();
-    this.finalizeTaper();
+    if (!this.finishPostCorrection()) this.finalizeTaper();
+  }
+
+  private finishPostCorrection(): boolean {
+    const samples = this.postSamples;
+    if (!samples) return false;
+    this.postSamples = undefined;
+
+    let replay: StoreStrokeEngine;
+    let previous: StoreStrokeEngine | undefined;
+    try {
+      const corrected = correctStrokeSamples(samples, this.postStrength);
+      if (!corrected) return false;
+      replay = this.replaySamples(corrected, true);
+      if (!replay.buf.hasVisibleCoverage(this.brush.opacity) && this.buf.hasVisibleCoverage(this.brush.opacity)) {
+        return false;
+      }
+      if (this.legacyCoverageExposed) previous = this.replaySamples(samples, false);
+    } catch {
+      return false;
+    }
+
+    if (previous) this.buf.applyReplayedCoverage(previous.buf, replay.buf);
+    else this.buf.adoptPlane(replay.buf, 0);
+    for (let plane = 1; plane < 5; plane += 1) this.buf.adoptPlane(replay.buf, plane);
+    this.boundMinX = replay.boundMinX;
+    this.boundMinY = replay.boundMinY;
+    this.boundMaxX = replay.boundMaxX;
+    this.boundMaxY = replay.boundMaxY;
+    this.taperFinalized = true;
+    this.pendingInTaper = null;
+    return true;
+  }
+
+  private replaySamples(samples: PointerSample[], corrected: boolean): StoreStrokeEngine {
+    const brush: BrushSettings = {
+      ...this.brush,
+      tip: this.dualTip ?? this.brush.tip,
+      dualBrush: undefined,
+      colorDynamics: corrected ? this.brush.colorDynamics : undefined,
+      stabilizer: 0,
+      postCorrection: 0,
+    };
+    const args = [
+      this.width, this.height, brush, this.erase, this.symmetry, this.dynamics,
+    ] as const;
+    const replay = corrected && this.wetSource && this.commitColor
+      ? new StoreStrokeEngine(...args, this.commitColor, this.bgColor ?? undefined, undefined, this.wetSource)
+      : new StoreStrokeEngine(...args, this.commitColor, this.bgColor ?? undefined);
+    replay.sparseReplay = true;
+    replay.buf = new TiledCoverageBuffer(this.width, this.height, POST_REPLAY_COVERAGE);
+    // Capture begins after stabilization, so replay receives those samples directly.
+    for (const sample of samples) replay.addRawSample(sample);
+    if (corrected) replay.finalizeTaper();
+    return replay;
   }
 
   private addRawSample(s: PointerSample): void {
+    if (this.postSamples) {
+      if (this.postSamples.length >= MAX_POST_CORRECTION_SAMPLES) this.postSamples = undefined;
+      else this.postSamples.push({ ...s });
+    }
     if (!this.last) {
       this.emitDab(s.x, s.y, s.pressure, 0, this.lastDirAngle);
       this.last = s;

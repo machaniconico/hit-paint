@@ -1,3 +1,4 @@
+import { normalizePostCorrection } from '../../domain/stroke-post-correction';
 import type { SutBrushReadOptions } from '../../io/sut';
 import type {
   BrushSettings, PaintDocument, RGBA, ToolId, Viewport,
@@ -101,7 +102,11 @@ export const createToolSlice = (set: ToolSet, get: ToolGet): ToolSlice => ({
   swatches: [],
 
   setTool: (t) => set({ tool: t }),
-  setBrush: (patch) => set({ brush: { ...get().brush, ...patch } }),
+  setBrush: (patch) => {
+    const brush = { ...get().brush, ...patch };
+    if ('postCorrection' in brush) brush.postCorrection = normalizePostCorrection(brush.postCorrection);
+    set({ brush });
+  },
   importSutBrush: async (bytes, opts) => {
     const { readSutBrushSettings } = await import('../../io/sut');
     const { settings, name } = await readSutBrushSettings(bytes, opts);

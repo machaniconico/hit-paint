@@ -364,6 +364,8 @@ export interface BrushSettings {
    * 値が大きいほど軌跡が滑らかになり、追従に遅延が生じる。
    */
   stabilizer?: number;
+  /** Round stroke corners with quadratic Bézier curves at commit (0–100). */
+  postCorrection?: number;
   /**
    * ストロークの入り/抜きテーパー長(document px)。.sut 由来のステージング。
    * undefined なら従来どおりテーパー無し。各長さは 0 で「その側は無効」。

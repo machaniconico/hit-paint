@@ -9,6 +9,7 @@ export interface TiledCoverageBufferOptions {
   denseRatio?: number;
   /** Keep planes after coverage in bounded tiles even when they fill. */
   tiledColorPlanes?: boolean;
+  tiled?: boolean;
 }
 
 type TileData = Array<Float32Array | undefined>;
@@ -30,7 +31,7 @@ export class TiledCoverageBuffer {
   private readonly edgeWidth: number;
   private readonly edgeHeight: number;
   private readonly denseThreshold: number;
-  private readonly tiledColorPlanes: boolean;
+  private readonly densePlaneLimit: number;
   private readonly planes: Array<PlaneState | null>;
 
   constructor(width: number, height: number, planes?: number | TiledCoverageBufferOptions) {
@@ -57,7 +58,7 @@ export class TiledCoverageBuffer {
     this.edgeWidth = (width % TILE_SIZE) || TILE_SIZE;
     this.edgeHeight = (height % TILE_SIZE) || TILE_SIZE;
     this.denseThreshold = Math.max(1, Math.ceil(this.length * normalizedRatio));
-    this.tiledColorPlanes = options?.tiledColorPlanes === true;
+    this.densePlaneLimit = options?.tiled ? 0 : options?.tiledColorPlanes ? 1 : count;
     this.planes = new Array(count).fill(null);
   }
 
@@ -119,7 +120,7 @@ export class TiledCoverageBuffer {
     if (previous === 0) state.nonZero += 1;
     if (next === 0) state.nonZero -= 1;
 
-    if (state.nonZero >= this.denseThreshold && (plane === 0 || !this.tiledColorPlanes)) {
+    if (plane < this.densePlaneLimit && state.nonZero >= this.denseThreshold) {
       this.materialize(plane);
     }
   }
@@ -197,6 +198,40 @@ export class TiledCoverageBuffer {
       for (let row = 0; row < copyHeight; row += 1, offset += this.width) {
         const start = row * copyWidth;
         target.set(tile.subarray(start, start + copyWidth), offset);
+      }
+    }
+  }
+
+  hasVisibleCoverage(opacity: number): boolean {
+    const state = this.planes[0];
+    const visible = (value: number) => value * opacity * 255 > 0.5;
+    return state instanceof Float32Array ? state.some(visible) : state?.tiles.some(tile => tile?.some(visible)) ?? false;
+  }
+
+  /** Update exposed coverage only in tiles of the two private, sparse replays. */
+  applyReplayedCoverage(previous: TiledCoverageBuffer, corrected: TiledCoverageBuffer): void {
+    const before = previous.planes[0];
+    const after = corrected.planes[0];
+    if (before instanceof Float32Array || after instanceof Float32Array) {
+      throw new Error('Stroke replay coverage must remain tiled');
+    }
+    const target = this.materialize(0);
+    const tileCount = Math.max(before?.tiles.length ?? 0, after?.tiles.length ?? 0);
+    for (let tileIndex = 0; tileIndex < tileCount; tileIndex += 1) {
+      const oldTile = before?.tiles[tileIndex];
+      const newTile = after?.tiles[tileIndex];
+      if (!oldTile && !newTile) continue;
+      const row = (tileIndex / this.tileCols) | 0;
+      const col = tileIndex - row * this.tileCols;
+      const width = this.tileWidth(col);
+      const height = this.tileHeight(row);
+      let offset = TILE_SIZE * (row * this.width + col);
+      for (let y = 0; y < height; y += 1, offset += this.width) {
+        for (let x = 0; x < width; x += 1) {
+          const local = y * width + x;
+          const i = offset + x;
+          if (Object.is(target[i], oldTile?.[local] ?? 0)) target[i] = newTile?.[local] ?? 0;
+        }
       }
     }
   }
