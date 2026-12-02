@@ -40,7 +40,6 @@ import {
 } from '../core/document';
 import { HISTORY_CONFLICT, SOURCE_DIMS_DECLINED, History, HistoryPublication, pixelDiffCommand, type Command, type HistoryDecline } from '../core/history';
 import { floodFill, fillRegion } from '../tools/fill';
-import { fillLinearGradient } from '../tools/gradient';
 import { bloatDab, pinchDab, pushDab } from '../tools/liquify';
 import { paintMaskDab } from '../tools/mask-paint';
 import { blurDab, burnDab, dodgeDab, sharpenDab } from '../engine/effect-brush';
@@ -53,12 +52,9 @@ import { renderText } from '../text';
 import { rasterizeTextLayer, updateTextLayerData } from '../text/text-layer';
 import type { ShapeData } from '../vector/shape';
 import type { VectorLayerData } from '../vector/vector-layer';
-import { generateGradient, type GradientSpec } from '../engine/gradient';
 import type { SymmetryConfig } from '../engine/symmetry';
 import type { DynamicsConfig } from '../engine/brush-dynamics';
-import { createMeshGrid, meshWarp, type MeshGrid } from '../tools/mesh-warp';
-import { perspectiveWarp, type Quad } from '../tools/perspective';
-import { rasterizeFill, rasterizeStroke, type VectorPath } from '../vector/path';
+import type { VectorPath } from '../vector/path';
 import { serializeProject, deserializeProject, type ShapeSideRepair } from '../io/project';
 import { createPaintBook, deserializePaintBook, isValidPageSize, serializePaintBook } from '../io/book';
 import {
@@ -755,31 +751,6 @@ function changeDocumentDimensions(
   }, publication);
 }
 
-function warpActiveRaster<T>(
-  get: GetAppState,
-  set: SetAppState,
-  label: string,
-  warp: (pixels: Uint8ClampedArray, width: number, height: number, target: T) => Uint8ClampedArray,
-  target: T,
-): void {
-  const { doc } = get();
-  const layer = editableRasterLayer(doc);
-  if (!layer) return;
-
-  const before = layer.pixels.slice();
-  const pixels = warp(layer.pixels, doc.width, doc.height, target);
-  if (pixels.length !== before.length) return;
-
-  const layerId = layer.id;
-  set({ doc: withLayerPatch(doc, layer, { pixels }) });
-
-  if (!pixelsEqual(before, pixels)) {
-    get().commitEdit(label, layerId, before);
-  } else {
-    set({ rev: get().rev + 1 });
-  }
-}
-
 function selectionBounds(selection: Selection): { x: number; y: number; w: number; h: number } | null {
   let minX = selection.width;
   let minY = selection.height;
@@ -798,32 +769,6 @@ function selectionBounds(selection: Selection): { x: number; y: number; w: numbe
 
   if (maxX < 0 || maxY < 0) return null;
   return { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 };
-}
-
-function compositeMaskWithColor(
-  target: Uint8ClampedArray,
-  color: RGBA,
-  mask: Uint8ClampedArray,
-  selection?: Uint8ClampedArray | null,
-): void {
-  const sourceAlpha = color.a / 255;
-  if (sourceAlpha <= 0) return;
-
-  for (let i = 0; i < mask.length; i += 1) {
-    let alpha = (mask[i] / 255) * sourceAlpha;
-    if (selection) alpha *= selection[i] / 255;
-    if (alpha <= 0) continue;
-
-    const offset = i * 4;
-    const destAlpha = target[offset + 3] / 255;
-    const outAlpha = alpha + destAlpha * (1 - alpha);
-    if (outAlpha <= 0) continue;
-
-    target[offset] = (color.r * alpha + target[offset] * destAlpha * (1 - alpha)) / outAlpha;
-    target[offset + 1] = (color.g * alpha + target[offset + 1] * destAlpha * (1 - alpha)) / outAlpha;
-    target[offset + 2] = (color.b * alpha + target[offset + 2] * destAlpha * (1 - alpha)) / outAlpha;
-    target[offset + 3] = outAlpha * 255;
-  }
 }
 
 export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, LayerSlice, FilterSlice, RasterSlice, EditableLayerSlice {
@@ -867,11 +812,6 @@ export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, Lay
   paintActiveLayerMaskDab: (x: number, y: number) => void;
   liquifyDab: (x: number, y: number, dx?: number, dy?: number) => void;
   floodFillAt: (x: number, y: number) => void;
-  applyGradient: (x0: number, y0: number, x1: number, y1: number) => void;
-  addPenPoint: (x: number, y: number) => void;
-  closePenPath: () => void;
-  commitPenPath: (mode: 'fill' | 'stroke', width?: number) => void;
-  cancelPenPath: () => void;
   effectBrushDab: (kind: 'blur' | 'sharpen' | 'dodge' | 'burn', x: number, y: number) => void;
   placeTextAt: (x: number, y: number, text: string) => void;
   updateActiveTextLayer: (patch: Partial<TextLayerData>) => void;
@@ -888,14 +828,9 @@ export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, Lay
   setLayerProps: (id: LayerId, patch: Partial<Layer>) => void;
   cropToSelection: () => void;
   resizeCanvasTo: (w: number, h: number, anchor?: ResizeCanvasOptions['anchor']) => void;
-  applyPerspective: (dst: Quad) => void;
-  applyMeshWarp: (grid: MeshGrid) => void;
   mergeDown: (id: LayerId) => void;
   addLayerMask: (id: LayerId) => void;
   removeLayerMask: (id: LayerId) => void;
-
-  // filters
-  fillWithGradient: (spec?: Partial<GradientSpec>) => void;
 
   // history
   historyNotice: { pageId: string; frameId: string } | null;
@@ -1126,7 +1061,7 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
     pixelsEqual,
   }),
   ...createFilterSlice(set, get, { editableRasterLayer, withLayerPatch, pixelsEqual }),
-  ...createRasterSlice(set, get, { pixelsEqual }),
+  ...createRasterSlice(set, get, { pixelsEqual, withLayerPatch }),
   doc: initialDocument,
   project: createPaintBook(initialDocument),
   pageSession: 0,
@@ -1359,67 +1294,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
       recordLayerEdit(get, set, '塗りつぶし', layer.id, layer, { pixels });
     }
   },
-  applyGradient: (x0, y0, x1, y1) => {
-    const { doc, primary, secondary } = get();
-    const layer = editableRasterLayer(doc);
-    if (!layer?.visible) return;
-
-    const before = layer.pixels.slice();
-    const endColor = secondary.a > 0 ? secondary : { ...primary, a: 0 };
-    fillLinearGradient(layer.pixels, doc.width, doc.height, {
-      x0,
-      y0,
-      x1,
-      y1,
-      stops: [
-        { t: 0, color: primary },
-        { t: 1, color: endColor },
-      ],
-      mask: doc.selection?.mask ?? null,
-    });
-
-    if (!pixelsEqual(before, layer.pixels)) {
-      get().commitEdit('グラデーション', layer.id, before);
-    }
-  },
-  addPenPoint: (x, y) => {
-    const point = { x, y };
-    const path = get().penPath;
-    set({
-      penPath: path
-        ? { ...path, points: [...path.points, point] }
-        : { closed: false, points: [point] },
-    });
-  },
-  closePenPath: () => {
-    const path = get().penPath;
-    if (!path) return;
-    set({ penPath: { ...path, closed: true } });
-  },
-  commitPenPath: (mode, width = 2) => {
-    const { doc, penPath, primary } = get();
-    if (!penPath) return;
-
-    const layer = editableRasterLayer(doc);
-    if (!layer?.visible) {
-      set({ penPath: null });
-      return;
-    }
-
-    const mask = mode === 'fill'
-      ? rasterizeFill(penPath, doc.width, doc.height)
-      : rasterizeStroke(penPath, doc.width, doc.height, width);
-    const before = layer.pixels.slice();
-    compositeMaskWithColor(layer.pixels, primary, mask, doc.selection?.mask ?? null);
-    set({ penPath: null });
-
-    if (!pixelsEqual(before, layer.pixels)) {
-      get().commitEdit(mode === 'fill' ? 'ペン塗り' : 'ペン線', layer.id, before);
-    } else {
-      set({ rev: get().rev + 1 });
-    }
-  },
-  cancelPenPath: () => set({ penPath: null }),
   effectBrushDab: (kind, x, y) => {
     const { doc, brush } = get();
     const layer = editableRasterLayer(doc);
@@ -1620,8 +1494,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
     const y = anchor === 'center' ? Math.floor((height - doc.height) / 2) : 0;
     changeDocumentDimensions(get, set, 'キャンバスサイズ変更', width, height, x, y);
   },
-  applyPerspective: (dst) => warpActiveRaster(get, set, 'パース変形', perspectiveWarp, dst),
-  applyMeshWarp: (grid) => warpActiveRaster(get, set, 'メッシュワープ', meshWarp, grid),
   mergeDown: (id) => {
     const { doc } = get();
     const i = layerIndex(doc, id);
@@ -1657,35 +1529,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
         }
       },
     });
-  },
-  fillWithGradient: (spec) => {
-    const { doc } = get();
-    const layer = editableRasterLayer(doc);
-    if (!layer) return;
-
-    const before = layer.pixels.slice();
-    const defaultSpec: GradientSpec = {
-      kind: 'linear',
-      x0: 0,
-      y0: 0,
-      x1: doc.width,
-      y1: 0,
-      stops: [
-        { offset: 0, color: { r: 0, g: 0, b: 0, a: 255 } },
-        { offset: 1, color: { r: 255, g: 255, b: 255, a: 255 } },
-      ],
-    };
-    const mergedSpec: GradientSpec = {
-      ...defaultSpec,
-      ...spec,
-      stops: spec?.stops ?? defaultSpec.stops,
-    };
-
-    layer.pixels.set(generateGradient(doc.width, doc.height, mergedSpec));
-
-    if (!pixelsEqual(before, layer.pixels)) {
-      get().commitEdit('グラデーション', layer.id, before);
-    }
   },
   undo: () => {
     const state = get();

@@ -1,4 +1,4 @@
-import type { LayerId, PaintDocument, RGBA } from '../../types';
+import type { Layer, LayerId, PaintDocument, RGBA } from '../../types';
 import { activeLayer } from '../../core/document';
 import { editableRasterLayer } from './layer-slice';
 import { cloneStampDab, type CloneStampOptions } from '../../tools/clone-stamp';
@@ -6,6 +6,11 @@ import { moveLayerPixels } from '../../tools/transform';
 import { worleyField, worleyToGrayscale } from '../../engine/cellular';
 import { generateNoiseField, noiseToGrayscale } from '../../engine/perlin';
 import { kaleidoscope, type KaleidoscopeOptions } from '../../tools/kaleidoscope';
+import { fillLinearGradient } from '../../tools/gradient';
+import { generateGradient, type GradientSpec } from '../../engine/gradient';
+import { meshWarp, type MeshGrid } from '../../tools/mesh-warp';
+import { perspectiveWarp, type Quad } from '../../tools/perspective';
+import { rasterizeFill, rasterizeStroke, type VectorPath } from '../../vector/path';
 
 export interface RasterSlice {
   /** 0..255 color match tolerance for the fill tool */
@@ -19,8 +24,18 @@ export interface RasterSlice {
   setCloneSource: (x: number, y: number) => void;
   applyCloneStamp: (dstX: number, dstY: number, radius?: number) => void;
   moveActiveLayer: (dx: number, dy: number) => void;
+  applyGradient: (x0: number, y0: number, x1: number, y1: number) => void;
+  addPenPoint: (x: number, y: number) => void;
+  closePenPath: () => void;
+  commitPenPath: (mode: 'fill' | 'stroke', width?: number) => void;
+  cancelPenPath: () => void;
+
+  // warps
+  applyPerspective: (dst: Quad) => void;
+  applyMeshWarp: (grid: MeshGrid) => void;
 
   // filters
+  fillWithGradient: (spec?: Partial<GradientSpec>) => void;
   fillWithNoise: (opts?: { scale?: number; seed?: number }) => void;
   fillWithCellular: (opts?: { cellSize?: number; seed?: number }) => void;
   applyKaleidoscope: (opts?: Partial<KaleidoscopeOptions>) => void;
@@ -29,6 +44,9 @@ export interface RasterSlice {
 type RasterState = RasterSlice & {
   doc: PaintDocument;
   primary: RGBA;
+  secondary: RGBA;
+  penPath: VectorPath | null;
+  rev: number;
   commitEdit: (label: string, layerId: LayerId, before: Uint8ClampedArray) => void;
 };
 type RasterSet = (
@@ -40,6 +58,59 @@ type RasterGet = () => RasterState;
 
 export interface RasterSliceDeps {
   pixelsEqual: (a: Uint8ClampedArray | undefined, b: Uint8ClampedArray | undefined) => boolean;
+  withLayerPatch: (doc: PaintDocument, layer: Layer | undefined, patch: Partial<Layer>) => PaintDocument;
+}
+
+function warpActiveRaster<T>(
+  get: RasterGet,
+  set: RasterSet,
+  deps: RasterSliceDeps,
+  label: string,
+  warp: (pixels: Uint8ClampedArray, width: number, height: number, target: T) => Uint8ClampedArray,
+  target: T,
+): void {
+  const { doc } = get();
+  const layer = editableRasterLayer(doc);
+  if (!layer) return;
+
+  const before = layer.pixels.slice();
+  const pixels = warp(layer.pixels, doc.width, doc.height, target);
+  if (pixels.length !== before.length) return;
+
+  const layerId = layer.id;
+  set({ doc: deps.withLayerPatch(doc, layer, { pixels }) });
+
+  if (!deps.pixelsEqual(before, pixels)) {
+    get().commitEdit(label, layerId, before);
+  } else {
+    set({ rev: get().rev + 1 });
+  }
+}
+
+function compositeMaskWithColor(
+  target: Uint8ClampedArray,
+  color: RGBA,
+  mask: Uint8ClampedArray,
+  selection?: Uint8ClampedArray | null,
+): void {
+  const sourceAlpha = color.a / 255;
+  if (sourceAlpha <= 0) return;
+
+  for (let i = 0; i < mask.length; i += 1) {
+    let alpha = (mask[i] / 255) * sourceAlpha;
+    if (selection) alpha *= selection[i] / 255;
+    if (alpha <= 0) continue;
+
+    const offset = i * 4;
+    const destAlpha = target[offset + 3] / 255;
+    const outAlpha = alpha + destAlpha * (1 - alpha);
+    if (outAlpha <= 0) continue;
+
+    target[offset] = (color.r * alpha + target[offset] * destAlpha * (1 - alpha)) / outAlpha;
+    target[offset + 1] = (color.g * alpha + target[offset + 1] * destAlpha * (1 - alpha)) / outAlpha;
+    target[offset + 2] = (color.b * alpha + target[offset + 2] * destAlpha * (1 - alpha)) / outAlpha;
+    target[offset + 3] = outAlpha * 255;
+  }
 }
 
 export const createRasterSlice = (
@@ -94,6 +165,98 @@ export const createRasterSlice = (
     const moved = moveLayerPixels(layer.pixels, doc.width, doc.height, Math.round(dx), Math.round(dy));
     layer.pixels.set(moved);
     get().commitEdit('レイヤー移動', layer.id, before);
+  },
+  applyGradient: (x0, y0, x1, y1) => {
+    const { doc, primary, secondary } = get();
+    const layer = editableRasterLayer(doc);
+    if (!layer?.visible) return;
+
+    const before = layer.pixels.slice();
+    const endColor = secondary.a > 0 ? secondary : { ...primary, a: 0 };
+    fillLinearGradient(layer.pixels, doc.width, doc.height, {
+      x0,
+      y0,
+      x1,
+      y1,
+      stops: [
+        { t: 0, color: primary },
+        { t: 1, color: endColor },
+      ],
+      mask: doc.selection?.mask ?? null,
+    });
+
+    if (!deps.pixelsEqual(before, layer.pixels)) {
+      get().commitEdit('グラデーション', layer.id, before);
+    }
+  },
+  addPenPoint: (x, y) => {
+    const point = { x, y };
+    const path = get().penPath;
+    set({
+      penPath: path
+        ? { ...path, points: [...path.points, point] }
+        : { closed: false, points: [point] },
+    });
+  },
+  closePenPath: () => {
+    const path = get().penPath;
+    if (!path) return;
+    set({ penPath: { ...path, closed: true } });
+  },
+  commitPenPath: (mode, width = 2) => {
+    const { doc, penPath, primary } = get();
+    if (!penPath) return;
+
+    const layer = editableRasterLayer(doc);
+    if (!layer?.visible) {
+      set({ penPath: null });
+      return;
+    }
+
+    const mask = mode === 'fill'
+      ? rasterizeFill(penPath, doc.width, doc.height)
+      : rasterizeStroke(penPath, doc.width, doc.height, width);
+    const before = layer.pixels.slice();
+    compositeMaskWithColor(layer.pixels, primary, mask, doc.selection?.mask ?? null);
+    set({ penPath: null });
+
+    if (!deps.pixelsEqual(before, layer.pixels)) {
+      get().commitEdit(mode === 'fill' ? 'ペン塗り' : 'ペン線', layer.id, before);
+    } else {
+      set({ rev: get().rev + 1 });
+    }
+  },
+  cancelPenPath: () => set({ penPath: null }),
+  applyPerspective: (dst) => warpActiveRaster(get, set, deps, 'パース変形', perspectiveWarp, dst),
+  applyMeshWarp: (grid) => warpActiveRaster(get, set, deps, 'メッシュワープ', meshWarp, grid),
+  fillWithGradient: (spec) => {
+    const { doc } = get();
+    const layer = editableRasterLayer(doc);
+    if (!layer) return;
+
+    const before = layer.pixels.slice();
+    const defaultSpec: GradientSpec = {
+      kind: 'linear',
+      x0: 0,
+      y0: 0,
+      x1: doc.width,
+      y1: 0,
+      stops: [
+        { offset: 0, color: { r: 0, g: 0, b: 0, a: 255 } },
+        { offset: 1, color: { r: 255, g: 255, b: 255, a: 255 } },
+      ],
+    };
+    const mergedSpec: GradientSpec = {
+      ...defaultSpec,
+      ...spec,
+      stops: spec?.stops ?? defaultSpec.stops,
+    };
+
+    layer.pixels.set(generateGradient(doc.width, doc.height, mergedSpec));
+
+    if (!deps.pixelsEqual(before, layer.pixels)) {
+      get().commitEdit('グラデーション', layer.id, before);
+    }
   },
   fillWithNoise: (opts) => {
     const { doc } = get();
