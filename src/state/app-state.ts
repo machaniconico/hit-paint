@@ -12,7 +12,6 @@ import type {
 } from '../types';
 import type { TextLayerData } from '../text/text-layer';
 import type { HistoryDecline } from '../core/history';
-import type { ResizeCanvasOptions } from '../core/doc-ops';
 import type { ShapeData } from '../vector/shape';
 import type { VectorLayerData } from '../vector/vector-layer';
 import type { VectorPath } from '../vector/path';
@@ -65,10 +64,6 @@ export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, Lay
   addLayer: () => void;
   removeLayer: (id: LayerId) => void;
   setLayerProps: (id: LayerId, patch: Partial<Layer>) => void;
-  cropToSelection: () => void;
-  resizeCanvasTo: (w: number, h: number, anchor?: ResizeCanvasOptions['anchor']) => void;
-  mergeDown: (id: LayerId) => void;
-  addLayerMask: (id: LayerId) => void;
   removeLayerMask: (id: LayerId) => void;
 
   // history

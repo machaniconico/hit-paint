@@ -3,10 +3,14 @@ import {
   activeLayer,
   createAdjustmentLayer,
   createGroupLayer,
+  createLayerMask,
+  findLayer,
   layerIndex,
 } from '../../core/document';
 import { addToGroup, removeFromGroup } from '../../core/group-ops';
 import { alignOffset, opaqueBounds, translatePixels, type AlignMode } from '../../core/layer-bounds';
+import { blendBuffer } from '../../core/compositor';
+import { pixelsEqual, withLayerPatch } from '../layer-snapshots';
 import { flipHorizontal, flipVertical, rotate180, rotate90CCW, rotate90CW } from '../../tools/layer-transform';
 
 export function editableRasterLayer(doc: PaintDocument): (Layer & { pixels: Uint8ClampedArray }) | undefined {
@@ -68,6 +72,8 @@ export interface LayerSlice {
   addGroup: () => void;
   moveLayerToGroupAction: (layerId: LayerId, groupId: LayerId) => void;
   removeLayerFromGroupAction: (layerId: LayerId, groupId: LayerId) => void;
+  mergeDown: (id: LayerId) => void;
+  addLayerMask: (id: LayerId) => void;
 }
 
 type LayerState = LayerSlice & {
@@ -173,5 +179,24 @@ export const createLayerSlice = (set: LayerSet, get: LayerGet): LayerSlice => ({
   removeLayerFromGroupAction: (layerId, groupId) => {
     const { doc } = get();
     set({ doc: removeFromGroup(doc, layerId, groupId), rev: get().rev + 1 });
+  },
+  mergeDown: (id) => {
+    const { doc } = get();
+    const i = layerIndex(doc, id);
+    if (i <= 0) return;
+    const top = doc.layers[i];
+    const bottom = doc.layers[i - 1];
+    if (!top.pixels || !bottom.pixels) return;
+    blendBuffer(bottom.pixels, top.pixels, top.opacity, top.blendMode, top.mask);
+    const layers = doc.layers.filter((l) => l.id !== id);
+    set({ doc: { ...doc, layers, activeLayerId: bottom.id }, rev: get().rev + 1 });
+  },
+  addLayerMask: (id) => {
+    const { doc } = get();
+    const layer = findLayer(doc, id);
+    if (!layer) return;
+    const mask = createLayerMask(doc.width, doc.height, 255);
+    if (pixelsEqual(layer.mask, mask)) return;
+    set({ doc: withLayerPatch(doc, layer, { mask }), rev: get().rev + 1 });
   },
 });

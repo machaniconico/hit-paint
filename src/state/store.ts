@@ -1,6 +1,6 @@
 import { scheduleSnapshotRelease } from './snapshot-timer';
 import { createToolSlice, defaultSymmetry } from './slices/tool-slice';
-import { createSelectionSlice, selectionBounds } from './slices/selection-slice';
+import { createSelectionSlice } from './slices/selection-slice';
 import { createLayerSlice, editableRasterLayer } from './slices/layer-slice';
 import {
   createAnimationSlice, timelineFromLayers, clampTimelineIndex, snapshotCurrentTimelineFrame,
@@ -48,11 +48,10 @@ import { bloatDab, pinchDab, pushDab } from '../tools/liquify';
 import { paintMaskDab } from '../tools/mask-paint';
 import { blurDab, burnDab, dodgeDab, sharpenDab } from '../engine/effect-brush';
 import { applyResizeEntry, createResizeEntry } from '../core/resize-entry';
-import { blendBuffer } from '../core/compositor';
 import type { SymmetryConfig } from '../engine/symmetry';
 import type { DynamicsConfig } from '../engine/brush-dynamics';
 import { deserializeProject, type ShapeSideRepair } from '../io/project';
-import { createPaintBook, deserializePaintBook, isValidPageSize } from '../io/book';
+import { createPaintBook, deserializePaintBook } from '../io/book';
 import {
   StoreStrokeEngine as StoreStrokeEngineBase,
   type StrokePreview,
@@ -887,7 +886,11 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
   }),
   ...createFilterSlice(set, get, { editableRasterLayer, withLayerPatch, pixelsEqual }),
   ...createRasterSlice(set, get, { pixelsEqual, withLayerPatch }),
-  ...createDocumentSlice(get, { initialDocument }),
+  ...createDocumentSlice(get, {
+    initialDocument,
+    changeDocumentDimensions: (label, width, height, dx, dy) =>
+      changeDocumentDimensions(get, set, label, width, height, dx, dy),
+  }),
   ...createBookSlice(set, get, {
     initialDocument,
     switchActivePage: (state, doc, project, preserveTimelines) =>
@@ -1213,44 +1216,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
       undo: () => apply(name, previousName),
       redo: () => apply(previousName, name),
     }, publication);
-  },
-  cropToSelection: () => {
-    const { doc } = get();
-    if (!doc.selection) return;
-
-    const bounds = selectionBounds(doc.selection);
-    if (!bounds || !isValidPageSize(bounds.w, bounds.h)) return;
-
-    changeDocumentDimensions(get, set, '選択範囲でクロップ', bounds.w, bounds.h, -bounds.x, -bounds.y);
-  },
-  resizeCanvasTo: (w, h, anchor) => {
-    const { doc } = get();
-    const width = Math.trunc(w);
-    const height = Math.trunc(h);
-    if (!isValidPageSize(width, height) || (width === doc.width && height === doc.height)) return;
-
-    const x = anchor === 'center' ? Math.floor((width - doc.width) / 2) : 0;
-    const y = anchor === 'center' ? Math.floor((height - doc.height) / 2) : 0;
-    changeDocumentDimensions(get, set, 'キャンバスサイズ変更', width, height, x, y);
-  },
-  mergeDown: (id) => {
-    const { doc } = get();
-    const i = layerIndex(doc, id);
-    if (i <= 0) return;
-    const top = doc.layers[i];
-    const bottom = doc.layers[i - 1];
-    if (!top.pixels || !bottom.pixels) return;
-    blendBuffer(bottom.pixels, top.pixels, top.opacity, top.blendMode, top.mask);
-    const layers = doc.layers.filter((l) => l.id !== id);
-    set({ doc: { ...doc, layers, activeLayerId: bottom.id }, rev: get().rev + 1 });
-  },
-  addLayerMask: (id) => {
-    const { doc } = get();
-    const layer = findLayer(doc, id);
-    if (!layer) return;
-    const mask = createLayerMask(doc.width, doc.height, 255);
-    if (pixelsEqual(layer.mask, mask)) return;
-    set({ doc: withLayerPatch(doc, layer, { mask }), rev: get().rev + 1 });
   },
   removeLayerMask: (id) => {
     const state = get();
