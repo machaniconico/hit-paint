@@ -1,6 +1,8 @@
-import type { Layer, LayerId, PaintDocument, RGBA } from '../../types';
+import type { BrushSettings, Layer, LayerId, PaintDocument, RGBA } from '../../types';
 import { activeLayer } from '../../core/document';
 import { editableRasterLayer } from './layer-slice';
+import type { LiquifyMode } from './tool-slice';
+import { bloatDab, pinchDab, pushDab } from '../../tools/liquify';
 import { cloneStampDab, type CloneStampOptions } from '../../tools/clone-stamp';
 import { moveLayerPixels } from '../../tools/transform';
 import { worleyField, worleyToGrayscale } from '../../engine/cellular';
@@ -103,6 +105,73 @@ export function floodFillRaster(
   if (floodFill(pixels, doc.width, doc.height, ix, iy, primary, fillTolerance, doc.selection?.mask ?? null)) {
     recordEdit(layer, pixels);
   }
+}
+
+type LiquifyDabState = {
+  doc: PaintDocument;
+  brush: BrushSettings;
+  liquifyMode: LiquifyMode;
+  previewRev: number;
+  rev: number;
+};
+type LiquifyDabPatch = {
+  isStroking?: boolean;
+  previewRev?: number;
+  rev?: number;
+};
+type LiquifyDabSet = (
+  update: LiquifyDabPatch,
+  replace?: boolean,
+  stage?: { mask?: null },
+) => void;
+type LiquifyDabGet = () => LiquifyDabState;
+
+export function paintLiquifyDab(
+  get: LiquifyDabGet, set: LiquifyDabSet, x: number, y: number, dx = 0, dy = 0, begin = false,
+): void {
+  const { doc, brush, liquifyMode, previewRev, rev } = get();
+  const layer = editableRasterLayer(doc);
+  const preview = begin ? { isStroking: true, previewRev: previewRev + 1 } : undefined;
+  if (!layer?.visible) {
+    if (preview) set(preview, undefined, { mask: null });
+    return;
+  }
+
+  const before = layer.pixels.slice();
+  const radius = Math.max(0.5, brush.size / 2);
+  const strength = Math.max(0, Math.min(1, brush.opacity * brush.flow));
+
+  switch (liquifyMode) {
+    case 'push':
+      pushDab(layer.pixels, doc.width, doc.height, {
+        x,
+        y,
+        radius,
+        dx,
+        dy,
+        strength,
+      });
+      break;
+    case 'bloat':
+      bloatDab(layer.pixels, doc.width, doc.height, { x, y, radius, strength });
+      break;
+    case 'pinch':
+      pinchDab(layer.pixels, doc.width, doc.height, { x, y, radius, strength });
+      break;
+  }
+
+  if (doc.selection) {
+    for (let pi = 0; pi < doc.selection.mask.length; pi += 1) {
+      const coverage = doc.selection.mask[pi] / 255;
+      if (coverage >= 1) continue;
+      const start = pi * 4;
+      for (let i = start; i < start + 4; i += 1) {
+        layer.pixels[i] = before[i] + (layer.pixels[i] - before[i]) * coverage;
+      }
+    }
+  }
+
+  set({ ...preview, rev: rev + 1 }, undefined, begin ? { mask: null } : undefined);
 }
 
 function compositeMaskWithColor(

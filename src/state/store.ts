@@ -6,7 +6,7 @@ import {
   createAnimationSlice, timelineFromLayers, clampTimelineIndex, snapshotCurrentTimelineFrame,
 } from './slices/animation-slice';
 import { createFilterSlice } from './slices/filter-slice';
-import { createRasterSlice, floodFillRaster } from './slices/raster-slice';
+import { createRasterSlice, floodFillRaster, paintLiquifyDab } from './slices/raster-slice';
 import { createEditableLayerSlice } from './slices/editable-layer-slice';
 import { createDocumentSlice } from './slices/document-slice';
 import { createBookSlice, withBookPage } from './slices/book-slice';
@@ -44,7 +44,6 @@ import {
   findLayer, activeLayer, layerIndex,
 } from '../core/document';
 import { HISTORY_CONFLICT, SOURCE_DIMS_DECLINED, History, HistoryPublication, pixelDiffCommand, type Command } from '../core/history';
-import { bloatDab, pinchDab, pushDab } from '../tools/liquify';
 import { paintMaskDab } from '../tools/mask-paint';
 import { blurDab, burnDab, dodgeDab, sharpenDab } from '../engine/effect-brush';
 import { applyResizeEntry, createResizeEntry } from '../core/resize-entry';
@@ -269,54 +268,6 @@ function setWithStrokeRecovery(set: SetAppState, patch: Partial<AppState>, stage
     }
     throw error;
   }
-}
-
-function paintLiquifyDab(
-  get: GetAppState, set: SetAppState, x: number, y: number, dx = 0, dy = 0, begin = false,
-): void {
-  const { doc, brush, liquifyMode, previewRev, rev } = get();
-  const layer = editableRasterLayer(doc);
-  const preview = begin ? { isStroking: true, previewRev: previewRev + 1 } : undefined;
-  if (!layer?.visible) {
-    if (preview) set(preview, undefined, { mask: null });
-    return;
-  }
-
-  const before = layer.pixels.slice();
-  const radius = Math.max(0.5, brush.size / 2);
-  const strength = Math.max(0, Math.min(1, brush.opacity * brush.flow));
-
-  switch (liquifyMode) {
-    case 'push':
-      pushDab(layer.pixels, doc.width, doc.height, {
-        x,
-        y,
-        radius,
-        dx,
-        dy,
-        strength,
-      });
-      break;
-    case 'bloat':
-      bloatDab(layer.pixels, doc.width, doc.height, { x, y, radius, strength });
-      break;
-    case 'pinch':
-      pinchDab(layer.pixels, doc.width, doc.height, { x, y, radius, strength });
-      break;
-  }
-
-  if (doc.selection) {
-    for (let pi = 0; pi < doc.selection.mask.length; pi += 1) {
-      const coverage = doc.selection.mask[pi] / 255;
-      if (coverage >= 1) continue;
-      const start = pi * 4;
-      for (let i = start; i < start + 4; i += 1) {
-        layer.pixels[i] = before[i] + (layer.pixels[i] - before[i]) * coverage;
-      }
-    }
-  }
-
-  set({ ...preview, rev: rev + 1 }, undefined, begin ? { mask: null } : undefined);
 }
 
 // Keep missing (-1) and duplicated (-2) IDs distinct for replay preconditions.
