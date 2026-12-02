@@ -7,6 +7,11 @@ import {
   type AnimationSlice,
 } from './slices/animation-slice';
 import { createFilterSlice, type FilterSlice } from './slices/filter-slice';
+import { createEditableLayerSlice, type EditableLayerSlice } from './slices/editable-layer-slice';
+export {
+  pointsAlongPath, strokeToOutlinePath, outlineVectorData, transformVectorData,
+  rotateVectorData, skewVectorData, mirrorVectorData,
+} from './slices/editable-layer-slice';
 import {
   cloneLayerSnapshot, cloneLayerSnapshots, cloneTextLayerData, clonePathInput, cloneShapeData,
   cloneVectorLayerData, validActiveLayerId,
@@ -31,7 +36,6 @@ import {
   createDocument, createRasterLayer, createLayerMask,
   findLayer, activeLayer, layerIndex, uid,
 } from '../core/document';
-import { createTextLayer, createShapeLayer, createVectorLayer } from '../domain/layer-factories';
 import { HISTORY_CONFLICT, SOURCE_DIMS_DECLINED, History, HistoryPublication, pixelDiffCommand, type Command, type HistoryDecline } from '../core/history';
 import { floodFill, fillRegion } from '../tools/fill';
 import { fillLinearGradient } from '../tools/gradient';
@@ -45,24 +49,9 @@ import type { Selection } from '../types';
 import { blendBuffer } from '../core/compositor';
 import { documentToSvg } from '../io/svg';
 import { renderText } from '../text';
-import { createTextLayerData, rasterizeTextLayer, updateTextLayerData } from '../text/text-layer';
-import { createShapeData, fitsShapeVertexBudget, rasterizeShape, updateShapeData, type ShapeData } from '../vector/shape';
-import {
-  createVectorLayerData,
-  rasterizeVectorLayer,
-  updateVectorLayerData,
-  type VectorLayerData,
-  type VectorSubpath,
-} from '../vector/vector-layer';
-import { pointsAlong } from '../vector/path-measure';
-import { strokeToOutline, type StrokeOutlineOptions as StrokeContourOptions } from '../vector/stroke-outline';
-import {
-  applyMatrixToPath,
-  rotatePath,
-  skewPath,
-  mirrorPath,
-  type Mat2x3,
-} from '../vector/path-transform';
+import { rasterizeTextLayer, updateTextLayerData } from '../text/text-layer';
+import type { ShapeData } from '../vector/shape';
+import type { VectorLayerData } from '../vector/vector-layer';
 import {
   adjustBrightnessContrast,
   adjustHueSaturation,
@@ -114,7 +103,7 @@ import { generateNoiseField, noiseToGrayscale } from '../engine/perlin';
 import { cloneStampDab, type CloneStampOptions } from '../tools/clone-stamp';
 import { createMeshGrid, meshWarp, type MeshGrid } from '../tools/mesh-warp';
 import { perspectiveWarp, type Quad } from '../tools/perspective';
-import { flattenPath, rasterizeFill, rasterizeStroke, type PathPoint, type VectorPath } from '../vector/path';
+import { rasterizeFill, rasterizeStroke, type VectorPath } from '../vector/path';
 import { serializeProject, deserializeProject, type ShapeSideRepair } from '../io/project';
 import { createPaintBook, deserializePaintBook, isValidPageSize, serializePaintBook } from '../io/book';
 import { kaleidoscope, type KaleidoscopeOptions } from '../tools/kaleidoscope';
@@ -329,118 +318,6 @@ export function buildTextLayoutData(
   return next;
 }
 
-// ---------------------------------------------------------------------------
-// Wave43 US-4504 — ベクター配線の純粋ヘルパ(副作用無し・決定論)
-//
-// 設計判断:
-// - 等間隔配置/アウトライン化/パス変換の核ロジックを store のアクションから切り出し、
-//   副作用(set/commitEdit)を持たない純粋関数として export する。jsdom では canvas API が
-//   使えないため、これら純粋ヘルパだけを配列ロジックで検証できるようにする。
-// - 各ヘルパは US-4501(path-measure)/US-4502(stroke-outline)/US-4503(path-transform)へ
-//   薄く委譲し、戻り値が単体 export と完全一致することをテストで担保する。
-// - Date.now()/Math.random() は一切使わない。
-// ---------------------------------------------------------------------------
-
-/** パスに沿って spacing 間隔の点列(各 angle 付き)を返す。US-4501 pointsAlong へ委譲。 */
-export function pointsAlongPath(
-  path: VectorPath,
-  spacing: number,
-  offset = 0,
-): { x: number; y: number; angle: number }[] {
-  return pointsAlong(path, spacing, offset);
-}
-
-/**
- * ベクターパスをアウトライン化し、塗り可能な閉 VectorPath を返す。
- * パスを flattenPath で折れ線化 → US-4502 strokeToOutline で外周リング点列を得て、
- * それを直線アンカーのみの closed=true な VectorPath に詰め直す(制御点なし)。
- * リングが 3 点未満(退化)なら null。
- */
-export function strokeToOutlinePath(
-  path: VectorPath,
-  opts: StrokeContourOptions,
-  steps?: number,
-): VectorPath | null {
-  const polyline = flattenPath(path, steps);
-  const ring = strokeToOutline(polyline, opts);
-  if (ring.length < 3) return null;
-  const points: PathPoint[] = ring.map((p) => ({ x: p.x, y: p.y }));
-  return { points, closed: true };
-}
-
-/**
- * 選択 subpath(既定は全 subpath)をアウトライン化した新しい VectorLayerData を返す。
- * 各 subpath の stroke.width をアウトライン太さに採用(無ければ既定 1)。
- * アウトラインは塗り(元 stroke 色 or 元 fill 色)付き subpath として追加する。
- * 元データは不変。退化 subpath はスキップ(元のまま保持)。
- */
-export function outlineVectorData(
-  data: VectorLayerData,
-  opts?: { cap?: StrokeContourOptions['cap']; join?: StrokeContourOptions['join']; replace?: boolean },
-): VectorLayerData {
-  const cap = opts?.cap;
-  const join = opts?.join;
-  const replace = opts?.replace ?? false;
-  const subpaths: VectorSubpath[] = [];
-  for (const sub of data.subpaths) {
-    const width = sub.stroke?.width ?? 1;
-    const outline = strokeToOutlinePath(sub.path, { width, cap, join });
-    if (!outline) {
-      // 退化:元 subpath をそのまま残す。
-      subpaths.push(sub);
-      continue;
-    }
-    const fill = sub.stroke?.color ?? sub.fill ?? { r: 0, g: 0, b: 0, a: 255 };
-    const outlineSub: VectorSubpath = { path: outline, fill, stroke: null };
-    if (replace) {
-      subpaths.push(outlineSub);
-    } else {
-      subpaths.push(sub, outlineSub);
-    }
-  }
-  return updateVectorLayerData(data, { subpaths });
-}
-
-/** 全 subpath に行列を適用した新しい VectorLayerData を返す(不変)。US-4503 applyMatrixToPath へ委譲。 */
-export function transformVectorData(data: VectorLayerData, mat: Mat2x3): VectorLayerData {
-  const subpaths = data.subpaths.map((sub) => ({
-    ...sub,
-    path: applyMatrixToPath(sub.path, mat),
-  }));
-  return updateVectorLayerData(data, { subpaths });
-}
-
-/** 全 subpath を中心(既定=各パス重心)周りで回転した VectorLayerData。US-4503 rotatePath へ委譲。 */
-export function rotateVectorData(data: VectorLayerData, angle: number, cx?: number, cy?: number): VectorLayerData {
-  const subpaths = data.subpaths.map((sub) => ({
-    ...sub,
-    path: rotatePath(sub.path, angle, cx, cy),
-  }));
-  return updateVectorLayerData(data, { subpaths });
-}
-
-/** 全 subpath を中心周りでスキューした VectorLayerData。US-4503 skewPath へ委譲。 */
-export function skewVectorData(data: VectorLayerData, kx: number, ky: number, cx?: number, cy?: number): VectorLayerData {
-  const subpaths = data.subpaths.map((sub) => ({
-    ...sub,
-    path: skewPath(sub.path, kx, ky, cx, cy),
-  }));
-  return updateVectorLayerData(data, { subpaths });
-}
-
-/** 全 subpath を軸に対し鏡映した VectorLayerData。US-4503 mirrorPath へ委譲。 */
-export function mirrorVectorData(
-  data: VectorLayerData,
-  axis: 'x' | 'y',
-  pivot?: { x: number; y: number },
-): VectorLayerData {
-  const subpaths = data.subpaths.map((sub) => ({
-    ...sub,
-    path: mirrorPath(sub.path, axis, pivot),
-  }));
-  return updateVectorLayerData(data, { subpaths });
-}
-
 interface LayerEditDataSnapshot {
   /** Source geometry for callers that hold a pixel snapshot across updates. */
   sourceDims?: { width: number; height: number };
@@ -465,10 +342,6 @@ function textLayerDataEquals(a: TextLayerData, b: TextLayerData): boolean {
     && a.vertical === b.vertical
     && JSON.stringify(a.pathPoints ?? null) === JSON.stringify(b.pathPoints ?? null)
   );
-}
-
-function shapeOrVectorDataEquals(a: ShapeData | VectorLayerData, b: ShapeData | VectorLayerData): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 interface FrameOwner {
@@ -1057,7 +930,7 @@ function compositeMaskWithColor(
   }
 }
 
-export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, LayerSlice, FilterSlice {
+export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, LayerSlice, FilterSlice, EditableLayerSlice {
   doc: PaintDocument;
   project: PaintBook;
   pageSession: number;
@@ -1114,27 +987,11 @@ export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, Lay
   applyCloneStamp: (dstX: number, dstY: number, radius?: number) => void;
   moveActiveLayer: (dx: number, dy: number) => void;
   placeTextAt: (x: number, y: number, text: string) => void;
-  createTextLayerAt: (x: number, y: number, text: string) => void;
   updateActiveTextLayer: (patch: Partial<TextLayerData>) => void;
   /** US-4604: アクティブテキストの整列/最大幅/縦書き/パス追従を設定し commitEdit する。 */
   setActiveTextLayout: (
     patch: Pick<TextLayerData, 'align' | 'maxWidth' | 'vertical' | 'pathPoints'>,
   ) => void;
-  addShapeLayer: (data?: Partial<ShapeData>) => void;
-  addVectorLayer: (data?: Partial<VectorLayerData>) => void;
-  updateActiveShapeLayer: (patch: Partial<ShapeData>) => void;
-  updateActiveVectorLayer: (patch: Partial<VectorLayerData>) => void;
-  /** アクティブベクターレイヤーの全 subpath をアウトライン化(塗り化)して commitEdit する。 */
-  outlineActiveVectorLayer: (opts?: { cap?: StrokeContourOptions['cap']; join?: StrokeContourOptions['join']; replace?: boolean }) => void;
-  /** アクティブベクターレイヤーへ回転/スキュー/鏡映を適用し commitEdit する。 */
-  transformActiveVectorLayer: (op:
-    | { kind: 'rotate'; angle: number; cx?: number; cy?: number }
-    | { kind: 'skew'; kx: number; ky: number; cx?: number; cy?: number }
-    | { kind: 'mirror'; axis: 'x' | 'y'; pivot?: { x: number; y: number } }
-  ) => void;
-  /** アクティブベクターレイヤーの最初の stroke subpath に沿った等間隔点列(angle 付き)を返す(副作用なし)。 */
-  vectorPointsAlong: (spacing: number, offset?: number) => { x: number; y: number; angle: number }[];
-
   // selection
   fillSelectionWithPrimary: () => void;
 
@@ -1378,6 +1235,13 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
     recover: (patch) => setWithStrokeRecovery(set, patch),
   }),
   ...createLayerSlice(set, get),
+  ...createEditableLayerSlice(get, {
+    frameOwner,
+    insertLayer: (label, layer, owner) => insertLayer(get, set, label, layer, owner),
+    recordLayerEdit: (label, layerId, before, changed, finishStroke) =>
+      recordLayerEdit(get, set, label, layerId, before, changed, finishStroke),
+    pixelsEqual,
+  }),
   ...createFilterSlice(set, get, { editableRasterLayer, withLayerPatch, pixelsEqual }),
   doc: initialDocument,
   project: createPaintBook(initialDocument),
@@ -1791,15 +1655,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
       get().commitEdit('テキスト', layer.id, before);
     }
   },
-  createTextLayerAt: (x, y, text) => {
-    const state = get();
-    const { doc, primary } = state;
-    const owner = frameOwner(state);
-    if (!owner || text.length === 0) return;
-    const data = createTextLayerData({ text, x, y, color: { ...primary }, scale: 2 });
-    const layer = createTextLayer(doc.width, doc.height, data, 'テキスト');
-    insertLayer(get, set, 'テキストレイヤー作成', layer, owner);
-  },
   updateActiveTextLayer: (patch) => {
     const { doc } = get();
     const layer = activeLayer(doc);
@@ -1823,90 +1678,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
 
     recordLayerEdit(get, set, 'テキストレイアウト', layer.id, layer, { textData, pixels });
   },
-  addShapeLayer: (data) => {
-    const state = get();
-    const { doc } = state;
-    const owner = frameOwner(state);
-    if (!owner) return;
-    const shapeData = createShapeData(data);
-    if (!fitsShapeVertexBudget(shapeData, doc.height)) return;
-    const layer = createShapeLayer(doc.width, doc.height, shapeData, 'シェイプ');
-    insertLayer(get, set, 'シェイプレイヤー作成', layer, owner);
-  },
-  addVectorLayer: (data) => {
-    const state = get();
-    const { doc } = state;
-    const owner = frameOwner(state);
-    if (!owner) return;
-    const vectorData = createVectorLayerData(data);
-    const layer = createVectorLayer(doc.width, doc.height, vectorData, 'ベクター');
-    insertLayer(get, set, 'ベクターレイヤー作成', layer, owner);
-  },
-  updateActiveShapeLayer: (patch) => {
-    const { doc } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || !layer.shapeData) return;
-
-    const shapeData = updateShapeData(layer.shapeData, patch);
-    if (!fitsShapeVertexBudget(shapeData, doc.height)) return;
-    const pixels = rasterizeShape(shapeData, doc.width, doc.height);
-    if (shapeOrVectorDataEquals(layer.shapeData, shapeData) && pixelsEqual(layer.pixels, pixels)) return;
-
-    recordLayerEdit(get, set, 'シェイプ編集', layer.id, layer, { shapeData, pixels });
-  },
-  updateActiveVectorLayer: (patch) => {
-    const { doc } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || !layer.vectorData) return;
-
-    const vectorData = updateVectorLayerData(layer.vectorData, patch);
-    const pixels = rasterizeVectorLayer(vectorData, doc.width, doc.height);
-    if (shapeOrVectorDataEquals(layer.vectorData, vectorData) && pixelsEqual(layer.pixels, pixels)) return;
-
-    recordLayerEdit(get, set, 'ベクター編集', layer.id, layer, { vectorData, pixels });
-  },
-  outlineActiveVectorLayer: (opts) => {
-    const { doc } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || !layer.vectorData) return;
-
-    const vectorData = outlineVectorData(layer.vectorData, opts);
-    const pixels = rasterizeVectorLayer(vectorData, doc.width, doc.height);
-    if (shapeOrVectorDataEquals(layer.vectorData, vectorData) && pixelsEqual(layer.pixels, pixels)) return;
-
-    recordLayerEdit(get, set, 'アウトライン化', layer.id, layer, { vectorData, pixels });
-  },
-  transformActiveVectorLayer: (op) => {
-    const { doc } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || !layer.vectorData) return;
-
-    let vectorData: VectorLayerData;
-    let label: string;
-    if (op.kind === 'rotate') {
-      vectorData = rotateVectorData(layer.vectorData, op.angle, op.cx, op.cy);
-      label = 'ベクター回転';
-    } else if (op.kind === 'skew') {
-      vectorData = skewVectorData(layer.vectorData, op.kx, op.ky, op.cx, op.cy);
-      label = 'ベクタースキュー';
-    } else {
-      vectorData = mirrorVectorData(layer.vectorData, op.axis, op.pivot);
-      label = 'ベクター鏡映';
-    }
-    const pixels = rasterizeVectorLayer(vectorData, doc.width, doc.height);
-    if (shapeOrVectorDataEquals(layer.vectorData, vectorData) && pixelsEqual(layer.pixels, pixels)) return;
-
-    recordLayerEdit(get, set, label, layer.id, layer, { vectorData, pixels });
-  },
-  vectorPointsAlong: (spacing, offset) => {
-    const { doc } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.vectorData) return [];
-    const sub = layer.vectorData.subpaths.find((s) => s.stroke) ?? layer.vectorData.subpaths[0];
-    if (!sub) return [];
-    return pointsAlongPath(sub.path, spacing, offset);
-  },
-
   fillSelectionWithPrimary: () => {
     const { doc, primary } = get();
     const layer = activeLayer(doc);
