@@ -2,9 +2,7 @@ import { scheduleSnapshotRelease } from './snapshot-timer';
 import { createToolSlice } from './slices/tool-slice';
 import { createSelectionSlice } from './slices/selection-slice';
 import { createLayerSlice, editableRasterLayer } from './slices/layer-slice';
-import {
-  createAnimationSlice, clampTimelineIndex, snapshotCurrentTimelineFrame,
-} from './slices/animation-slice';
+import { createAnimationSlice } from './slices/animation-slice';
 import { createFilterSlice } from './slices/filter-slice';
 import { createRasterSlice, floodFillRaster, paintLiquifyDab } from './slices/raster-slice';
 import { createEditableLayerSlice } from './slices/editable-layer-slice';
@@ -12,6 +10,7 @@ import { createDocumentSlice } from './slices/document-slice';
 import { createBookSlice } from './slices/book-slice';
 import { createHistorySlice } from './slices/history-slice';
 import type { AppState } from './app-state';
+import { createGeometryHistory } from './geometry-history';
 import { createOwnedFrameEdits } from './owned-frame-edits';
 import { createPageLifecycle, inactiveTimelines, incrementWorkspaceRevision } from './page-lifecycle';
 import {
@@ -24,9 +23,7 @@ export {
   pointsAlongPath, strokeToOutlinePath, outlineVectorData, transformVectorData,
   rotateVectorData, skewVectorData, mirrorVectorData, buildTextLayoutData,
 } from './slices/editable-layer-slice';
-import {
-  cloneLayerSnapshots, validActiveLayerId, pixelsEqual, withLayerPatch,
-} from './layer-snapshots';
+import { pixelsEqual, withLayerPatch } from './layer-snapshots';
 export { buildTweenInsertion, buildGifFrameInputs } from './slices/animation-slice';
 export {
   resolveLutPreset, lutFromCubeText, lutToCubeText, applyLutToBuffer,
@@ -36,17 +33,15 @@ export type {
   FilterOptionMap, FilterName, FilterOptions,
 } from './slices/filter-slice';
 import { create } from 'zustand';
-import { removeFrame as removeTimelineFrame } from '../anim/timeline';
 import type {
   BrushSettings, LayerId, PointerSample, RGBA,
 } from '../types';
 import {
   createDocument, createLayerMask, findLayer, activeLayer,
 } from '../core/document';
-import { HISTORY_CONFLICT, SOURCE_DIMS_DECLINED, History, HistoryPublication, pixelDiffCommand } from '../core/history';
+import { History, pixelDiffCommand } from '../core/history';
 import { paintMaskDab } from '../tools/mask-paint';
 import { blurDab, burnDab, dodgeDab, sharpenDab } from '../engine/effect-brush';
-import { applyResizeEntry, createResizeEntry } from '../core/resize-entry';
 import type { SymmetryConfig } from '../engine/symmetry';
 import type { DynamicsConfig } from '../engine/brush-dynamics';
 import {
@@ -317,85 +312,11 @@ function rasterStrokeCommand(
   };
 }
 
-function changeDocumentDimensions(
-  get: GetAppState,
-  set: SetAppState,
-  label: string,
-  width: number,
-  height: number,
-  dx: number,
-  dy: number,
-): void {
-  const state = get();
-  const owner = frameOwner(state);
-  if (!owner) return;
-  const { pageId, frameId, pageHistory } = owner;
-  let entry = createResizeEntry(state.doc, { width, height }, dx, dy);
-  // Replay can branch from a different space with compatible dimensions.
-  // Remember both ends of each edge so only its inverse restores that space.
-  const spaces = new WeakMap<object, object>();
-
-  const prepare = (undo: boolean) => {
-    const state = get();
-    const { doc, timeline } = state;
-    if (doc.id !== pageId || history !== pageHistory) return HISTORY_CONFLICT;
-    // Liquify samples write their in-progress preview into the layer cache.
-    const liquify = strokeBlocksEdits(state) ? activeLiquifyStroke : null;
-    const source = liquify ? {
-      ...doc,
-      layers: doc.layers.map((layer) => layer.id === liquify.layerId ? { ...layer, pixels: liquify.before } : layer),
-    } : doc;
-    const result = applyResizeEntry(entry, source, timeline, clampTimelineIndex(timeline, timeline.currentIndex), undo);
-    if (!result || result === SOURCE_DIMS_DECLINED) return result ?? HISTORY_CONFLICT;
-    // The live document has independently mutable pixel/mask buffers.
-    const changed = {
-      doc: { ...result.doc, layers: cloneLayerSnapshots(result.doc.layers) },
-      timeline: result.timeline,
-      rev: state.rev + 1,
-    };
-    const sourceSpace = pageHistory.space;
-    const existingTarget = spaces.get(sourceSpace);
-    const targetSpace = existingTarget ?? {};
-    const publication = prepareHistoryPublication(set, pageHistory, changed, {
-      space: targetSpace,
-      commit: () => { entry = result.entry; },
-    });
-    if (existingTarget) return publication;
-
-    return new HistoryPublication(() => {
-      // Register both directions before the store can publish the new space.
-      // A failed write leaves neither direction available to a later retry.
-      try {
-        spaces.set(sourceSpace, targetSpace).set(targetSpace, sourceSpace);
-        publication.publish();
-      } finally {
-        if (!publication.wasPublished()) {
-          spaces.delete(sourceSpace);
-          spaces.delete(targetSpace);
-        }
-      }
-    }, publication.wasPublished);
-  };
-
-  const publication = prepare(false);
-  if (typeof publication !== 'object') return;
-  pageHistory.push({
-    label,
-    ownerFrame: frameId,
-    pageWide: true,
-    forgetFrame: (frameId) => {
-      entry.outsideFrom.frames.delete(frameId);
-      entry.outsideTo.frames.delete(frameId);
-    },
-    undo: () => prepare(true),
-    redo: () => prepare(false),
-  }, publication);
-}
-
 const initialDocument = createDocument();
 
 const createAppState = (
   set: SetAppState, get: GetAppState, pageLifecycle: ReturnType<typeof createPageLifecycle>,
+  { changeDocumentDimensions, removeAnimFrame }: ReturnType<typeof createGeometryHistory>,
 ): AppState => ({
   ...createToolSlice(set, get),
   ...createSelectionSlice(set, get),
@@ -416,8 +337,7 @@ const createAppState = (
   ...createRasterSlice(set, get, { pixelsEqual, withLayerPatch }),
   ...createDocumentSlice(get, {
     initialDocument,
-    changeDocumentDimensions: (label, width, height, dx, dy) =>
-      changeDocumentDimensions(get, set, label, width, height, dx, dy),
+    changeDocumentDimensions,
   }),
   ...createBookSlice(set, get, {
     initialDocument,
@@ -439,31 +359,7 @@ const createAppState = (
   loadRepairs: [],
 
   ...pageLifecycle.actions,
-  removeAnimFrame: (index) => {
-    const state = get();
-    const { doc, timeline } = state;
-    const removingCurrentFrame = index === timeline.currentIndex;
-    if (
-      (!removingCurrentFrame && strokeBlocksEdits(state)) || timeline.frames.length <= 1
-      || !Number.isInteger(index) || index < 0 || index >= timeline.frames.length
-    ) return;
-    const removedFrameId = timeline.frames[index].id;
-    const savedTimeline = removingCurrentFrame ? timeline : snapshotCurrentTimelineFrame(timeline, doc);
-    const nextTimeline = removeTimelineFrame(savedTimeline, index);
-    const activeFrame = nextTimeline.frames[nextTimeline.currentIndex];
-    const layers = cloneLayerSnapshots(activeFrame.layers);
-    const publication = prepareHistoryPublication(set, history, {
-      doc: {
-        ...doc,
-        layers,
-        activeLayerId: validActiveLayerId(layers, doc.activeLayerId),
-      },
-      timeline: nextTimeline,
-      rev: state.rev + 1,
-      historyNotice: state.historyNotice?.frameId === removedFrameId ? null : state.historyNotice,
-    });
-    history.retireFrame(removedFrameId, publication, activeFrame.id);
-  },
+  removeAnimFrame,
   beginStroke: (s) => {
     const state = get();
     const { doc, brush, tool, primary, maskEditMode, symmetry, dynamics } = state;
@@ -673,5 +569,9 @@ export const useStore = create<AppState>((baseSet, get, api) => {
       activeStroke = activeLiquifyStroke = null;
     },
   });
-  return createAppState(set, getCommittedState, pageLifecycle);
+  const geometryHistory = createGeometryHistory(
+    getCommittedState, set, frameOwner, strokeBlocksEdits, prepareHistoryPublication,
+    () => history, () => activeLiquifyStroke,
+  );
+  return createAppState(set, getCommittedState, pageLifecycle, geometryHistory);
 });
