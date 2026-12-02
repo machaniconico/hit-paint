@@ -20,10 +20,10 @@ import type {
 import type { TextLayerData } from '../text/text-layer';
 import { DEFAULT_BRUSH, IDENTITY_VIEWPORT } from '../types';
 import {
-  createAdjustmentLayer, createDocument, createRasterLayer, createLayerMask, createGroupLayer, createTextLayer,
-  createShapeLayer, createVectorLayer,
+  createAdjustmentLayer, createDocument, createRasterLayer, createLayerMask, createGroupLayer,
   findLayer, activeLayer, layerIndex, uid,
 } from '../core/document';
+import { createTextLayer, createShapeLayer, createVectorLayer } from '../domain/layer-factories';
 import { addToGroup, removeFromGroup } from '../core/group-ops';
 import { HISTORY_CONFLICT, SOURCE_DIMS_DECLINED, History, HistoryPublication, pixelDiffCommand, type Command, type HistoryDecline } from '../core/history';
 import { BLACK, WHITE } from '../color/color';

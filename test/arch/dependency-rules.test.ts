@@ -12,13 +12,10 @@ const SRC = path.join(ROOT, 'src');
 const STYLESHEET = /\.(?:css|less|s[ac]ss|styl(?:us)?|pcss|postcss|sss)$/;
 const JS_OR_TS = /\.[cm]?[jt]sx?$/;
 
-// Direct dependencies follow the blueprint. The legacy pure helpers used by
-// core are represented below it until they move into their target modules.
+// Direct dependencies follow the blueprint.
 const DEPENDENCIES = {
   types: [],
-  foundation: ['types'],
-  raster: ['foundation'],
-  core: ['raster', 'types'],
+  core: ['types'],
   domain: ['core'],
   render: ['core'],
   io: ['domain', 'core'],
@@ -32,14 +29,14 @@ type SourceLayer = Layer | 'entry';
 
 const TOP_LEVEL_LAYER: Record<string, SourceLayer> = {
   types: 'types',
-  anim: 'foundation',
-  color: 'foundation',
-  tools: 'foundation',
-  vector: 'foundation',
+  anim: 'domain',
+  color: 'domain',
+  tools: 'domain',
+  vector: 'domain',
   domain: 'domain',
   // Domain-level filter routines consumed by state and io; core kernels live in core.
   filters: 'domain',
-  text: 'raster',
+  text: 'domain',
   core: 'core',
   render: 'render',
   io: 'io',

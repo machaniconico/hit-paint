@@ -7,8 +7,8 @@ import {
   createDocument,
   createGroupLayer,
   createRasterLayer,
-  createTextLayer,
 } from '../src/core/document';
+import { createTextLayer } from '../src/domain/layer-factories';
 import { exportCLIP, importCLIP } from '../src/io/clip';
 import { createTextLayerData } from '../src/text/text-layer';
 

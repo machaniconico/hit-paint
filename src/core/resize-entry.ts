@@ -1,5 +1,5 @@
 import type { Layer, LayerId, PaintDocument, PathPoint, Selection, Timeline } from '../types';
-import { fitsShapeVertexBudget } from '../vector/shape';
+import { fitsShapeVertexBudget } from './shape-budget';
 import { copyMappedBuffer, mappedOverlap, type CropRect } from './doc-ops';
 import { SOURCE_DIMS_DECLINED } from './history';
 
