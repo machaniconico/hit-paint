@@ -1,4 +1,9 @@
-import { defineConfig, transformWithEsbuild, type Plugin } from 'vite';
+import {
+  defineConfig,
+  transformWithEsbuild,
+  type Plugin,
+  type PluginOption,
+} from 'vite';
 import { minify } from 'terser';
 import react from '@vitejs/plugin-react';
 
@@ -10,7 +15,7 @@ const browserTargets = ['es2020', 'edge88', 'firefox78', 'chrome87', 'safari14']
 const blockCommentRE = /\/\*[\s\S]*?\*\//g;
 const legalNoticeRE = /@license|@preserve|^\/\*!/;
 
-function lowerProductionChunks(): Plugin {
+function lowerProductionChunks(expectedPlugins: () => readonly PluginOption[]): Plugin {
   let injectedTarget = false;
   let active = false;
 
@@ -33,9 +38,25 @@ function lowerProductionChunks(): Plugin {
         return;
       }
       injectedTarget = true;
+      const expected = expectedPlugins();
+      const plugins = userConfig.plugins ?? [];
+      const stockPlugins =
+        plugins.length === expected.length &&
+        plugins.every((plugin, index) => plugin === expected[index]);
       return {
         build: {
           target: 'es2022' as const,
+          ...(stockPlugins &&
+          build.modulePreload === undefined &&
+          build.polyfillModulePreload === undefined &&
+          build.rollupOptions?.input === undefined &&
+          build.rollupOptions?.plugins === undefined
+            ? {
+                // Keep Vite's native modulepreload/rel=preload emission, but
+                // omit the startup MutationObserver/fetch polyfill.
+                modulePreload: { polyfill: false },
+              }
+            : {}),
           ...(build.cssTarget === undefined ? { cssTarget: browserTargets } : {}),
         },
       };
@@ -96,8 +117,11 @@ function lowerProductionChunks(): Plugin {
 // sql.js ships a wasm file that must be served; we copy it to /public during build.
 export default defineConfig(({ command }) => {
   const production = command === 'build';
+  const plugins: PluginOption[] = [];
+  const optimizer = lowerProductionChunks(() => plugins);
+  plugins.push(react(production ? { jsxRuntime: 'classic' } : {}), optimizer);
   return {
-    plugins: [react(production ? { jsxRuntime: 'classic' } : {}), lowerProductionChunks()],
+    plugins,
     ...(production
       ? {
           esbuild: {
