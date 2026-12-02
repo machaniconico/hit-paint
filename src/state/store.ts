@@ -10,6 +10,7 @@ import { createRasterSlice } from './slices/raster-slice';
 import { createEditableLayerSlice } from './slices/editable-layer-slice';
 import { createDocumentSlice } from './slices/document-slice';
 import { createBookSlice, withBookPage } from './slices/book-slice';
+import { createHistorySlice } from './slices/history-slice';
 import type { AppState, LayerEditDataSnapshot } from './app-state';
 import { selectionChanged, structureChanged } from './revision-counters';
 export type { AppState } from './app-state';
@@ -896,15 +897,18 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
     switchActivePage: (state, doc, project, preserveTimelines) =>
       switchActivePage(set, state, doc, project, preserveTimelines),
   }),
+  ...createHistorySlice(set, get, {
+    focusedFrameId,
+    strokeBlocksEdits,
+    getHistory: () => history,
+    recordLayerEdit: (label, layerId, before) => recordLayerEdit(get, set, label, layerId, before),
+  }),
   pageSession: 0,
   rev: 0,
   previewRev: 0,
   selectionRev: 0,
   structureRev: 0,
   isStroking: false,
-  canUndo: false,
-  canRedo: false,
-  historyNotice: null,
   penPath: null,
   loadRepairs: [],
 
@@ -1234,24 +1238,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
       },
     });
   },
-  undo: () => {
-    const state = get();
-    const frameId = focusedFrameId(state.timeline);
-    if (!strokeBlocksEdits(state) && frameId !== undefined) {
-      const result = history.undo(frameId);
-      if (typeof result === 'string') return result;
-    }
-  },
-  redo: () => {
-    if (!strokeBlocksEdits(get())) {
-      const result = history.redo();
-      if (typeof result === 'string') return result;
-    }
-  },
-  commitEdit: (label, layerId, before, beforeTextData, beforeData) => {
-    recordLayerEdit(get, set, label, layerId, { ...beforeData, pixels: before, textData: beforeTextData });
-  },
-  bump: () => set({ rev: get().rev + 1 }),
 });
 
 export const useStore = create<AppState>((baseSet, get, api) => {

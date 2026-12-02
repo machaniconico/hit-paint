@@ -7,11 +7,10 @@ import type { RasterSlice } from './slices/raster-slice';
 import type { EditableLayerSlice } from './slices/editable-layer-slice';
 import type { DocumentSlice } from './slices/document-slice';
 import type { BookSlice } from './slices/book-slice';
+import type { HistorySlice } from './slices/history-slice';
 import type {
   Layer, LayerId, PaintDocument, PointerSample, RGBA,
 } from '../types';
-import type { TextLayerData } from '../text/text-layer';
-import type { HistoryDecline } from '../core/history';
 import type { ShapeData } from '../vector/shape';
 import type { VectorLayerData } from '../vector/vector-layer';
 import type { VectorPath } from '../vector/path';
@@ -24,7 +23,7 @@ export interface LayerEditDataSnapshot {
   vectorData?: VectorLayerData;
 }
 
-export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, LayerSlice, FilterSlice, RasterSlice, EditableLayerSlice, DocumentSlice, BookSlice {
+export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, LayerSlice, FilterSlice, RasterSlice, EditableLayerSlice, DocumentSlice, BookSlice, HistorySlice<LayerEditDataSnapshot> {
   pageSession: number;
   /** bump to force canvas redraw after in-place pixel mutation */
   rev: number;
@@ -37,8 +36,6 @@ export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, Lay
   selectionRev: number;
   structureRev: number;
   isStroking: boolean;
-  canUndo: boolean;
-  canRedo: boolean;
   penPath: VectorPath | null;
 
   // document lifecycle
@@ -65,18 +62,4 @@ export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, Lay
   removeLayer: (id: LayerId) => void;
   setLayerProps: (id: LayerId, patch: Partial<Layer>) => void;
   removeLayerMask: (id: LayerId) => void;
-
-  // history
-  historyNotice: { pageId: string; frameId: string } | null;
-  undo: () => void | HistoryDecline;
-  redo: () => void | HistoryDecline;
-  /** record an externally-applied edit (tools/io) for undo */
-  commitEdit: (
-    label: string,
-    layerId: LayerId,
-    before: Uint8ClampedArray,
-    beforeTextData?: TextLayerData,
-    beforeData?: LayerEditDataSnapshot,
-  ) => void;
-  bump: () => void;
 }
