@@ -9,6 +9,8 @@ import {
 import { createFilterSlice, type FilterSlice } from './slices/filter-slice';
 import { createRasterSlice, type RasterSlice } from './slices/raster-slice';
 import { createEditableLayerSlice, type EditableLayerSlice } from './slices/editable-layer-slice';
+import { createDocumentSlice, type DocumentSlice } from './slices/document-slice';
+import { createBookSlice, type BookSlice } from './slices/book-slice';
 export {
   pointsAlongPath, strokeToOutlinePath, outlineVectorData, transformVectorData,
   rotateVectorData, skewVectorData, mirrorVectorData,
@@ -36,7 +38,7 @@ import type {
 import type { TextLayerData } from '../text/text-layer';
 import {
   createDocument, createRasterLayer, createLayerMask,
-  findLayer, activeLayer, layerIndex, uid,
+  findLayer, activeLayer, layerIndex,
 } from '../core/document';
 import { HISTORY_CONFLICT, SOURCE_DIMS_DECLINED, History, HistoryPublication, pixelDiffCommand, type Command, type HistoryDecline } from '../core/history';
 import { floodFill, fillRegion } from '../tools/fill';
@@ -47,7 +49,6 @@ import type { ResizeCanvasOptions } from '../core/doc-ops';
 import { applyResizeEntry, createResizeEntry } from '../core/resize-entry';
 import type { Selection } from '../types';
 import { blendBuffer } from '../core/compositor';
-import { documentToSvg } from '../io/svg';
 import { renderText } from '../text';
 import { rasterizeTextLayer, updateTextLayerData } from '../text/text-layer';
 import type { ShapeData } from '../vector/shape';
@@ -55,8 +56,8 @@ import type { VectorLayerData } from '../vector/vector-layer';
 import type { SymmetryConfig } from '../engine/symmetry';
 import type { DynamicsConfig } from '../engine/brush-dynamics';
 import type { VectorPath } from '../vector/path';
-import { serializeProject, deserializeProject, type ShapeSideRepair } from '../io/project';
-import { createPaintBook, deserializePaintBook, isValidPageSize, serializePaintBook } from '../io/book';
+import { deserializeProject, type ShapeSideRepair } from '../io/project';
+import { createPaintBook, deserializePaintBook, isValidPageSize } from '../io/book';
 import {
   StoreStrokeEngine as StoreStrokeEngineBase,
   type StrokePreview,
@@ -771,9 +772,7 @@ function selectionBounds(selection: Selection): { x: number; y: number; w: numbe
   return { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 };
 }
 
-export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, LayerSlice, FilterSlice, RasterSlice, EditableLayerSlice {
-  doc: PaintDocument;
-  project: PaintBook;
+export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, LayerSlice, FilterSlice, RasterSlice, EditableLayerSlice, DocumentSlice, BookSlice {
   pageSession: number;
   /** bump to force canvas redraw after in-place pixel mutation */
   rev: number;
@@ -790,19 +789,12 @@ export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, Lay
 
   // document lifecycle
   loadRepairs: readonly ShapeSideRepair[];
-  newDocument: (w?: number, h?: number, name?: string) => void;
   loadDocument: (doc: PaintDocument) => void;
   loadDocumentAsync: (pending: Promise<PaintDocument | null>) => Promise<boolean>;
-  saveProjectJson: () => string;
   loadProjectJson: (json: string) => void;
-  saveBookJson: () => string;
   loadBookJson: (json: string) => void;
   loadBookJsonAsync: (pending: Promise<string>) => Promise<boolean>;
-  addPage: (options?: { width?: number; height?: number; name?: string }) => string;
-  selectPage: (pageId: string) => boolean;
-  movePage: (fromIndex: number, toIndex: number) => boolean;
   removePage: (pageId: string) => boolean;
-  exportSvg: () => string;
   removeAnimFrame: (index: number) => void;
 
   // painting
@@ -1062,8 +1054,12 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
   }),
   ...createFilterSlice(set, get, { editableRasterLayer, withLayerPatch, pixelsEqual }),
   ...createRasterSlice(set, get, { pixelsEqual, withLayerPatch }),
-  doc: initialDocument,
-  project: createPaintBook(initialDocument),
+  ...createDocumentSlice(get, { initialDocument }),
+  ...createBookSlice(set, get, {
+    initialDocument,
+    switchActivePage: (state, doc, project, preserveTimelines) =>
+      switchActivePage(set, state, doc, project, preserveTimelines),
+  }),
   pageSession: 0,
   rev: 0,
   previewRev: 0,
@@ -1074,23 +1070,18 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
   penPath: null,
   loadRepairs: [],
 
-  newDocument: (w = 1280, h = 720, name = '無題') => {
-    get().loadDocument(createDocument(w, h, name));
-  },
   loadDocument: (doc) => {
     const state = get();
     doc = committedMaskDocument(doc);
     switchActivePage(set, state, doc, createPaintBook(doc), false, []);
   },
   loadDocumentAsync: (pending) => applyLatestLoad(pending, get().loadDocument),
-  saveProjectJson: () => serializeProject(get().doc),
   loadProjectJson: (json) => {
     loadRequest += 1;
     const loadRepairs: ShapeSideRepair[] = [];
     const doc = deserializeProject(json, (repair) => loadRepairs.push(repair));
     switchActivePage(set, get(), doc, createPaintBook(doc), false, loadRepairs);
   },
-  saveBookJson: () => serializePaintBook(get().project),
   loadBookJson: (json) => {
     loadRequest += 1;
     const loadRepairs: ShapeSideRepair[] = [];
@@ -1100,41 +1091,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
     switchActivePage(set, get(), doc, project, false, loadRepairs);
   },
   loadBookJsonAsync: (pending) => applyLatestLoad(pending, get().loadBookJson),
-  addPage: (options) => {
-    const state = get();
-    const { project } = state;
-    const {
-      width = state.doc.width,
-      height = state.doc.height,
-      name = '無題',
-    } = options ?? {};
-    if (!isValidPageSize(width, height)) throw new Error('Invalid page dimensions');
-    const doc = createDocument(width, height, name, state.doc.dpi);
-    while (project.pages.some((page) => page.id === doc.id)) doc.id = uid('doc');
-    const nextProject = { ...project, pages: [...project.pages, doc], activePageId: doc.id };
-    switchActivePage(set, state, doc, nextProject, true);
-    return doc.id;
-  },
-  selectPage: (pageId) => {
-    const state = get();
-    const { project } = state;
-    const doc = project.pages.find((page) => page.id === pageId);
-    if (!doc) return false;
-    if (pageId !== project.activePageId) {
-      switchActivePage(set, state, doc, { ...project, activePageId: pageId }, true);
-    }
-    return true;
-  },
-  movePage: (fromIndex, toIndex) => {
-    const { project } = get();
-    const isIndex = (index: number) => Number.isInteger(index) && index >= 0 && index < project.pages.length;
-    if (!isIndex(fromIndex) || !isIndex(toIndex) || fromIndex === toIndex) return false;
-    const pages = [...project.pages];
-    const [page] = pages.splice(fromIndex, 1);
-    pages.splice(toIndex, 0, page);
-    set({ project: { ...project, pages } });
-    return true;
-  },
   removePage: (pageId) => {
     const state = get();
     const { project } = state;
@@ -1150,7 +1106,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
     }
     return true;
   },
-  exportSvg: () => documentToSvg(get().doc),
   removeAnimFrame: (index) => {
     const state = get();
     const { doc, timeline } = state;
