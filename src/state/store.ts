@@ -1,23 +1,24 @@
 import { scheduleSnapshotRelease } from './snapshot-timer';
-import { createToolSlice, defaultSymmetry, type ToolSlice } from './slices/tool-slice';
-import { createSelectionSlice, selectionBounds, type SelectionSlice } from './slices/selection-slice';
-import { createLayerSlice, editableRasterLayer, type LayerSlice } from './slices/layer-slice';
+import { createToolSlice, defaultSymmetry } from './slices/tool-slice';
+import { createSelectionSlice, selectionBounds } from './slices/selection-slice';
+import { createLayerSlice, editableRasterLayer } from './slices/layer-slice';
 import {
   createAnimationSlice, timelineFromLayers, clampTimelineIndex, snapshotCurrentTimelineFrame,
-  type AnimationSlice,
 } from './slices/animation-slice';
-import { createFilterSlice, type FilterSlice } from './slices/filter-slice';
-import { createRasterSlice, type RasterSlice } from './slices/raster-slice';
-import { createEditableLayerSlice, type EditableLayerSlice } from './slices/editable-layer-slice';
-import { createDocumentSlice, type DocumentSlice } from './slices/document-slice';
-import { createBookSlice, type BookSlice } from './slices/book-slice';
+import { createFilterSlice } from './slices/filter-slice';
+import { createRasterSlice } from './slices/raster-slice';
+import { createEditableLayerSlice } from './slices/editable-layer-slice';
+import { createDocumentSlice } from './slices/document-slice';
+import { createBookSlice, withBookPage } from './slices/book-slice';
+import type { AppState, LayerEditDataSnapshot } from './app-state';
+export type { AppState } from './app-state';
 export {
   pointsAlongPath, strokeToOutlinePath, outlineVectorData, transformVectorData,
   rotateVectorData, skewVectorData, mirrorVectorData, buildTextLayoutData,
 } from './slices/editable-layer-slice';
 import {
   cloneLayerSnapshot, cloneLayerSnapshots, cloneTextLayerData, cloneShapeData,
-  cloneVectorLayerData, validActiveLayerId,
+  cloneVectorLayerData, validActiveLayerId, pixelsEqual, layerContentEquals, withLayerPatch,
 } from './layer-snapshots';
 export { buildTweenInsertion, buildGifFrameInputs } from './slices/animation-slice';
 export {
@@ -40,19 +41,15 @@ import {
   createDocument, createRasterLayer, createLayerMask,
   findLayer, activeLayer, layerIndex,
 } from '../core/document';
-import { HISTORY_CONFLICT, SOURCE_DIMS_DECLINED, History, HistoryPublication, pixelDiffCommand, type Command, type HistoryDecline } from '../core/history';
+import { HISTORY_CONFLICT, SOURCE_DIMS_DECLINED, History, HistoryPublication, pixelDiffCommand, type Command } from '../core/history';
 import { floodFill } from '../tools/fill';
 import { bloatDab, pinchDab, pushDab } from '../tools/liquify';
 import { paintMaskDab } from '../tools/mask-paint';
 import { blurDab, burnDab, dodgeDab, sharpenDab } from '../engine/effect-brush';
-import type { ResizeCanvasOptions } from '../core/doc-ops';
 import { applyResizeEntry, createResizeEntry } from '../core/resize-entry';
 import { blendBuffer } from '../core/compositor';
-import type { ShapeData } from '../vector/shape';
-import type { VectorLayerData } from '../vector/vector-layer';
 import type { SymmetryConfig } from '../engine/symmetry';
 import type { DynamicsConfig } from '../engine/brush-dynamics';
-import type { VectorPath } from '../vector/path';
 import { deserializeProject, type ShapeSideRepair } from '../io/project';
 import { createPaintBook, deserializePaintBook, isValidPageSize } from '../io/book';
 import {
@@ -177,22 +174,6 @@ function captureStrokeSnapshot(pixels: Uint8ClampedArray): Uint8ClampedArray {
     return parked;
   }
   return pixels.slice();
-}
-
-function pixelsEqual(a: Uint8ClampedArray | undefined, b: Uint8ClampedArray | undefined): boolean {
-  if (a === undefined || b === undefined) return a === b;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
-interface LayerEditDataSnapshot {
-  /** Source geometry for callers that hold a pixel snapshot across updates. */
-  sourceDims?: { width: number; height: number };
-  shapeData?: ShapeData;
-  vectorData?: VectorLayerData;
 }
 
 interface FrameOwner {
@@ -396,28 +377,6 @@ function prepareOwnedFrame(
     }
   }
   return prepareHistoryPublication(set, owner.pageHistory, patch, change?.stage);
-}
-
-function metadataEquals(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
-  if (Array.isArray(a) || Array.isArray(b)) {
-    return Array.isArray(a) && Array.isArray(b) && a.length === b.length
-      && a.every((value, index) => metadataEquals(value, b[index]));
-  }
-  const first = a as Record<string, unknown>;
-  const second = b as Record<string, unknown>;
-  const firstKeys = Object.keys(first).filter((key) => first[key] !== undefined);
-  const secondKeys = Object.keys(second).filter((key) => second[key] !== undefined);
-  return firstKeys.length === secondKeys.length && firstKeys.every((key) =>
-    Object.prototype.hasOwnProperty.call(second, key) && metadataEquals(first[key], second[key]),
-  );
-}
-
-function layerContentEquals(a: Layer, b: Layer): boolean {
-  const { pixels: pixelsA, mask: maskA, ...metadataA } = a;
-  const { pixels: pixelsB, mask: maskB, ...metadataB } = b;
-  return pixelsEqual(pixelsA, pixelsB) && pixelsEqual(maskA, maskB) && metadataEquals(metadataA, metadataB);
 }
 
 function saveRemovedLayer(removed: Layer, save: (snapshot: Layer) => void): () => void {
@@ -710,65 +669,6 @@ function changeDocumentDimensions(
   }, publication);
 }
 
-export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, LayerSlice, FilterSlice, RasterSlice, EditableLayerSlice, DocumentSlice, BookSlice {
-  pageSession: number;
-  /** bump to force canvas redraw after in-place pixel mutation */
-  rev: number;
-  /**
-   * プレビュー専用の更新カウンタ。ライブストロークの coverage 更新のように
-   * committed なレイヤー画素を変えない変更だけを通知する。Canvas はこれを購読して
-   * オーバーレイだけを再描画し、committed な合成(compositeAuto)は再実行しない。
-   */
-  previewRev: number;
-  isStroking: boolean;
-  canUndo: boolean;
-  canRedo: boolean;
-  penPath: VectorPath | null;
-
-  // document lifecycle
-  loadRepairs: readonly ShapeSideRepair[];
-  loadDocument: (doc: PaintDocument) => void;
-  loadDocumentAsync: (pending: Promise<PaintDocument | null>) => Promise<boolean>;
-  loadProjectJson: (json: string) => void;
-  loadBookJson: (json: string) => void;
-  loadBookJsonAsync: (pending: Promise<string>) => Promise<boolean>;
-  removePage: (pageId: string) => boolean;
-  removeAnimFrame: (index: number) => void;
-
-  // painting
-  beginStroke: (s: PointerSample) => void;
-  extendStroke: (s: PointerSample) => void | 'ignored:staleGesture';
-  endStroke: () => void | 'ignored:staleGesture';
-  paintActiveLayerMaskDab: (x: number, y: number) => void;
-  liquifyDab: (x: number, y: number, dx?: number, dy?: number) => void;
-  floodFillAt: (x: number, y: number) => void;
-  effectBrushDab: (kind: 'blur' | 'sharpen' | 'dodge' | 'burn', x: number, y: number) => void;
-
-  // layers
-  addLayer: () => void;
-  removeLayer: (id: LayerId) => void;
-  setLayerProps: (id: LayerId, patch: Partial<Layer>) => void;
-  cropToSelection: () => void;
-  resizeCanvasTo: (w: number, h: number, anchor?: ResizeCanvasOptions['anchor']) => void;
-  mergeDown: (id: LayerId) => void;
-  addLayerMask: (id: LayerId) => void;
-  removeLayerMask: (id: LayerId) => void;
-
-  // history
-  historyNotice: { pageId: string; frameId: string } | null;
-  undo: () => void | HistoryDecline;
-  redo: () => void | HistoryDecline;
-  /** record an externally-applied edit (tools/io) for undo */
-  commitEdit: (
-    label: string,
-    layerId: LayerId,
-    before: Uint8ClampedArray,
-    beforeTextData?: TextLayerData,
-    beforeData?: LayerEditDataSnapshot,
-  ) => void;
-  bump: () => void;
-}
-
 const initialDocument = createDocument();
 let loadRequest = 0;
 let workspaceRevision = 0;
@@ -843,14 +743,6 @@ async function applyLatestLoad<T>(pending: Promise<T | null>, apply: (value: T) 
 // Keep the legacy document field and the active book page in sync in one
 // update, including changes made through the public Zustand setter.
 const WORKSPACE_REVISION_KEYS = ['rev', 'previewRev', 'isStroking', 'timeline', 'penPath'] as const;
-
-function withLayerPatch(doc: PaintDocument, layer: Layer | undefined, patch: Partial<Layer>): PaintDocument {
-  return { ...doc, layers: doc.layers.map((item) => item === layer ? { ...item, ...patch } : item) };
-}
-
-function withBookPage(project: PaintBook, previous: PaintDocument, doc: PaintDocument): PaintBook {
-  return { ...project, pages: project.pages.map((page) => page === previous ? doc : page) };
-}
 
 // Frame IDs survive page round trips; an inactive page keeps its focused frame.
 function maskOwner(state: AppState, doc: PaintDocument, layerId: LayerId): string {

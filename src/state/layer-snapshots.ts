@@ -1,4 +1,4 @@
-import type { Layer, LayerId } from '../types';
+import type { Layer, LayerId, PaintDocument } from '../types';
 import type { TextLayerData } from '../text/text-layer';
 import type { ShapeData } from '../vector/shape';
 import { createVectorLayerData, type VectorLayerData } from '../vector/vector-layer';
@@ -55,4 +55,39 @@ export function cloneLayerSnapshots(layers: Layer[]): Layer[] {
 export function validActiveLayerId(layers: Layer[], preferred: LayerId | null): LayerId | null {
   if (preferred && layers.some((layer) => layer.id === preferred)) return preferred;
   return layers[layers.length - 1]?.id ?? null;
+}
+
+export function pixelsEqual(a: Uint8ClampedArray | undefined, b: Uint8ClampedArray | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function metadataEquals(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length
+      && a.every((value, index) => metadataEquals(value, b[index]));
+  }
+  const first = a as Record<string, unknown>;
+  const second = b as Record<string, unknown>;
+  const firstKeys = Object.keys(first).filter((key) => first[key] !== undefined);
+  const secondKeys = Object.keys(second).filter((key) => second[key] !== undefined);
+  return firstKeys.length === secondKeys.length && firstKeys.every((key) =>
+    Object.prototype.hasOwnProperty.call(second, key) && metadataEquals(first[key], second[key]),
+  );
+}
+
+export function layerContentEquals(a: Layer, b: Layer): boolean {
+  const { pixels: pixelsA, mask: maskA, ...metadataA } = a;
+  const { pixels: pixelsB, mask: maskB, ...metadataB } = b;
+  return pixelsEqual(pixelsA, pixelsB) && pixelsEqual(maskA, maskB) && metadataEquals(metadataA, metadataB);
+}
+
+export function withLayerPatch(doc: PaintDocument, layer: Layer | undefined, patch: Partial<Layer>): PaintDocument {
+  return { ...doc, layers: doc.layers.map((item) => item === layer ? { ...item, ...patch } : item) };
 }

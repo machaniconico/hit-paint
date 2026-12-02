@@ -71,3 +71,7 @@ export const createBookSlice = <State extends BookState>(
     return true;
   },
 });
+
+export function withBookPage(project: PaintBook, previous: PaintDocument, doc: PaintDocument): PaintBook {
+  return { ...project, pages: project.pages.map((page) => page === previous ? doc : page) };
+}
