@@ -1,7 +1,7 @@
+import { boxBlurRgb } from './box-blur-rgb';
 import {
   alphaMaskCoverage as maskCoverage,
   blendChannel,
-  clampCoord,
   luma,
   rgbIndex,
   rgbaIndex,
@@ -12,56 +12,6 @@ export interface BloomOptions {
   radius: number;
   intensity: number;
   mask?: Uint8ClampedArray | null;
-}
-
-function boxBlurRgb(source: Float64Array, width: number, height: number, radius: number): Float64Array {
-  const span = radius * 2 + 1;
-  const horizontal = new Float64Array(width * height * 3);
-  const blurred = new Float64Array(width * height * 3);
-
-  for (let y = 0; y < height; y++) {
-    for (let channel = 0; channel < 3; channel++) {
-      let sum = source[rgbIndex(0, y, width) + channel] * (radius + 1);
-
-      for (let offset = 1; offset <= radius; offset++) {
-        const sx = clampCoord(offset, width - 1);
-        sum += source[rgbIndex(sx, y, width) + channel];
-      }
-
-      for (let x = 0; x < width; x++) {
-        horizontal[rgbIndex(x, y, width) + channel] = sum / span;
-
-        if (x < width - 1) {
-          const removeX = clampCoord(x - radius, width - 1);
-          const addX = clampCoord(x + radius + 1, width - 1);
-          sum += source[rgbIndex(addX, y, width) + channel] - source[rgbIndex(removeX, y, width) + channel];
-        }
-      }
-    }
-  }
-
-  for (let x = 0; x < width; x++) {
-    for (let channel = 0; channel < 3; channel++) {
-      let sum = horizontal[rgbIndex(x, 0, width) + channel] * (radius + 1);
-
-      for (let offset = 1; offset <= radius; offset++) {
-        const sy = clampCoord(offset, height - 1);
-        sum += horizontal[rgbIndex(x, sy, width) + channel];
-      }
-
-      for (let y = 0; y < height; y++) {
-        blurred[rgbIndex(x, y, width) + channel] = sum / span;
-
-        if (y < height - 1) {
-          const removeY = clampCoord(y - radius, height - 1);
-          const addY = clampCoord(y + radius + 1, height - 1);
-          sum += horizontal[rgbIndex(x, addY, width) + channel] - horizontal[rgbIndex(x, removeY, width) + channel];
-        }
-      }
-    }
-  }
-
-  return blurred;
 }
 
 export function bloom(px: Uint8ClampedArray, w: number, h: number, opts: BloomOptions): void {
@@ -95,7 +45,7 @@ export function bloom(px: Uint8ClampedArray, w: number, h: number, opts: BloomOp
     }
   }
 
-  const blurred = boxBlurRgb(glow, w, h, radius);
+  const blurred = boxBlurRgb(glow, w, h, radius, 3);
 
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {

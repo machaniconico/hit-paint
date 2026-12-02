@@ -1,3 +1,4 @@
+import { normalizedGaussianKernel } from './gaussian-kernel';
 import {
   blendFiniteChannel as blendChannel,
   clampCoord,
@@ -17,16 +18,7 @@ function gaussianKernel(radius: number, sigma: number | undefined): number[] {
 
   const defaultSigma = Math.max(radius / 3, 0.1);
   const resolvedSigma = sigma && Number.isFinite(sigma) && sigma > 0 ? sigma : defaultSigma;
-  const kernel: number[] = [];
-  let sum = 0;
-
-  for (let offset = -integerRadius; offset <= integerRadius; offset++) {
-    const weight = Math.exp(-(offset * offset) / (2 * resolvedSigma * resolvedSigma));
-    kernel.push(weight);
-    sum += weight;
-  }
-
-  return kernel.map((weight) => weight / sum);
+  return normalizedGaussianKernel(integerRadius, resolvedSigma);
 }
 
 export function gaussianBlur(
