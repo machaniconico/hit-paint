@@ -37,8 +37,8 @@ const TOP_LEVEL_LAYER: Record<string, SourceLayer> = {
   tools: 'foundation',
   vector: 'foundation',
   domain: 'domain',
-  // Existing pure raster routines are shared with the core compositor/document.
-  filters: 'raster',
+  // Domain-level filter routines consumed by state and io; core kernels live in core.
+  filters: 'domain',
   text: 'raster',
   core: 'core',
   render: 'render',

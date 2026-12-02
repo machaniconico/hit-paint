@@ -4,7 +4,7 @@ import {
   adjustLevels,
   grayscale,
   invertColors,
-} from '../filters';
+} from './adjustments';
 import type { AdjustmentSpec, BlendMode, Layer, LayerId, PaintDocument, PixelFrame } from '../types';
 
 /** Per-channel blend function on normalized 0..1 backdrop(b) and source(s). */
