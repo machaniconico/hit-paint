@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   defineConfig,
   transformWithEsbuild,
@@ -15,9 +16,80 @@ const browserTargets = ['es2020', 'edge88', 'firefox78', 'chrome87', 'safari14']
 const blockCommentRE = /\/\*[\s\S]*?\*\//g;
 const legalNoticeRE = /@license|@preserve|^\/\*!/;
 
+const GLSL_REPLACEMENTS = new Map<string, string>([
+  ['a_position', 'a'], ['v_uv', 'v'], ['u_backdrop', 'b'], ['u_source', 's'],
+  ['u_opacity', 'o'], ['u_blendMode', 'm'], ['outColor', 'c'], ['blendColor', 'f'],
+  ['dst', 'd'], ['src', 'r'], ['blended', 'h'], ['mixed', 'i'], ['rgb', 'n'],
+  ['b', 'x'], ['s', 'y'], ['sa', 'k'], ['da', 'l'], ['oa', 'p'],
+  ['0.0', '0.'], ['0.5', '.5'], ['1.0', '1.'],
+]);
+
+// SHA-256 of each shader body, including its trailing newline, with LF endings.
+// The substitutions below are valid for these exact shaders. An edit to either
+// shader keeps the readable pair and all host bindings until the edit is reviewed.
+const SHADER_BODY_HASHES = new Map([
+  ['VERTEX_SHADER', '292f7cd1bd8bacc9d5209f56feb94e630b4eb595f3697d2085fc8f7053e67acf'],
+  ['FRAGMENT_SHADER', '38635933f02bdd31f69f1a021283589c4a9b39ec4e1f38d35ea758c89ad15560'],
+]);
+
+const HOST_QUERIES = [
+  ['getAttribLocation', 'a_position'],
+  ['getUniformLocation', 'u_backdrop'],
+  ['getUniformLocation', 'u_source'],
+  ['getUniformLocation', 'u_opacity'],
+  ['getUniformLocation', 'u_blendMode'],
+] as const;
+
+const COMPOSITOR_MODULE = 'src/platform/browser/gpu-compositor.ts';
+const SHADER_DECL_RE = /^const (VERTEX_SHADER|FRAGMENT_SHADER) = `([\s\S]*?)`;$/gm;
+const HOST_QUERY_RE = /gl\.(getAttribLocation|getUniformLocation)\(program, '([A-Za-z_][A-Za-z0-9_]*)'\)/g;
+
+function packGlsl(body: string): string {
+  const headerEnd = body.indexOf('\n') + 1;
+  const statements = body.slice(headerEnd)
+    .trim()
+    .replace(/\b(?:0\.0|0\.5|1\.0)\b|\.?[A-Za-z_]\w*/g, (token) =>
+      GLSL_REPLACEMENTS.get(token) ?? token)
+    .replace(/\s*([=<>+*?;:,(){}\/-])\s*/g, '$1');
+  return body.slice(0, headerEnd) + statements;
+}
+
+function isCompositorModule(id: string, root: string): boolean {
+  const normalizedRoot = root.replace(/\\/g, '/').replace(/\/+$/, '');
+  return id.replace(/\\/g, '/') === `${normalizedRoot}/${COMPOSITOR_MODULE}`;
+}
+
+function packCompositor(source: string): string | null {
+  const declarations = [...source.matchAll(SHADER_DECL_RE)];
+  if (declarations.length !== SHADER_BODY_HASHES.size) return null;
+  const packed = new Map<string, string>();
+  for (const [, name, body] of declarations) {
+    if (packed.has(name)) return null;
+    const normalized = body.replace(/\r\n/g, '\n');
+    const hash = createHash('sha256').update(normalized).digest('hex');
+    if (hash !== SHADER_BODY_HASHES.get(name)) return null;
+    packed.set(name, packGlsl(normalized));
+  }
+
+  if ((source.match(/getAttribLocation/g) ?? []).length !== 1) return null;
+  if ((source.match(/getUniformLocation/g) ?? []).length !== 4) return null;
+  const queries = [...source.matchAll(HOST_QUERY_RE)];
+  const expected = new Set(HOST_QUERIES.map(([call, name]) => `${call}:${name}`));
+  const found = queries.map(([, call, name]) => `${call}:${name}`);
+  if (found.length !== expected.size || new Set(found).size !== expected.size) return null;
+  if (found.some((key) => !expected.has(key))) return null;
+
+  return source
+    .replace(SHADER_DECL_RE, (_declaration, name: string) => `const ${name} = \`${packed.get(name)}\`;`)
+    .replace(HOST_QUERY_RE, (_query, call: string, name: string) =>
+      `gl.${call}(program, '${GLSL_REPLACEMENTS.get(name)}')`);
+}
+
 function lowerProductionChunks(expectedPlugins: () => readonly PluginOption[]): Plugin {
   let injectedTarget = false;
   let active = false;
+  let stock = false;
+  let root = '';
 
   return {
     name: 'hit-paint-lower-production-chunks',
@@ -43,14 +115,16 @@ function lowerProductionChunks(expectedPlugins: () => readonly PluginOption[]): 
       const stockPlugins =
         plugins.length === expected.length &&
         plugins.every((plugin, index) => plugin === expected[index]);
+      stock =
+        stockPlugins &&
+        build.modulePreload === undefined &&
+        build.polyfillModulePreload === undefined &&
+        build.rollupOptions?.input === undefined &&
+        build.rollupOptions?.plugins === undefined;
       return {
         build: {
           target: 'es2022' as const,
-          ...(stockPlugins &&
-          build.modulePreload === undefined &&
-          build.polyfillModulePreload === undefined &&
-          build.rollupOptions?.input === undefined &&
-          build.rollupOptions?.plugins === undefined
+          ...(stock
             ? {
                 // Keep Vite's native modulepreload/rel=preload emission, but
                 // omit the startup MutationObserver/fetch polyfill.
@@ -62,6 +136,7 @@ function lowerProductionChunks(expectedPlugins: () => readonly PluginOption[]): 
       };
     },
     configResolved(config) {
+      root = config.root;
       if (!injectedTarget) return;
       active =
         config.command === 'build' &&
@@ -75,6 +150,13 @@ function lowerProductionChunks(expectedPlugins: () => readonly PluginOption[]): 
         // Restore Vite's resolved baseline before native lowering starts.
         config.build.target = browserTargets;
       }
+    },
+    transform: {
+      order: 'pre',
+      handler(code, id) {
+        if (!active || !stock || !isCompositorModule(id, root)) return null;
+        return packCompositor(code);
+      },
     },
     renderChunk: {
       order: 'post',
