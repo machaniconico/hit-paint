@@ -6,7 +6,7 @@ import {
   createAnimationSlice, timelineFromLayers, clampTimelineIndex, snapshotCurrentTimelineFrame,
 } from './slices/animation-slice';
 import { createFilterSlice } from './slices/filter-slice';
-import { createRasterSlice } from './slices/raster-slice';
+import { createRasterSlice, floodFillRaster } from './slices/raster-slice';
 import { createEditableLayerSlice } from './slices/editable-layer-slice';
 import { createDocumentSlice } from './slices/document-slice';
 import { createBookSlice, withBookPage } from './slices/book-slice';
@@ -44,7 +44,6 @@ import {
   findLayer, activeLayer, layerIndex,
 } from '../core/document';
 import { HISTORY_CONFLICT, SOURCE_DIMS_DECLINED, History, HistoryPublication, pixelDiffCommand, type Command } from '../core/history';
-import { floodFill } from '../tools/fill';
 import { bloatDab, pinchDab, pushDab } from '../tools/liquify';
 import { paintMaskDab } from '../tools/mask-paint';
 import { blurDab, burnDab, dodgeDab, sharpenDab } from '../engine/effect-brush';
@@ -1080,17 +1079,9 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
   },
   paintActiveLayerMaskDab: (x, y) => paintLayerMaskDab(get, set, x, y),
   liquifyDab: (x, y, dx, dy) => paintLiquifyDab(get, set, x, y, dx, dy),
-  floodFillAt: (x, y) => {
-    const { doc, primary, fillTolerance } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels || layer.locked) return;
-    const ix = Math.floor(x), iy = Math.floor(y);
-    if (ix < 0 || iy < 0 || ix >= doc.width || iy >= doc.height) return;
-    const pixels = layer.pixels.slice();
-    if (floodFill(pixels, doc.width, doc.height, ix, iy, primary, fillTolerance, doc.selection?.mask ?? null)) {
-      recordLayerEdit(get, set, '塗りつぶし', layer.id, layer, { pixels });
-    }
-  },
+  floodFillAt: (x, y) => floodFillRaster(get(), x, y, (layer, pixels) => {
+    recordLayerEdit(get, set, '塗りつぶし', layer.id, layer, { pixels });
+  }),
   effectBrushDab: (kind, x, y) => {
     const { doc, brush } = get();
     const layer = editableRasterLayer(doc);

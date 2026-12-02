@@ -11,6 +11,7 @@ import { generateGradient, type GradientSpec } from '../../engine/gradient';
 import { meshWarp, type MeshGrid } from '../../tools/mesh-warp';
 import { perspectiveWarp, type Quad } from '../../tools/perspective';
 import { rasterizeFill, rasterizeStroke, type VectorPath } from '../../vector/path';
+import { floodFill } from '../../tools/fill';
 
 export interface RasterSlice {
   /** 0..255 color match tolerance for the fill tool */
@@ -84,6 +85,22 @@ function warpActiveRaster<T>(
     get().commitEdit(label, layerId, before);
   } else {
     set({ rev: get().rev + 1 });
+  }
+}
+
+export function floodFillRaster(
+  { doc, primary, fillTolerance }: Pick<RasterState, 'doc' | 'primary' | 'fillTolerance'>,
+  x: number,
+  y: number,
+  recordEdit: (layer: Layer, pixels: Uint8ClampedArray) => void,
+): void {
+  const layer = activeLayer(doc);
+  if (!layer?.pixels || layer.locked) return;
+  const ix = Math.floor(x), iy = Math.floor(y);
+  if (ix < 0 || iy < 0 || ix >= doc.width || iy >= doc.height) return;
+  const pixels = layer.pixels.slice();
+  if (floodFill(pixels, doc.width, doc.height, ix, iy, primary, fillTolerance, doc.selection?.mask ?? null)) {
+    recordEdit(layer, pixels);
   }
 }
 
