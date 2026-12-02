@@ -9,6 +9,7 @@ export default defineConfig({
     minify: 'terser',
     terserOptions: {
       compress: {
+        inline: 1,
         passes: 3,
       },
     },
