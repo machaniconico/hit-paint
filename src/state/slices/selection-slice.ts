@@ -1,0 +1,120 @@
+import type { PaintDocument, Selection } from '../../types';
+import { activeLayer } from '../../core/document';
+import { ellipseMask, rectMask } from '../../tools/marquee';
+import { selectionMaskFromColor } from '../../tools/magic-wand';
+import {
+  combineSelection,
+  featherSelection,
+  growSelection,
+  invertSelection,
+  selectAll,
+  shrinkSelection,
+  type SelectionCombineMode,
+} from '../../tools/selection';
+
+/** Map keyboard modifiers to a selection combine mode (shared by all selection tools). */
+export function selectionCombineMode(e: { shiftKey: boolean; altKey: boolean }): SelectionCombineMode {
+  if (e.shiftKey) return e.altKey ? 'intersect' : 'add';
+  return e.altKey ? 'subtract' : 'replace';
+}
+
+export interface SelectionSlice {
+  // selection
+  setSelection: (sel: Selection | null, mode?: SelectionCombineMode) => void;
+  selectRect: (bounds: { x: number; y: number; w: number; h: number }, mode?: SelectionCombineMode) => void;
+  selectEllipse: (bounds: { x: number; y: number; w: number; h: number }, mode?: SelectionCombineMode) => void;
+  magicWandSelectAt: (
+    x: number,
+    y: number,
+    tolerance: number,
+    contiguous: boolean,
+    mode?: SelectionCombineMode,
+  ) => void;
+  selectAllArea: () => void;
+  invertSelectionArea: () => void;
+  clearSelection: () => void;
+  growSelectionBy: (px: number) => void;
+  shrinkSelectionBy: (px: number) => void;
+  featherSelectionBy: (px: number) => void;
+}
+
+type SelectionState = SelectionSlice & { doc: PaintDocument };
+type SelectionSet = (
+  update:
+    | Partial<SelectionState>
+    | ((state: SelectionState) => Partial<SelectionState>),
+) => void;
+type SelectionGet = () => SelectionState;
+
+export const createSelectionSlice = (set: SelectionSet, get: SelectionGet): SelectionSlice => ({
+  setSelection: (sel, mode = 'replace') => {
+    const { doc } = get();
+    if (mode !== 'replace' && !sel) return;
+    if (mode === 'replace') {
+      set({ doc: { ...doc, selection: sel } });
+      return;
+    }
+    if (!doc.selection) {
+      if (mode !== 'add') return;
+      set({ doc: { ...doc, selection: sel } });
+      return;
+    }
+    const next = combineSelection(doc.selection, sel!, mode);
+    set({ doc: { ...doc, selection: next } });
+  },
+  selectRect: (bounds, mode = 'replace') => {
+    const { doc } = get();
+    const mask = rectMask(doc.width, doc.height, {
+      x: bounds.x,
+      y: bounds.y,
+      rw: bounds.w,
+      rh: bounds.h,
+    });
+    get().setSelection({ mask, width: doc.width, height: doc.height }, mode);
+  },
+  selectEllipse: (bounds, mode = 'replace') => {
+    const { doc } = get();
+    const mask = ellipseMask(doc.width, doc.height, {
+      cx: bounds.x + bounds.w / 2,
+      cy: bounds.y + bounds.h / 2,
+      rx: Math.abs(bounds.w) / 2,
+      ry: Math.abs(bounds.h) / 2,
+    });
+    get().setSelection({ mask, width: doc.width, height: doc.height }, mode);
+  },
+  magicWandSelectAt: (x, y, tolerance, contiguous, mode = 'replace') => {
+    const { doc } = get();
+    const layer = activeLayer(doc);
+    if (!layer?.pixels) return;
+
+    const ix = Math.floor(x);
+    const iy = Math.floor(y);
+    const mask = selectionMaskFromColor(layer.pixels, doc.width, doc.height, ix, iy, { tolerance, contiguous });
+    get().setSelection({ mask, width: doc.width, height: doc.height }, mode);
+  },
+  selectAllArea: () => {
+    const { doc } = get();
+    get().setSelection(selectAll(doc.width, doc.height));
+  },
+  invertSelectionArea: () => {
+    const { doc } = get();
+    if (!doc.selection) { get().selectAllArea(); return; }
+    get().setSelection(invertSelection(doc.selection));
+  },
+  clearSelection: () => get().setSelection(null),
+  growSelectionBy: (px) => {
+    const { doc } = get();
+    if (!doc.selection) return;
+    get().setSelection(growSelection(doc.selection, px));
+  },
+  shrinkSelectionBy: (px) => {
+    const { doc } = get();
+    if (!doc.selection) return;
+    get().setSelection(shrinkSelection(doc.selection, px));
+  },
+  featherSelectionBy: (px) => {
+    const { doc } = get();
+    if (!doc.selection) return;
+    get().setSelection(featherSelection(doc.selection, px));
+  },
+});

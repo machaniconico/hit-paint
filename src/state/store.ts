@@ -1,5 +1,6 @@
 import { scheduleSnapshotRelease } from './snapshot-timer';
 import { createToolSlice, defaultSymmetry, type ToolSlice } from './slices/tool-slice';
+import { createSelectionSlice, type SelectionSlice } from './slices/selection-slice';
 import { create, type StoreApi } from 'zustand';
 import {
   createTimeline,
@@ -30,18 +31,7 @@ import { BLACK } from '../color/color';
 import { floodFill, fillRegion } from '../tools/fill';
 import { fillLinearGradient } from '../tools/gradient';
 import { bloatDab, pinchDab, pushDab } from '../tools/liquify';
-import { ellipseMask, rectMask } from '../tools/marquee';
-import { selectionMaskFromColor } from '../tools/magic-wand';
 import { paintMaskDab } from '../tools/mask-paint';
-import {
-  combineSelection,
-  featherSelection,
-  growSelection,
-  invertSelection,
-  selectAll,
-  shrinkSelection,
-  type SelectionCombineMode,
-} from '../tools/selection';
 import { moveLayerPixels } from '../tools/transform';
 import { blurDab, burnDab, dodgeDab, sharpenDab } from '../engine/effect-brush';
 import { flipHorizontal, flipVertical, rotate180, rotate90CCW, rotate90CW } from '../tools/layer-transform';
@@ -174,10 +164,7 @@ type StoreDuotoneOptions = Omit<DuotoneOptions, 'shadow' | 'highlight'> & {
 export type { LiquifyMode } from './slices/tool-slice';
 
 /** Map keyboard modifiers to a selection combine mode (shared by all selection tools). */
-export function selectionCombineMode(e: { shiftKey: boolean; altKey: boolean }): SelectionCombineMode {
-  if (e.shiftKey) return e.altKey ? 'intersect' : 'add';
-  return e.altKey ? 'subtract' : 'replace';
-}
+export { selectionCombineMode } from './slices/selection-slice';
 
 export interface FilterOptionMap {
   blur: Partial<Maskless<GaussianBlurOptions>>;
@@ -1334,7 +1321,7 @@ export function applyLutToBuffer(
   applyLutToPixels(pixels, width, height, lut);
 }
 
-export interface AppState extends ToolSlice {
+export interface AppState extends ToolSlice, SelectionSlice {
   doc: PaintDocument;
   project: PaintBook;
   pageSession: number;
@@ -1430,23 +1417,7 @@ export interface AppState extends ToolSlice {
   vectorPointsAlong: (spacing: number, offset?: number) => { x: number; y: number; angle: number }[];
 
   // selection
-  setSelection: (sel: Selection | null, mode?: SelectionCombineMode) => void;
-  selectRect: (bounds: { x: number; y: number; w: number; h: number }, mode?: SelectionCombineMode) => void;
-  selectEllipse: (bounds: { x: number; y: number; w: number; h: number }, mode?: SelectionCombineMode) => void;
-  magicWandSelectAt: (
-    x: number,
-    y: number,
-    tolerance: number,
-    contiguous: boolean,
-    mode?: SelectionCombineMode,
-  ) => void;
-  selectAllArea: () => void;
-  invertSelectionArea: () => void;
-  clearSelection: () => void;
   fillSelectionWithPrimary: () => void;
-  growSelectionBy: (px: number) => void;
-  shrinkSelectionBy: (px: number) => void;
-  featherSelectionBy: (px: number) => void;
 
   // layers
   addLayer: () => void;
@@ -1702,6 +1673,7 @@ function setActiveDocument(baseSet: StoreApi<AppState>['setState']): SetAppState
 
 const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
   ...createToolSlice(set, get),
+  ...createSelectionSlice(set, get),
   doc: initialDocument,
   project: createPaintBook(initialDocument),
   pageSession: 0,
@@ -2300,61 +2272,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
     return pointsAlongPath(sub.path, spacing, offset);
   },
 
-  setSelection: (sel, mode = 'replace') => {
-    const { doc } = get();
-    if (mode !== 'replace' && !sel) return;
-    if (mode === 'replace') {
-      set({ doc: { ...doc, selection: sel } });
-      return;
-    }
-    if (!doc.selection) {
-      if (mode !== 'add') return;
-      set({ doc: { ...doc, selection: sel } });
-      return;
-    }
-    const next = combineSelection(doc.selection, sel!, mode);
-    set({ doc: { ...doc, selection: next } });
-  },
-  selectRect: (bounds, mode = 'replace') => {
-    const { doc } = get();
-    const mask = rectMask(doc.width, doc.height, {
-      x: bounds.x,
-      y: bounds.y,
-      rw: bounds.w,
-      rh: bounds.h,
-    });
-    get().setSelection({ mask, width: doc.width, height: doc.height }, mode);
-  },
-  selectEllipse: (bounds, mode = 'replace') => {
-    const { doc } = get();
-    const mask = ellipseMask(doc.width, doc.height, {
-      cx: bounds.x + bounds.w / 2,
-      cy: bounds.y + bounds.h / 2,
-      rx: Math.abs(bounds.w) / 2,
-      ry: Math.abs(bounds.h) / 2,
-    });
-    get().setSelection({ mask, width: doc.width, height: doc.height }, mode);
-  },
-  magicWandSelectAt: (x, y, tolerance, contiguous, mode = 'replace') => {
-    const { doc } = get();
-    const layer = activeLayer(doc);
-    if (!layer?.pixels) return;
-
-    const ix = Math.floor(x);
-    const iy = Math.floor(y);
-    const mask = selectionMaskFromColor(layer.pixels, doc.width, doc.height, ix, iy, { tolerance, contiguous });
-    get().setSelection({ mask, width: doc.width, height: doc.height }, mode);
-  },
-  selectAllArea: () => {
-    const { doc } = get();
-    get().setSelection(selectAll(doc.width, doc.height));
-  },
-  invertSelectionArea: () => {
-    const { doc } = get();
-    if (!doc.selection) { get().selectAllArea(); return; }
-    get().setSelection(invertSelection(doc.selection));
-  },
-  clearSelection: () => get().setSelection(null),
   fillSelectionWithPrimary: () => {
     const { doc, primary } = get();
     const layer = activeLayer(doc);
@@ -2362,21 +2279,6 @@ const createAppState = (set: SetAppState, get: GetAppState): AppState => ({
     const before = layer.pixels.slice();
     fillRegion(layer.pixels, doc.width, doc.height, primary, doc.selection?.mask ?? null);
     get().commitEdit('選択範囲を塗りつぶし', layer.id, before);
-  },
-  growSelectionBy: (px) => {
-    const { doc } = get();
-    if (!doc.selection) return;
-    get().setSelection(growSelection(doc.selection, px));
-  },
-  shrinkSelectionBy: (px) => {
-    const { doc } = get();
-    if (!doc.selection) return;
-    get().setSelection(shrinkSelection(doc.selection, px));
-  },
-  featherSelectionBy: (px) => {
-    const { doc } = get();
-    if (!doc.selection) return;
-    get().setSelection(featherSelection(doc.selection, px));
   },
 
   addLayer: () => {
