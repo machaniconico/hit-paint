@@ -256,4 +256,136 @@ describe('Phase 1 R2 stroke taper', () => {
     }
     expect(buf.retainedBytes()).toBeLessThan(2 * 1024 * 1024);
   });
+
+  it('replays only local exit dabs and matches whole replay for tip, scatter and mirrored ink', () => {
+    const width = 512;
+    const height = 128;
+    const tipData = Float32Array.of(
+      0.2, 0.7, 1, 0.4,
+      0.9, 1, 0.6, 0.1,
+      0.3, 0.8, 0.5, 0.2,
+    );
+    const brush: BrushSettings = {
+      ...brushWith({ inLength: 0, outLength: 60 }),
+      shape: 'round',
+      size: 12,
+      spacing: 0.2,
+      tip: { width: 4, height: 3, data: tipData },
+      tipFollowStroke: true,
+      tipAngle: 0.3,
+      tipAngleJitter: 0.25,
+      tipScatter: 3,
+      tipScatterDensity: 3,
+    };
+    const samples = Array.from({ length: 24 }, (_, i) => ({
+      x: 20 + i * 20,
+      y: 64 + Math.sin(i / 2) * 8,
+      pressure: 1,
+      t: i,
+    }));
+    const make = (symmetric: boolean) => {
+      const engine = new StoreStrokeEngine(
+        width,
+        height,
+        brush,
+        false,
+        symmetric
+          ? { mode: 'vertical', centerX: width / 2, centerY: height / 2, slices: 6 }
+          : { mode: 'none', centerX: width / 2, centerY: height / 2, slices: 6 },
+        DYN,
+      );
+      for (const sample of samples) engine.addSample(sample);
+      return engine;
+    };
+    const local = make(true);
+    const whole = make(true);
+    (whole as unknown as { legacyCoverageExposed: boolean }).legacyCoverageExposed = true;
+
+    const dabs = (local as unknown as { taperDabs: Array<unknown> }).taperDabs;
+    let replayStamps = 0;
+    const original = (local as unknown as { stamp: (...args: unknown[]) => void }).stamp.bind(local);
+    (local as unknown as { stamp: (...args: unknown[]) => void }).stamp = (...args) => {
+      replayStamps += 1;
+      original(...args);
+    };
+
+    local.finishStroke();
+    whole.finishStroke();
+
+    expect(replayStamps).toBeGreaterThan(0);
+    expect(replayStamps).toBeLessThan(dabs.length);
+    expect(Array.from(local.coverage)).toEqual(Array.from(whole.coverage));
+
+    const localPixels = new Uint8ClampedArray(width * height * 4);
+    const wholePixels = new Uint8ClampedArray(width * height * 4);
+    local.commit(localPixels, { r: 180, g: 40, b: 90, a: 255 });
+    whole.commit(wholePixels, { r: 180, g: 40, b: 90, a: 255 });
+    expect(Array.from(localPixels)).toEqual(Array.from(wholePixels));
+  });
+
+  it('matches whole replay for color dynamics and airbrush accumulation on the local exit path', () => {
+    const width = 256;
+    const height = 96;
+    const brush: BrushSettings = {
+      ...brushWith({ inLength: 24, outLength: 48 }),
+      shape: 'round',
+      size: 9,
+      spacing: 0.18,
+      airbrushFlow: 0.3,
+      airbrushCeiling: 0.9,
+      colorDynamics: { hueJitter: 0.5, satJitter: 0.3, valueJitter: 0.2, fgBgJitter: 0.4 },
+    };
+    const samples = Array.from({ length: 18 }, (_, i) => ({
+      x: 20 + i * 12,
+      y: 48 + (i % 3),
+      pressure: 1,
+      t: i,
+    }));
+    const make = () => {
+      const engine = new StoreStrokeEngine(
+        width,
+        height,
+        brush,
+        false,
+        { mode: 'none', centerX: width / 2, centerY: height / 2, slices: 6 },
+        DYN,
+        { r: 200, g: 30, b: 120, a: 255 },
+      );
+      for (const sample of samples) engine.addSample(sample);
+      return engine;
+    };
+    const local = make();
+    const whole = make();
+    (whole as unknown as { legacyCoverageExposed: boolean }).legacyCoverageExposed = true;
+
+    const dabs = (local as unknown as { taperDabs: Array<unknown> }).taperDabs;
+    let replayStamps = 0;
+    const original = (local as unknown as { stamp: (...args: unknown[]) => void }).stamp.bind(local);
+    (local as unknown as { stamp: (...args: unknown[]) => void }).stamp = (...args) => {
+      replayStamps += 1;
+      original(...args);
+    };
+
+    local.finishStroke();
+    whole.finishStroke();
+
+    expect(replayStamps).toBeGreaterThan(0);
+    expect(replayStamps).toBeLessThan(dabs.length);
+
+    const localBuf = (local as unknown as { buf: { get(i: number, p?: number): number } }).buf;
+    const wholeBuf = (whole as unknown as { buf: { get(i: number, p?: number): number } }).buf;
+    for (let plane = 0; plane < 5; plane += 1) {
+      for (let index = 0; index < width * height; index += 1) {
+        if (localBuf.get(index, plane) !== wholeBuf.get(index, plane)) {
+          throw new Error(`plane ${plane} differs at ${index}`);
+        }
+      }
+    }
+
+    const localPixels = new Uint8ClampedArray(width * height * 4);
+    const wholePixels = new Uint8ClampedArray(width * height * 4);
+    local.commit(localPixels, { r: 200, g: 30, b: 120, a: 255 });
+    whole.commit(wholePixels, { r: 200, g: 30, b: 120, a: 255 });
+    expect(Array.from(localPixels)).toEqual(Array.from(wholePixels));
+  });
 });

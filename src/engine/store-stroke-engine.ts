@@ -108,12 +108,21 @@ export function accumulateCoverage(
 export type StrokePreview = Pick<StoreStrokeEngine, 'width' | 'height' | 'getBounds' | 'isErase' | 'commit'>
   & { coverage: ArrayLike<number> };
 
+interface TaperBounds {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
 interface TaperDab {
   x: number;
   y: number;
   pressure: number;
   distance: number;
   direction: number | null;
+  /** Live stamp support (clipped inclusive). Null when the live dab had no scan. */
+  bounds: TaperBounds | null;
 }
 
 // Taper candidates are private and coverage only grows while stamping.
@@ -154,6 +163,9 @@ export class StoreStrokeEngine {
   private boundMaxX = -Infinity;
   private boundMaxY = -Infinity;
 
+  /** 現在ライブスタンプ中の打点の走査範囲(クリップ済み)を集める。 */
+  private liveBoundsCapture: TaperBounds | null = null;
+
   /** tip スタンプから走査範囲を受け取る安定コールバック(スタンプごとに1回)。 */
   private readonly reportBounds = (
     minX: number,
@@ -165,6 +177,13 @@ export class StoreStrokeEngine {
     if (minY < this.boundMinY) this.boundMinY = minY;
     if (maxX > this.boundMaxX) this.boundMaxX = maxX;
     if (maxY > this.boundMaxY) this.boundMaxY = maxY;
+    const capture = this.liveBoundsCapture;
+    if (capture) {
+      if (minX < capture.minX) capture.minX = minX;
+      if (minY < capture.minY) capture.minY = minY;
+      if (maxX > capture.maxX) capture.maxX = maxX;
+      if (maxY > capture.maxY) capture.maxY = maxY;
+    }
   };
 
   private brush: BrushSettings;
@@ -441,6 +460,30 @@ export class StoreStrokeEngine {
 
   // Keep the initial dab visible until entry taper can produce visible ink.
   // Exit taper uses the final path length, so it only affects release.
+  /** ライブ本体へのスタンプだけを対象に、打点の実走査範囲を記録する。 */
+  private stampLive(dab: TaperDab | null, stampLive: () => void): void {
+    if (!dab || this.taperOut <= 0) {
+      stampLive();
+      return;
+    }
+    const saved = this.liveBoundsCapture;
+    const capture: TaperBounds = {
+      minX: Infinity,
+      minY: Infinity,
+      maxX: -Infinity,
+      maxY: -Infinity,
+    };
+    this.liveBoundsCapture = capture;
+    try {
+      stampLive();
+    } finally {
+      this.liveBoundsCapture = saved;
+    }
+    dab.bounds = capture.maxX >= capture.minX && capture.maxY >= capture.minY
+      ? capture
+      : null;
+  }
+
   private emitDab(
     x: number,
     y: number,
@@ -448,17 +491,20 @@ export class StoreStrokeEngine {
     distance: number,
     direction: number | null,
   ): void {
+    let dab: TaperDab | null = null;
     if (this.taperActive) {
-      (this.taperDabs ??= []).push({ x, y, pressure, distance, direction });
+      dab = { x, y, pressure, distance, direction, bounds: null };
+      (this.taperDabs ??= []).push(dab);
     }
     if (this.taperIn > 0) {
       const factor = this.taperFactorAt(distance, this.strokeDistance, false);
       if (this.liveInTaper) {
-        this.stamp(x, y, pressure, factor);
+        this.stampLive(dab, () => this.stamp(x, y, pressure, factor));
         return;
       }
       if (factor > 0) {
         // Build the start-taper candidate incrementally while keeping live ink visible.
+        // This candidate is not the live stamp, so it does not record live bounds.
         const pending = (this.pendingInTaper ??= this.createTaperCandidate());
         const savedBuf = this.buf;
         const savedStep = this.dabStep;
@@ -471,7 +517,7 @@ export class StoreStrokeEngine {
         }
       }
     }
-    this.stamp(x, y, pressure);
+    this.stampLive(dab, () => this.stamp(x, y, pressure));
   }
 
   private createTaperCandidate(): TaperCoverageBuffer {
@@ -601,11 +647,154 @@ export class StoreStrokeEngine {
     }
   }
 
+  private taperInputsFinite(dabs: TaperDab[]): boolean {
+    const brush = this.brush;
+    if (
+      !Number.isFinite(brush.size)
+      || !Number.isFinite(brush.spacing)
+      || !Number.isFinite(brush.opacity)
+      || !Number.isFinite(brush.flow)
+      || !Number.isFinite(this.strokeDistance)
+    ) {
+      return false;
+    }
+    for (const dab of dabs) {
+      if (
+        !Number.isFinite(dab.x)
+        || !Number.isFinite(dab.y)
+        || !Number.isFinite(dab.pressure)
+        || !Number.isFinite(dab.distance)
+        || (dab.direction !== null && !Number.isFinite(dab.direction))
+      ) {
+        return false;
+      }
+      const bounds = dab.bounds;
+      if (
+        bounds
+        && (!Number.isFinite(bounds.minX) || !Number.isFinite(bounds.minY)
+          || !Number.isFinite(bounds.maxX) || !Number.isFinite(bounds.maxY))
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Exit-taper release can be rebuilt only inside the union of the live supports
+   * of dabs whose exit factor narrows. Replay every live dab whose old support
+   * intersects that rectangle, in original order, then replace just the rectangle
+   * on each plane. Returns false when the whole replay is safer.
+   */
+  private finalizeTaperLocally(dabs: TaperDab[]): boolean {
+    if (this.legacyCoverageExposed) return false;
+    if (this.taperIn > 0 && !this.liveInTaper) return false;
+    if (!this.taperInputsFinite(dabs)) return false;
+
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let changed = 0;
+    for (const dab of dabs) {
+      // Entry taper is already live; only the exit ramp changes at release.
+      const factor = this.taperOut > 0
+        ? Math.min(1, Math.max(0, (this.strokeDistance - dab.distance) / this.taperOut))
+        : 1;
+      if (factor >= 1) continue;
+      changed += 1;
+      const bounds = dab.bounds;
+      if (!bounds) continue;
+      if (bounds.minX < minX) minX = bounds.minX;
+      if (bounds.minY < minY) minY = bounds.minY;
+      if (bounds.maxX > maxX) maxX = bounds.maxX;
+      if (bounds.maxY > maxY) maxY = bounds.maxY;
+    }
+    // No narrowed dab with a live scan: release leaves the live coverage unchanged.
+    if (changed === 0 || minX > maxX || minY > maxY) return true;
+
+    const rectMinX = Math.max(0, minX);
+    const rectMinY = Math.max(0, minY);
+    const rectMaxX = Math.min(this.width - 1, maxX);
+    const rectMaxY = Math.min(this.height - 1, maxY);
+    if (rectMinX > rectMaxX || rectMinY > rectMaxY) return true;
+
+    const strokeBounds = this.getBounds();
+    if (strokeBounds) {
+      const rectArea = (rectMaxX - rectMinX + 1) * (rectMaxY - rectMinY + 1);
+      const strokeArea = strokeBounds.w * strokeBounds.h;
+      // Symmetry/radial copies can spread a few narrowed dabs across the canvas.
+      if (rectArea * 2 >= strokeArea) return false;
+    }
+
+    const included: number[] = [];
+    for (let index = 0; index < dabs.length; index += 1) {
+      const bounds = dabs[index].bounds;
+      if (!bounds) continue;
+      if (
+        bounds.maxX < rectMinX
+        || bounds.minX > rectMaxX
+        || bounds.maxY < rectMinY
+        || bounds.minY > rectMaxY
+      ) {
+        continue;
+      }
+      included.push(index);
+    }
+    // Not enough locality (short strokes, fully overlapping spans): whole replay.
+    if (included.length === 0 || included.length * 2 >= dabs.length) return false;
+
+    const rebuilt = this.createTaperCandidate();
+    const savedBuf = this.buf;
+    const savedStep = this.dabStep;
+    const savedDir = this.lastDirAngle;
+    try {
+      this.buf = rebuilt;
+      this.dabStep = 0;
+      this.lastDirAngle = null;
+      for (const index of included) {
+        const dab = dabs[index];
+        // Match the original per-dab step/direction for deterministic dynamics.
+        this.dabStep = index;
+        this.lastDirAngle = dab.direction;
+        this.stamp(
+          dab.x,
+          dab.y,
+          dab.pressure,
+          this.taperFactorAt(dab.distance, this.strokeDistance, true),
+        );
+      }
+    } finally {
+      this.buf = savedBuf;
+      this.dabStep = savedStep;
+      this.lastDirAngle = savedDir;
+    }
+
+    // The subset is local, so meaningful ink must be proven by this rebuild.
+    if (!rebuilt.hasInk) return false;
+
+    // Color dynamics is the only writer of planes 1..4; skip them when unused.
+    const planeCount = this.brush.colorDynamics ? 5 : 1;
+    for (let plane = 0; plane < planeCount; plane += 1) {
+      const rowWidth = rectMaxX - rectMinX + 1;
+      const rowSkip = this.width - rowWidth;
+      let index = rectMinY * this.width + rectMinX;
+      for (let py = rectMinY; py <= rectMaxY; py += 1, index += rowSkip) {
+        for (let px = rectMinX; px <= rectMaxX; px += 1, index += 1) {
+          this.buf.set(index, rebuilt.get(index, plane), plane);
+        }
+      }
+    }
+    return true;
+  }
+
   private finalizeTaper(): void {
     if (!this.taperActive || this.taperFinalized) return;
     this.taperFinalized = true;
     this.pendingInTaper = null;
     if (this.taperOut <= 0 || !this.taperDabs || this.taperDabs.length <= 1) return;
+
+    if (this.finalizeTaperLocally(this.taperDabs)) return;
 
     const rebuilt = this.createTaperCandidate();
     this.replayDabs(rebuilt, true);
