@@ -6,39 +6,10 @@
  * Paint's BrushSettings and preserves the scalar values in `raw`.
  */
 
-import initSqlJs from 'sql.js';
-import type { Database, SqlJsStatic, SqlValue } from 'sql.js';
+import type { Database, SqlValue } from 'sql.js';
 
 import type { BrushSettings } from '../types';
-
-// ---------------------------------------------------------------------------
-// sql.js bootstrap (cached module-level promise)
-// ---------------------------------------------------------------------------
-
-/**
- * Resolve the wasm binary location. In node (tests) we point at the file inside
- * node_modules; in the browser it is expected to be served from the web root.
- */
-function wasmLocate(): string {
-  // Vitest uses a Node runtime even when its tests run with jsdom.
-  const { process } = globalThis as {
-    process?: { versions?: { node?: string }; cwd(): string };
-  };
-  if (process?.versions?.node) {
-    return `${process.cwd()}/node_modules/sql.js/dist/sql-wasm.wasm`;
-  }
-  return '/sql-wasm.wasm';
-}
-
-let _sqlPromise: Promise<SqlJsStatic> | null = null;
-
-/** Initialise (once) and return the sql.js static module. */
-function getSQL(): Promise<SqlJsStatic> {
-  if (!_sqlPromise) {
-    _sqlPromise = initSqlJs({ locateFile: wasmLocate });
-  }
-  return _sqlPromise;
-}
+import { getSQL } from './sqlite';
 
 export interface SutBrush {
   name: string;
