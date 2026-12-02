@@ -152,7 +152,8 @@ export interface PixelFrame {
 // Blend modes (names align with PSD / CLIP conventions)
 // ---------------------------------------------------------------------------
 
-export type BlendMode =
+/** Blend modes supported by the current CPU compositor and exposed by the UI. */
+export type ActiveBlendMode =
   | 'normal'
   | 'multiply'
   | 'screen'
@@ -167,6 +168,28 @@ export type BlendMode =
   | 'exclusion'
   | 'add'
   | 'subtract';
+
+/**
+ * Full blueprint blend-mode vocabulary (28 per-layer modes plus the group-only
+ * pass-through). Only ActiveBlendMode entries are rendered until Phase 2.
+ */
+export type BlendMode =
+  | ActiveBlendMode
+  | 'linear-burn'
+  | 'darker-color'
+  | 'glow-dodge'
+  | 'add-glow'
+  | 'lighter-color'
+  | 'vivid-light'
+  | 'linear-light'
+  | 'pin-light'
+  | 'hard-mix'
+  | 'divide'
+  | 'hue'
+  | 'saturation'
+  | 'color'
+  | 'luminosity'
+  | 'pass-through';
 
 export const BLEND_MODES: BlendMode[] = [
   'normal', 'multiply', 'screen', 'overlay', 'darken', 'lighten',

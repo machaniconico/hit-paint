@@ -5,12 +5,12 @@ import {
   grayscale,
   invertColors,
 } from './adjustments';
-import type { AdjustmentSpec, BlendMode, Layer, LayerId, PaintDocument, PixelFrame } from '../types';
+import type { ActiveBlendMode, AdjustmentSpec, BlendMode, Layer, LayerId, PaintDocument, PixelFrame } from '../types';
 
 /** Per-channel blend function on normalized 0..1 backdrop(b) and source(s). */
 type BlendFn = (b: number, s: number) => number;
 
-const BLENDS: Record<BlendMode, BlendFn> = {
+const BLENDS: Record<ActiveBlendMode, BlendFn> & Partial<Record<BlendMode, BlendFn>> = {
   normal: (_b, s) => s,
   multiply: (b, s) => b * s,
   screen: (b, s) => b + s - b * s,

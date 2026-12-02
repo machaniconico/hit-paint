@@ -9,7 +9,7 @@
 import { readPsd, writePsd, initializeCanvas } from 'ag-psd';
 import type { Layer as AgLayer, Psd } from 'ag-psd';
 import { createDocument, createRasterLayer, uid } from '../core/document';
-import type { BlendMode, ImportResult, Layer, PaintDocument } from '../types';
+import type { ActiveBlendMode, BlendMode, ImportResult, Layer, PaintDocument } from '../types';
 
 // ---------------------------------------------------------------------------
 // Headless canvas initialisation
@@ -59,7 +59,7 @@ const AG_TO_OUR: Record<string, BlendMode> = {
 };
 
 /** our BlendMode → ag-psd blend-mode string */
-const OUR_TO_AG: Record<BlendMode, string> = {
+const OUR_TO_AG: Record<ActiveBlendMode, string> & Partial<Record<BlendMode, string>> = {
   'normal': 'normal',
   'multiply': 'multiply',
   'screen': 'screen',
