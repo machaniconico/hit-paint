@@ -14,6 +14,8 @@ import { tipStampAngle } from './stroke-stamp';
 import { TiledCoverageBuffer } from './tiled-coverage';
 import { createStrokeStabilizer, type StrokeStabilizer } from '../domain/stroke-stabilizer';
 
+const WET_COVERAGE = { planes: 5, tiledColorPlanes: true } as const;
+
 function dabFalloff(d: number, hardness: number, pixel: boolean): number {
   if (d >= 1) return 0;
   if (pixel) return 1;
@@ -115,6 +117,12 @@ interface TaperBounds {
   maxY: number;
 }
 
+type DepositColor = Pick<RGBA, 'r' | 'g' | 'b'>;
+
+interface WetPigment extends DepositColor {
+  mass: number;
+}
+
 interface TaperDab {
   x: number;
   y: number;
@@ -123,14 +131,15 @@ interface TaperDab {
   direction: number | null;
   /** Live stamp support (clipped inclusive). Null when the live dab had no scan. */
   bounds: TaperBounds | null;
+  wetColors?: DepositColor[];
 }
 
 // Taper candidates are private and coverage only grows while stamping.
 class TaperCoverageBuffer extends TiledCoverageBuffer {
   hasInk = false;
 
-  constructor(width: number, height: number, private readonly opacity: number) {
-    super(width, height, 5);
+  constructor(width: number, height: number, private readonly opacity: number, wet: boolean) {
+    super(width, height, wet ? WET_COVERAGE : 5);
   }
 
   override set(index: number, value: number, plane = 0): void {
@@ -140,6 +149,21 @@ class TaperCoverageBuffer extends TiledCoverageBuffer {
     }
   }
 }
+
+type ReadPreviewSize = () => { width: number; height: number };
+
+export type StrokeEngineArgs = [
+  width: number,
+  height: number,
+  brush: BrushSettings,
+  erase: boolean,
+  symmetry: SymmetryConfig,
+  dynamics: DynamicsConfig,
+  ...sources: (
+    | [baseColor?: RGBA, bg?: RGBA, readPreviewDocumentSize?: ReadPreviewSize, wetSource?: undefined]
+    | [baseColor: RGBA, bg: RGBA | undefined, readPreviewDocumentSize: ReadPreviewSize | undefined, wetSource: Uint8ClampedArray]
+  ),
+];
 
 export class StoreStrokeEngine {
   readonly width: number;
@@ -225,20 +249,16 @@ export class StoreStrokeEngine {
   private bgColor: RGBA | null = null;
   /** カラーダイナミクスのジッタ基準となる前景色(設定時のみ。既定は黒)。 */
   private commitColor?: RGBA;
+  private readonly wetSource?: Uint8ClampedArray;
+  private readonly wetPigments?: WetPigment[];
+  private readonly wetColorOffset?: RGBA;
   /** ストローク補正(設定時のみ1エンジンにつき1つ構築)。無効時は null。 */
   private readonly stabilizer: StrokeStabilizer | null = null;
 
-  constructor(
-    width: number,
-    height: number,
-    brush: BrushSettings,
-    erase: boolean,
-    symmetry: SymmetryConfig,
-    dynamics: DynamicsConfig,
-    baseColor?: RGBA,
-    bg?: RGBA,
-    readPreviewDocumentSize?: () => { width: number; height: number },
-  ) {
+  constructor(...[
+    width, height, brush, erase, symmetry, dynamics,
+    baseColor, bg, readPreviewDocumentSize, wetSource,
+  ]: StrokeEngineArgs) {
     this.width = width;
     this.height = height;
     this.brush = brush;
@@ -254,7 +274,11 @@ export class StoreStrokeEngine {
       : 0;
     this.taperActive = this.taperIn > 0 || this.taperOut > 0;
     // 平面0=被覆, 1..4=R,G,B,coverage加重。短いストロークは 64px タイルのまま疎に保つ。
-    this.buf = new TiledCoverageBuffer(width, height, 5);
+    if (brush.waterColor === true && !erase && wetSource && baseColor) {
+      this.wetSource = wetSource;
+      this.wetPigments = [];
+    }
+    this.buf = new TiledCoverageBuffer(width, height, this.wetSource ? WET_COVERAGE : 5);
     const buf = this.buf;
     const sparseCoverage = new Proxy({ length: buf.length } as ArrayLike<number>, {
       get(target, key) {
@@ -308,9 +332,13 @@ export class StoreStrokeEngine {
     }
 
     // カラーダイナミクス: 設定があれば色平面を使う(実体は書き込み時に遅延確保)。
-    if (brush.colorDynamics) {
+    if (brush.colorDynamics || this.wetSource) {
       this.commitColor = baseColor ? { ...baseColor } : BLACK;
       this.bgColor = bg ? { ...bg } : null;
+    }
+    if (this.wetSource && (!brush.colorDynamics || brush.tip)) {
+      // Accumulate differences from a fixed primary to preserve dry bytes on transparent paper.
+      this.wetColorOffset = this.commitColor;
     }
 
     // ストローク補正: 0/未指定は構築しない(従来経路をバイト同一で維持)。
@@ -322,7 +350,50 @@ export class StoreStrokeEngine {
     }
   }
 
-  private stampCoverage(x: number, y: number, size: number, flow: number, dabColor?: RGBA): void {
+  private wetDabColor(
+    step: number, replica: number, x: number, y: number, dynamicColor?: RGBA,
+  ): DepositColor {
+    // Taper candidates and release replay reuse pickup from the actual emitted dab.
+    const dab = this.taperDabs?.[step];
+    const cached = dab?.wetColors?.[replica];
+    if (cached) return cached;
+
+    const pigments = this.wetPigments!;
+    const pigment = pigments[replica] ??= { r: 0, g: 0, b: 0, mass: 0 };
+    const px = Math.floor(x);
+    const py = Math.floor(y);
+    if (px >= 0 && px < this.width && py >= 0 && py < this.height) {
+      const source = this.wetSource!;
+      const index = (py * this.width + px) * 4;
+      const pickup = source[index + 3] / 510;
+      if (pickup > 0) {
+        const retain = 1 - pickup;
+        pigment.r = pigment.r * retain + source[index] * pickup;
+        pigment.g = pigment.g * retain + source[index + 1] * pickup;
+        pigment.b = pigment.b * retain + source[index + 2] * pickup;
+        pigment.mass = pigment.mass * retain + pickup;
+      }
+    }
+    const base = dynamicColor ?? this.commitColor ?? BLACK;
+    const baseWeight = this.wetColorOffset ? -pigment.mass : 1 - pigment.mass;
+    const result = {
+      r: pigment.r + base.r * baseWeight,
+      g: pigment.g + base.g * baseWeight,
+      b: pigment.b + base.b * baseWeight,
+    };
+    if (dab) (dab.wetColors ??= [])[replica] = result;
+    return result;
+  }
+
+  private accumulateDabColor(index: number, alpha: number, color: DepositColor): void {
+    const buf = this.buf;
+    buf.set(index, buf.get(index, 1) + color.r * alpha, 1);
+    buf.set(index, buf.get(index, 2) + color.g * alpha, 2);
+    buf.set(index, buf.get(index, 3) + color.b * alpha, 3);
+    buf.set(index, buf.get(index, 4) + alpha, 4);
+  }
+
+  private stampCoverage(x: number, y: number, size: number, flow: number, dabColor?: DepositColor): void {
     const radius = size / 2;
     if (radius <= 0 || flow <= 0) return;
     const pixel = this.brush.shape === 'pixel';
@@ -351,12 +422,7 @@ export class StoreStrokeEngine {
         const next = accumulateCoverage(prev, a, airbrushFlow, airbrushCeiling);
         if (next !== prev) this.buf.set(idx, next);
         // カラーダイナミクス: 打点色を coverage 寄与 a で加重累積(設定時のみ)。
-        if (dabColor) {
-          this.buf.set(idx, this.buf.get(idx, 1) + dabColor.r * a, 1);
-          this.buf.set(idx, this.buf.get(idx, 2) + dabColor.g * a, 2);
-          this.buf.set(idx, this.buf.get(idx, 3) + dabColor.b * a, 3);
-          this.buf.set(idx, this.buf.get(idx, 4) + a, 4);
-        }
+        if (dabColor) this.accumulateDabColor(idx, a, dabColor);
       }
     }
   }
@@ -418,7 +484,9 @@ export class StoreStrokeEngine {
       const metaPoints = this.symmetry.mode === 'none'
         ? [{ x: dab.x, y: dab.y, flip: false, rotate: 0 }]
         : mirrorPointsWithMeta(dab.x, dab.y, this.symmetry);
-      for (const point of metaPoints) {
+      for (let replica = 0; replica < metaPoints.length; replica += 1) {
+        const point = metaPoints[replica];
+        const wetColor = this.wetSource ? this.wetDabColor(colorStep, replica, point.x, point.y) : undefined;
         // 鏡映コピー(flip)は tip 空間でも横方向反転(flipX)し、回転済みスタンプ
         // 全体の「真の鏡像」を作る(US-4104)。
         //
@@ -452,6 +520,7 @@ export class StoreStrokeEngine {
           seed: 1,
           step: this.dabStep,
           onBounds: this.reportBounds,
+          onContribution: wetColor ? (index, alpha) => this.accumulateDabColor(index, alpha, wetColor) : undefined,
         });
       }
       return;
@@ -461,8 +530,10 @@ export class StoreStrokeEngine {
     const points = this.symmetry.mode === 'none'
       ? [{ x: dab.x, y: dab.y }]
       : mirrorPoints(dab.x, dab.y, this.symmetry);
-    for (const point of points) {
-      this.stampCoverage(point.x, point.y, dab.size * taperFactor, flow, dabColor);
+    for (let replica = 0; replica < points.length; replica += 1) {
+      const point = points[replica];
+      const color = this.wetSource ? this.wetDabColor(colorStep, replica, point.x, point.y, dabColor) : dabColor;
+      this.stampCoverage(point.x, point.y, dab.size * taperFactor, flow, color);
     }
   }
 
@@ -530,7 +601,7 @@ export class StoreStrokeEngine {
 
   private createTaperCandidate(): TaperCoverageBuffer {
     // Meaningful coverage changes at least one 8-bit alpha value on an empty layer.
-    return new TaperCoverageBuffer(this.width, this.height, this.brush.opacity);
+    return new TaperCoverageBuffer(this.width, this.height, this.brush.opacity, this.wetSource !== undefined);
   }
 
   addSample(s: PointerSample): void {
@@ -632,7 +703,7 @@ export class StoreStrokeEngine {
   private replaceTaperCoverage(rebuilt: TiledCoverageBuffer): void {
     let preserved: Map<number, number> | null = null;
     if (this.legacyCoverageExposed) {
-      const expected = new TiledCoverageBuffer(this.width, this.height, 5);
+      const expected = new TiledCoverageBuffer(this.width, this.height, this.wetSource ? WET_COVERAGE : 5);
       this.replayDabs(expected, false);
       preserved = new Map();
       for (let index = 0; index < this.buf.length; index += 1) {
@@ -781,8 +852,7 @@ export class StoreStrokeEngine {
     // The subset is local, so meaningful ink must be proven by this rebuild.
     if (!rebuilt.hasInk) return false;
 
-    // Color dynamics is the only writer of planes 1..4; skip them when unused.
-    const planeCount = this.brush.colorDynamics ? 5 : 1;
+    const planeCount = this.brush.colorDynamics || this.wetSource ? 5 : 1;
     for (let plane = 0; plane < planeCount; plane += 1) {
       const rowWidth = rectMaxX - rectMinX + 1;
       const rowSkip = this.width - rowWidth;
@@ -847,6 +917,7 @@ export class StoreStrokeEngine {
     const buf = this.buf;
     const erase = this.erase;
     const useColorBuf = this.commitColor !== undefined;
+    const offset = this.wetColorOffset;
     let rowStart = bounds.y * width + bounds.x;
     for (let row = 0; row < bounds.h; row += 1, rowStart += width) {
       const rowEnd = rowStart + bounds.w;
@@ -867,9 +938,9 @@ export class StoreStrokeEngine {
         if (useColorBuf) {
           const w = buf.get(i, 4);
           if (w > 0) {
-            cr = buf.get(i, 1) / w;
-            cg = buf.get(i, 2) / w;
-            cb = buf.get(i, 3) / w;
+            cr = buf.get(i, 1) / w + (offset?.r ?? 0);
+            cg = buf.get(i, 2) / w + (offset?.g ?? 0);
+            cb = buf.get(i, 3) / w + (offset?.b ?? 0);
           }
         }
         const sa = cov;

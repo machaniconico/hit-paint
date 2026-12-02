@@ -110,6 +110,7 @@ export const createToolSlice = (set: ToolSet, get: ToolGet): ToolSlice => ({
       const merged: BrushSettings = { ...state.brush, ...settings };
       // 省略された taper は継承しない(前回インポート/プリセットの値を残さない)。
       if (settings.taper === undefined) delete merged.taper;
+      if (settings.waterColor !== true) delete merged.waterColor;
       return {
         brush: merged,
         brushPresets: addPreset(state.brushPresets, {
@@ -126,6 +127,7 @@ export const createToolSlice = (set: ToolSet, get: ToolGet): ToolSlice => ({
       const merged: BrushSettings = { ...state.brush, ...preset.settings };
       // プリセットが taper を持たない場合は現在の taper を消す(レガシー復元)。
       if (preset.settings.taper === undefined) delete merged.taper;
+      if (preset.settings.waterColor !== true) delete merged.waterColor;
       return { brush: merged };
     });
   },

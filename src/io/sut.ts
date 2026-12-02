@@ -262,6 +262,7 @@ export function sutToBrushSettings(brush: SutBrush): BrushSettings {
     settings.taper = { inLength: taperInLength, outLength: taperOutLength };
   }
 
+  if (brush.useWaterColor === true) settings.waterColor = true;
   return settings;
 }
 

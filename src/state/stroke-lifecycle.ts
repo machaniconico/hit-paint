@@ -191,16 +191,11 @@ export function createStrokeLifecycle(
           return;
         }
         const erase = tool === 'eraser';
-        const engine = new Engine(
-          doc.width,
-          doc.height,
-          brush,
-          erase,
-          symmetry,
-          dynamics,
-          primary,
-          get().secondary,
-        );
+        const args = [doc.width, doc.height, brush, erase, symmetry, dynamics, primary, get().secondary] as const;
+        // The paint command can replace layer.pixels while the wet brush keeps its start source.
+        const engine = brush.waterColor === true && !erase && layer.kind === 'raster'
+          ? new Engine(...args, undefined, layer.pixels)
+          : new Engine(...args);
         engine.addSample(s);
         activeStroke = {
           owner,

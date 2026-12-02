@@ -101,6 +101,7 @@ export function stampTip(
     flipX?: boolean;
     /** 実際に走査するクリップ済み矩形をスタンプごとに通知する(任意)。 */
     onBounds?: StampBoundsReporter;
+    onContribution?: (index: number, alpha: number) => void;
   },
 ): void {
   const { x, y, size } = opts;
@@ -148,6 +149,7 @@ export function stampTip(
   // 密配列は従来どおり直接添字、疎バッファは get/set を経由する(全画素 Proxy 回避)。
   const dense = coverage instanceof Float32Array ? coverage : null;
   const sink = coverage as CoverageSink;
+  const contribute = opts.onContribution;
   for (let py = minY; py <= maxY; py += 1) {
     const dy = py + 0.5 - y;
     for (let px = minX; px <= maxX; px += 1) {
@@ -174,6 +176,7 @@ export function stampTip(
       } else if (v > sink.get(idx)) {
         sink.set(idx, v);
       }
+      if (contribute && v > 0) contribute(idx, v);
     }
   }
 }

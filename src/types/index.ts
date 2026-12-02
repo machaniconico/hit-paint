@@ -339,6 +339,8 @@ export interface BrushSettings {
    * 単色コミット(バイト同一)。
    */
   colorDynamics?: ColorDynamicsConfig | null;
+  /** Pick up pigment from the raster layer while making a stroke. */
+  waterColor?: true;
   /**
    * デュアルブラシ(US-4402/4404)。tip ブラシのαバッファを二次テクスチャで変調する。
    * undefined なら無変調(従来どおり)。secondary は行優先 0..1 の Float32Array。

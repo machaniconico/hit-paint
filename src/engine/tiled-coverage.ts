@@ -7,6 +7,8 @@ export interface TiledCoverageBufferOptions {
   planes?: number;
   planeCount?: number;
   denseRatio?: number;
+  /** Keep planes after coverage in bounded tiles even when they fill. */
+  tiledColorPlanes?: boolean;
 }
 
 type TileData = Array<Float32Array | undefined>;
@@ -28,6 +30,7 @@ export class TiledCoverageBuffer {
   private readonly edgeWidth: number;
   private readonly edgeHeight: number;
   private readonly denseThreshold: number;
+  private readonly tiledColorPlanes: boolean;
   private readonly planes: Array<PlaneState | null>;
 
   constructor(width: number, height: number, planes?: number | TiledCoverageBufferOptions) {
@@ -54,6 +57,7 @@ export class TiledCoverageBuffer {
     this.edgeWidth = (width % TILE_SIZE) || TILE_SIZE;
     this.edgeHeight = (height % TILE_SIZE) || TILE_SIZE;
     this.denseThreshold = Math.max(1, Math.ceil(this.length * normalizedRatio));
+    this.tiledColorPlanes = options?.tiledColorPlanes === true;
     this.planes = new Array(count).fill(null);
   }
 
@@ -115,7 +119,9 @@ export class TiledCoverageBuffer {
     if (previous === 0) state.nonZero += 1;
     if (next === 0) state.nonZero -= 1;
 
-    if (state.nonZero >= this.denseThreshold) this.materialize(plane);
+    if (state.nonZero >= this.denseThreshold && (plane === 0 || !this.tiledColorPlanes)) {
+      this.materialize(plane);
+    }
   }
 
   /** Expose the writable plane through the same storage used by get and set. */

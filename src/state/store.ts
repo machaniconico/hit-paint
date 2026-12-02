@@ -33,18 +33,13 @@ export type {
   FilterOptionMap, FilterName, FilterOptions,
 } from './slices/filter-slice';
 import { create } from 'zustand';
-import type {
-  BrushSettings, RGBA,
-} from '../types';
 import {
   createDocument, findLayer,
 } from '../core/document';
 import { History } from '../core/history';
 import { blurDab, burnDab, dodgeDab, sharpenDab } from '../engine/effect-brush';
-import type { SymmetryConfig } from '../engine/symmetry';
-import type { DynamicsConfig } from '../engine/brush-dynamics';
 import {
-  StoreStrokeEngine as StoreStrokeEngineBase,
+  StoreStrokeEngine as StoreStrokeEngineBase, type StrokeEngineArgs,
 } from '../engine/store-stroke-engine';
 export {
   resolveDabColor,
@@ -57,17 +52,9 @@ import { createStrokeLifecycle } from './stroke-lifecycle';
 const readPreviewDocumentSize = () => useStore.getState().doc;
 
 export class StoreStrokeEngine extends StoreStrokeEngineBase {
-  constructor(
-    width: number,
-    height: number,
-    brush: BrushSettings,
-    erase: boolean,
-    symmetry: SymmetryConfig,
-    dynamics: DynamicsConfig,
-    baseColor?: RGBA,
-    bg?: RGBA,
-  ) {
-    super(width, height, brush, erase, symmetry, dynamics, baseColor, bg, readPreviewDocumentSize);
+  constructor(...args: StrokeEngineArgs) {
+    args[8] ??= readPreviewDocumentSize;
+    super(...args);
   }
 }
 
