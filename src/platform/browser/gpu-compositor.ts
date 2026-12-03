@@ -1,70 +1,90 @@
 import type { BlendMode, Layer, PaintDocument } from '../../types';
 
-const SUPPORTED_BLEND_MODES = new Set<BlendMode>(['normal', 'multiply', 'screen']);
+export const GPU_BLEND_MODE_IDS: Readonly<Record<Exclude<BlendMode, 'pass-through'>, number>> = {
+  normal: 0,
+  multiply: 1,
+  screen: 2,
+  overlay: 3,
+  darken: 4,
+  lighten: 5,
+  'color-dodge': 6,
+  'color-burn': 7,
+  'hard-light': 8,
+  'soft-light': 9,
+  difference: 10,
+  exclusion: 11,
+  add: 12,
+  subtract: 13,
+  'linear-burn': 14,
+  'darker-color': 15,
+  'glow-dodge': 16,
+  'add-glow': 17,
+  'lighter-color': 18,
+  'vivid-light': 19,
+  'linear-light': 20,
+  'pin-light': 21,
+  'hard-mix': 22,
+  divide: 23,
+  hue: 24,
+  saturation: 25,
+  color: 26,
+  luminosity: 27,
+};
 
-const VERTEX_SHADER = `#version 300 es
-in vec2 a_position;
-out vec2 v_uv;
+const SUPPORTED_BLEND_MODES = new Set<BlendMode>(Object.keys(GPU_BLEND_MODE_IDS) as BlendMode[]);
 
-void main() {
-  v_uv = a_position * 0.5 + 0.5;
-  gl_Position = vec4(a_position, 0.0, 1.0);
-}
-`;
+export const VERTEX_SHADER = `#version 300 es
+in vec2 a_position;out vec2 v_uv;void main(){v_uv=a_position*.5+.5;gl_Position=vec4(a_position,0.,1.);}`;
 
-const FRAGMENT_SHADER = `#version 300 es
+export const FRAGMENT_SHADER = `#version 300 es
 precision highp float;
-
-uniform sampler2D u_backdrop;
-uniform sampler2D u_source;
-uniform float u_opacity;
-uniform int u_blendMode;
-
-in vec2 v_uv;
-out vec4 outColor;
-
-vec3 blendColor(vec3 b, vec3 s) {
-  if (u_blendMode == 1) return b * s;
-  if (u_blendMode == 2) return b + s - b * s;
-  return s;
-}
-
-void main() {
-  vec4 dst = texture(u_backdrop, v_uv);
-  vec4 src = texture(u_source, v_uv);
-  float sa = src.a * u_opacity;
-  float da = dst.a;
-
-  if (sa <= 0.0) {
-    outColor = dst;
-    return;
-  }
-
-  vec3 blended = da > 0.0 ? blendColor(dst.rgb, src.rgb) : src.rgb;
-  vec3 mixed = mix(src.rgb, blended, da);
-  float oa = sa + da * (1.0 - sa);
-
-  if (oa <= 0.0) {
-    outColor = vec4(0.0);
-    return;
-  }
-
-  vec3 rgb = (mixed * sa + dst.rgb * da * (1.0 - sa)) / oa;
-  outColor = vec4(rgb, oa);
-}
-`;
+uniform sampler2D u_backdrop,u_source,u_mask,u_clipMask;
+uniform float u_opacity;uniform int u_blendMode,u_hasMask,u_hasClipMask;
+in vec2 v_uv;out vec4 outColor;
+float lum(vec3 c){return .3*c.r+.59*c.g+.11*c.b;}
+vec3 clipC(vec3 c){float l=lum(c),n=min(min(c.r,c.g),c.b),x=max(max(c.r,c.g),c.b);if(n<0.)c=l+(c-l)*l/(l-n);if(x>1.)c=l+(c-l)*(1.-l)/(x-l);return c;}
+vec3 setL(vec3 c,float l){return clipC(c+(l-lum(c)));}
+float sat(vec3 c){return max(max(c.r,c.g),c.b)-min(min(c.r,c.g),c.b);}
+vec3 setS(vec3 c,float s){float n=min(min(c.r,c.g),c.b),x=max(max(c.r,c.g),c.b);if(x<=n)return vec3(0.);float m=(c.r+c.g+c.b-n-x-n)*s/(x-n);vec3 r=vec3(0.);if(c.r==x){r.r=s;if(c.g==n)r.b=m;else r.g=m;}else if(c.g==x){r.g=s;if(c.r==n)r.b=m;else r.r=m;}else{r.b=s;if(c.r==n)r.g=m;else r.r=m;}return r;}
+float bc(float b,float s,int m){
+if(m==1)return b*s;if(m==2)return b+s-b*s;if(m==3)return b<=.5?2.*b*s:1.-2.*(1.-b)*(1.-s);
+if(m==4)return min(b,s);if(m==5)return max(b,s);
+if(m==6||m==16)return b<=0.?0.:(s>=1.?1.:min(1.,b/(1.-s)));
+if(m==7)return b>=1.?1.:(s<=0.?0.:1.-min(1.,(1.-b)/s));
+if(m==8)return s<=.5?2.*b*s:1.-2.*(1.-b)*(1.-s);
+if(m==9){if(s<=.5)return b-(1.-2.*s)*b*(1.-b);float d=b<=.25?((16.*b-12.)*b+4.)*b:sqrt(b);return b+(2.*s-1.)*(d-b);}
+if(m==10)return abs(b-s);if(m==11)return b+s-2.*b*s;if(m==12||m==17)return min(1.,b+s);
+if(m==13)return max(0.,b-s);if(m==14)return max(0.,b+s-1.);
+if(m==19)return s<=.5?(s<=0.?0.:max(0.,1.-(1.-b)/(2.*s))):(s>=1.?1.:min(1.,b/(2.*(1.-s))));
+if(m==20)return clamp(b+2.*s-1.,0.,1.);if(m==21)return s<=.5?min(b,2.*s):max(b,2.*s-1.);
+if(m==22)return b+s>=1.?1.:0.;if(m==23)return s<=0.?(b<=0.?0.:1.):min(1.,b/s);return s;}
+vec3 blendC(vec3 b,vec3 s){
+if(u_blendMode==0)return s;if(u_blendMode==15)return lum(s)<lum(b)?s:b;
+if(u_blendMode==18)return lum(s)>lum(b)?s:b;if(u_blendMode==24)return setL(setS(s,sat(b)),lum(b));
+if(u_blendMode==25)return setL(setS(b,sat(s)),lum(b));if(u_blendMode==26)return setL(s,lum(b));
+if(u_blendMode==27)return setL(b,lum(s));
+return vec3(bc(b.r,s.r,u_blendMode),bc(b.g,s.g,u_blendMode),bc(b.b,s.b,u_blendMode));}
+void main(){vec4 d=texture(u_backdrop,v_uv),r=texture(u_source,v_uv);float k=r.a*u_opacity;
+if(u_hasMask!=0)k*=texture(u_mask,v_uv).r;if(u_hasClipMask!=0)k*=texture(u_clipMask,v_uv).a;
+float l=d.a;if(k<=0.){outColor=d;return;}
+vec3 h=l>0.?blendC(d.rgb,r.rgb):r.rgb,i=mix(r.rgb,h,l);float p=k+l*(1.-k);
+if(p<=0.){outColor=vec4(0.);return;}outColor=vec4((i*k+d.rgb*l*(1.-k))/p,p);}`;
 
 interface GpuResources {
   program: WebGLProgram;
   framebuffer: WebGLFramebuffer;
-  textures: WebGLTexture[];
+  textures: WebGLTexture[]; // [0]=ping, [1]=pong, [2]=source, [3]=maskR8, [4]=clipMask
   positionBuffer: WebGLBuffer;
   position: number;
   uniforms: {
     backdrop: WebGLUniformLocation | null;
     source: WebGLUniformLocation | null;
+    mask: WebGLUniformLocation | null;
+    clipMask: WebGLUniformLocation | null;
     opacity: WebGLUniformLocation | null;
     blendMode: WebGLUniformLocation | null;
+    hasMask: WebGLUniformLocation | null;
+    hasClipMask: WebGLUniformLocation | null;
   };
 }
 
@@ -74,9 +94,6 @@ interface GpuRenderer {
   resources: GpuResources | null;
 }
 
-// One lazily created canvas/context is shared by every eligible render. The
-// compiled program/FBO/textures are rebuilt only when missing (initial use,
-// failed initialization, or after a context loss/restore cycle).
 let sharedRenderer: GpuRenderer | null = null;
 
 export function isBrowserWebGLAvailable(): boolean {
@@ -91,12 +108,11 @@ export function createGpuComposite(doc: PaintDocument): ImageData | null {
   }
 }
 
-function canUseGpuPath(doc: PaintDocument): boolean {
+export function canUseGpuPath(doc: PaintDocument): boolean {
   if (doc.width <= 0 || doc.height <= 0) return false;
 
   for (const layer of doc.layers) {
     if (layer.kind !== 'raster') return false;
-    if (layer.clipping || layer.mask) return false;
     if (!SUPPORTED_BLEND_MODES.has(layer.blendMode)) return false;
   }
 
@@ -134,15 +150,11 @@ function getRenderer(): GpuRenderer | null {
 }
 
 function handleContextLost(event: Event): void {
-  // Allow the browser to restore the same context instead of pinning this
-  // renderer to the CPU path forever.
   event.preventDefault();
   if (sharedRenderer) sharedRenderer.resources = null;
 }
 
 function handleContextRestored(): void {
-  // The same context is live again; drop stale handles so the next render
-  // rebuilds the program/FBO/textures lazily.
   if (sharedRenderer) sharedRenderer.resources = null;
 }
 
@@ -162,8 +174,6 @@ function compositeGpu(doc: PaintDocument): ImageData | null {
     if (width > maxTextureSize || height > maxTextureSize) return null;
   }
 
-  // MAX_VIEWPORT_DIMS comes back as an Int32Array in real browsers (plain
-  // arrays show up in tests); index access works for both.
   const maxViewportDims = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
   if (maxViewportDims && typeof maxViewportDims.length === 'number' && maxViewportDims.length >= 2) {
     const maxViewportWidth = Number(maxViewportDims[0]);
@@ -185,11 +195,17 @@ function compositeGpu(doc: PaintDocument): ImageData | null {
   try {
     return renderDocument(gl, resources, width, height, doc);
   } catch {
-    // A lost context invalidates every GL object. Drop the set so a later
-    // render (after restore) rebuilds instead of repeatedly hitting CPU.
     if (gl.isContextLost()) renderer.resources = null;
     return null;
   }
+}
+
+function findClipBase(layers: Layer[], index: number): Uint8ClampedArray | null {
+  for (let k = index - 1; k >= 0; k -= 1) {
+    const base = layers[k];
+    if (!base.clipping && base.pixels) return base.pixels;
+  }
+  return null;
 }
 
 function renderDocument(
@@ -199,8 +215,6 @@ function renderDocument(
   height: number,
   doc: PaintDocument,
 ): ImageData {
-  // Reset the state we depend on for every render. This keeps repeated
-  // dimensions, ping-pong swaps, and post-restore renders self-contained.
   gl.useProgram(resources.program);
   gl.bindBuffer(gl.ARRAY_BUFFER, resources.positionBuffer);
   gl.enableVertexAttribArray(resources.position);
@@ -210,18 +224,33 @@ function renderDocument(
   gl.disable(gl.DEPTH_TEST);
   gl.viewport(0, 0, width, height);
 
-  // texImage2D with a null pixel pointer allocates a zero-filled texture, so
-  // the initial backdrop/source do not require a large JS buffer.
   uploadTexture(gl, resources.textures[0], width, height, null);
   uploadTexture(gl, resources.textures[1], width, height, null);
 
   let backdropIndex = 0;
   let targetIndex = 1;
 
-  for (const layer of doc.layers) {
+  for (let i = 0; i < doc.layers.length; i += 1) {
+    const layer = doc.layers[i];
     if (!layer.visible || layer.opacity <= 0 || !layer.pixels) continue;
 
     uploadTexture(gl, resources.textures[2], width, height, layer.pixels);
+
+    let hasMask = false;
+    if (layer.mask) {
+      uploadR8Texture(gl, resources.textures[3], width, height, layer.mask);
+      hasMask = true;
+    }
+
+    let hasClipMask = false;
+    if (layer.clipping) {
+      const clipBase = findClipBase(doc.layers, i);
+      if (clipBase) {
+        uploadTexture(gl, resources.textures[4], width, height, clipBase);
+        hasClipMask = true;
+      }
+    }
+
     renderLayer(
       gl,
       resources,
@@ -231,6 +260,8 @@ function renderDocument(
       2,
       targetIndex,
       layer,
+      hasMask,
+      hasClipMask,
     );
     [backdropIndex, targetIndex] = [targetIndex, backdropIndex];
   }
@@ -242,6 +273,31 @@ function renderDocument(
     resources.textures[backdropIndex],
     resources.framebuffer,
   );
+}
+
+/**
+ * Partial dirty-rect R8 mask upload via texSubImage2D(UNPACK_ROW_LENGTH).
+ */
+export function uploadR8MaskRegion(
+  gl: WebGL2RenderingContext,
+  texture: WebGLTexture,
+  fullWidth: number,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  mask: Uint8Array | Uint8ClampedArray,
+): void {
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.pixelStorei(gl.UNPACK_ROW_LENGTH, fullWidth);
+  gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, x);
+  gl.pixelStorei(gl.UNPACK_SKIP_ROWS, y);
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, w, h, gl.RED, gl.UNSIGNED_BYTE, mask);
+  gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+  gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+  gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+  assertNoGlError(gl, 'WebGL R8 mask partial upload failed');
 }
 
 function createGpuResources(gl: WebGL2RenderingContext): GpuResources {
@@ -259,8 +315,6 @@ function createGpuResources(gl: WebGL2RenderingContext): GpuResources {
     throw error;
   }
 
-  // The program keeps its compiled stages; delete the standalone shader
-  // objects so a failed/retried initialization does not leak them.
   gl.detachShader(program, vertexShader);
   gl.detachShader(program, fragmentShader);
   gl.deleteShader(vertexShader);
@@ -273,12 +327,9 @@ function createGpuResources(gl: WebGL2RenderingContext): GpuResources {
   try {
     framebuffer = required(gl.createFramebuffer());
     positionBuffer = required(gl.createBuffer());
-    // Push each texture as it is created (not all three as one push's
-    // arguments) so a later allocation failing still leaves the earlier
-    // ones in `textures` for the catch block below to release.
-    textures.push(required(gl.createTexture()));
-    textures.push(required(gl.createTexture()));
-    textures.push(required(gl.createTexture()));
+    for (let i = 0; i < 5; i += 1) {
+      textures.push(required(gl.createTexture()));
+    }
 
     const position = gl.getAttribLocation(program, 'a_position');
     gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
@@ -294,8 +345,12 @@ function createGpuResources(gl: WebGL2RenderingContext): GpuResources {
     const uniforms = {
       backdrop: gl.getUniformLocation(program, 'u_backdrop'),
       source: gl.getUniformLocation(program, 'u_source'),
+      mask: gl.getUniformLocation(program, 'u_mask'),
+      clipMask: gl.getUniformLocation(program, 'u_clipMask'),
       opacity: gl.getUniformLocation(program, 'u_opacity'),
       blendMode: gl.getUniformLocation(program, 'u_blendMode'),
+      hasMask: gl.getUniformLocation(program, 'u_hasMask'),
+      hasClipMask: gl.getUniformLocation(program, 'u_hasClipMask'),
     };
 
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -357,6 +412,24 @@ function uploadTexture(
   assertNoGlError(gl, 'WebGL texture upload failed');
 }
 
+function uploadR8Texture(
+  gl: WebGL2RenderingContext,
+  texture: WebGLTexture,
+  width: number,
+  height: number,
+  mask: Uint8Array | Uint8ClampedArray,
+): void {
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const internalFormat = gl.R8 ?? gl.LUMINANCE;
+  const format = gl.RED ?? gl.LUMINANCE;
+  gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, width, height, 0, format, gl.UNSIGNED_BYTE, mask);
+  assertNoGlError(gl, 'WebGL R8 mask upload failed');
+}
+
 function renderLayer(
   gl: WebGL2RenderingContext,
   resources: GpuResources,
@@ -366,6 +439,8 @@ function renderLayer(
   sourceIndex: number,
   targetIndex: number,
   layer: Layer,
+  hasMask: boolean,
+  hasClipMask: boolean,
 ): void {
   const { framebuffer, program, textures, uniforms } = resources;
   gl.useProgram(program);
@@ -386,8 +461,22 @@ function renderLayer(
   gl.activeTexture(gl.TEXTURE1);
   gl.bindTexture(gl.TEXTURE_2D, textures[sourceIndex]);
   gl.uniform1i(uniforms.source, 1);
+
+  if (hasMask) {
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, textures[3]);
+    gl.uniform1i(uniforms.mask, 2);
+  }
+  if (hasClipMask) {
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, textures[4]);
+    gl.uniform1i(uniforms.clipMask, 3);
+  }
+
   gl.uniform1f(uniforms.opacity, layer.opacity);
   gl.uniform1i(uniforms.blendMode, blendModeId(layer.blendMode));
+  gl.uniform1i(uniforms.hasMask, hasMask ? 1 : 0);
+  gl.uniform1i(uniforms.hasClipMask, hasClipMask ? 1 : 0);
 
   gl.viewport(0, 0, width, height);
   gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -411,8 +500,6 @@ function readImageData(
   return new ImageData(new Uint8ClampedArray(pixels.buffer, pixels.byteOffset, pixels.byteLength), width, height);
 }
 
-// A GL call can fail without throwing (an error flag instead), which would
-// otherwise let a stale/garbage texture or readback be treated as success.
 function assertNoGlError(gl: WebGL2RenderingContext, message: string): void {
   const error = gl.getError();
   if (error !== gl.NO_ERROR) {
@@ -420,10 +507,9 @@ function assertNoGlError(gl: WebGL2RenderingContext, message: string): void {
   }
 }
 
-function blendModeId(mode: BlendMode): number {
-  if (mode === 'multiply') return 1;
-  if (mode === 'screen') return 2;
-  return 0;
+export function blendModeId(mode: BlendMode): number {
+  if (mode === 'pass-through') return 0;
+  return GPU_BLEND_MODE_IDS[mode] ?? 0;
 }
 
 function ensureFramebuffer(gl: WebGL2RenderingContext): void {

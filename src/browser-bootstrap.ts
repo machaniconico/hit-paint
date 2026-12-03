@@ -15,17 +15,15 @@ export function installBrowserCapabilities(): void {
     composite: () => null,
     createImageData: createCanvasImageData,
   });
-  if (typeof document !== 'undefined' && !(typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent))) {
-    void import('./platform/browser/gpu-compositor')
-      .then(({ createGpuComposite, isBrowserWebGLAvailable }) => {
-        registerBrowserCompositor({
-          isAvailable: isBrowserWebGLAvailable,
-          composite: createGpuComposite,
-          createImageData: createCanvasImageData,
-        });
-      })
-      .catch(() => {});
-  }
+  void import('./platform/browser/gpu-compositor')
+    .then(({ createGpuComposite, isBrowserWebGLAvailable }) => {
+      registerBrowserCompositor({
+        isAvailable: isBrowserWebGLAvailable,
+        composite: createGpuComposite,
+        createImageData: createCanvasImageData,
+      });
+    })
+    .catch(() => {});
   registerNativeGlyphRasterizer(rasterizeNativeGlyph);
   registerFileServices(fileServices);
   registerRasterImageCodecs({

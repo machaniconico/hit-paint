@@ -1,4 +1,4 @@
-import type { PaintDocument, Layer } from '../types';
+import { BLEND_MODES, type PaintDocument, type Layer } from '../types';
 import { fitsShapeVertexBudget, Smax } from '../vector/shape';
 
 export interface ShapeSideRepair {
@@ -16,22 +16,6 @@ export interface ProjectJSON {
 const PROJECT_VERSION = 1;
 const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 const INVALID_BASE64_CHAR = /[^A-Za-z0-9+/]/;
-const BLEND_MODES = [
-  'normal',
-  'multiply',
-  'screen',
-  'overlay',
-  'darken',
-  'lighten',
-  'color-dodge',
-  'color-burn',
-  'hard-light',
-  'soft-light',
-  'difference',
-  'exclusion',
-  'add',
-  'subtract',
-] as const;
 const LAYER_KINDS = ['raster', 'group', 'adjustment'] as const;
 
 type BufferLike = Uint8Array & { toString(encoding?: string): string };

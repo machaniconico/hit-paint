@@ -192,10 +192,22 @@ export type BlendMode =
   | 'pass-through';
 
 export const BLEND_MODES: BlendMode[] = [
-  'normal', 'multiply', 'screen', 'overlay', 'darken', 'lighten',
-  'color-dodge', 'color-burn', 'hard-light', 'soft-light',
-  'difference', 'exclusion', 'add', 'subtract',
+  'normal', 'darken', 'multiply', 'color-burn', 'linear-burn', 'darker-color',
+  'lighten', 'screen', 'color-dodge', 'glow-dodge', 'add', 'add-glow', 'lighter-color',
+  'overlay', 'soft-light', 'hard-light', 'vivid-light', 'linear-light', 'pin-light', 'hard-mix',
+  'difference', 'exclusion', 'subtract', 'divide',
+  'hue', 'saturation', 'color', 'luminosity',
+  'pass-through',
 ];
+
+export type LayerRole =
+  | 'standard'
+  | 'panel-folder'
+  | 'balloon'
+  | 'screentone'
+  | 'scene3d'
+  | 'cel-folder'
+  | 'camera-folder';
 
 // ---------------------------------------------------------------------------
 // Layers & Document
@@ -244,6 +256,8 @@ export interface Layer {
   adjustment?: AdjustmentSpec;
   /** 8-bit visibility mask, length = width*height (0 = hide, 255 = show). */
   mask?: Uint8ClampedArray;
+  /** Optional EX semantic role (maintains backward compatibility with 3 LayerKind values). */
+  role?: LayerRole;
   /** child layer ids, for kind==='group' */
   children?: LayerId[];
 }

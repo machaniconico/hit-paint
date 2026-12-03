@@ -5,30 +5,119 @@ import {
   grayscale,
   invertColors,
 } from './adjustments';
-import type { ActiveBlendMode, AdjustmentSpec, BlendMode, Layer, LayerId, PaintDocument, PixelFrame } from '../types';
+import type { AdjustmentSpec, BlendMode, Layer, LayerId, PaintDocument, PixelFrame } from '../types';
 
 /** Per-channel blend function on normalized 0..1 backdrop(b) and source(s). */
 type BlendFn = (b: number, s: number) => number;
 
-const BLENDS: Record<ActiveBlendMode, BlendFn> & Partial<Record<BlendMode, BlendFn>> = {
+const BLENDS: Partial<Record<BlendMode, BlendFn>> = {
   normal: (_b, s) => s,
   multiply: (b, s) => b * s,
   screen: (b, s) => b + s - b * s,
   overlay: (b, s) => (b <= 0.5 ? 2 * b * s : 1 - 2 * (1 - b) * (1 - s)),
   darken: (b, s) => Math.min(b, s),
   lighten: (b, s) => Math.max(b, s),
-  'color-dodge': (b, s) => (s >= 1 ? 1 : Math.min(1, b / (1 - s))),
-  'color-burn': (b, s) => (s <= 0 ? 0 : 1 - Math.min(1, (1 - b) / s)),
+  'color-dodge': (b, s) => (b <= 0 ? 0 : s >= 1 ? 1 : Math.min(1, b / (1 - s))),
+  'glow-dodge': (b, s) => (b <= 0 ? 0 : s >= 1 ? 1 : Math.min(1, b / (1 - s))),
+  'color-burn': (b, s) => (b >= 1 ? 1 : s <= 0 ? 0 : 1 - Math.min(1, (1 - b) / s)),
+  'linear-burn': (b, s) => Math.max(0, b + s - 1),
   'hard-light': (b, s) => (s <= 0.5 ? 2 * b * s : 1 - 2 * (1 - b) * (1 - s)),
   'soft-light': (b, s) =>
     s <= 0.5
       ? b - (1 - 2 * s) * b * (1 - b)
       : b + (2 * s - 1) * ((b <= 0.25 ? ((16 * b - 12) * b + 4) * b : Math.sqrt(b)) - b),
+  'vivid-light': (b, s) =>
+    s <= 0.5
+      ? (s <= 0 ? 0 : Math.max(0, 1 - (1 - b) / (2 * s)))
+      : (s >= 1 ? 1 : Math.min(1, b / (2 * (1 - s)))),
+  'linear-light': (b, s) => Math.max(0, Math.min(1, b + 2 * s - 1)),
+  'pin-light': (b, s) => (s <= 0.5 ? Math.min(b, 2 * s) : Math.max(b, 2 * s - 1)),
+  'hard-mix': (b, s) => (b + s >= 1 ? 1 : 0),
   difference: (b, s) => Math.abs(b - s),
   exclusion: (b, s) => b + s - 2 * b * s,
   add: (b, s) => Math.min(1, b + s),
+  'add-glow': (b, s) => Math.min(1, b + s),
   subtract: (b, s) => Math.max(0, b - s),
+  divide: (b, s) => (s <= 0 ? (b <= 0 ? 0 : 1) : Math.min(1, b / s)),
 };
+
+function lum(r: number, g: number, b: number): number {
+  return 0.3 * r + 0.59 * g + 0.11 * b;
+}
+
+function clipColor(r: number, g: number, b: number): [number, number, number] {
+  const l = lum(r, g, b);
+  const n = Math.min(r, g, b);
+  const x = Math.max(r, g, b);
+  if (n < 0) {
+    const d = l - n;
+    r = l + ((r - l) * l) / d;
+    g = l + ((g - l) * l) / d;
+    b = l + ((b - l) * l) / d;
+  }
+  if (x > 1) {
+    const d = x - l;
+    r = l + ((r - l) * (1 - l)) / d;
+    g = l + ((g - l) * (1 - l)) / d;
+    b = l + ((b - l) * (1 - l)) / d;
+  }
+  return [r, g, b];
+}
+
+function setLum(r: number, g: number, b: number, l: number): [number, number, number] {
+  const d = l - lum(r, g, b);
+  return clipColor(r + d, g + d, b + d);
+}
+
+function sat(r: number, g: number, b: number): number {
+  return Math.max(r, g, b) - Math.min(r, g, b);
+}
+
+function setSat(r: number, g: number, b: number, s: number): [number, number, number] {
+  const arr = [r, g, b];
+  const idx = [0, 1, 2].sort((a, c) => arr[a] - arr[c]);
+  const [iMin, iMid, iMax] = idx;
+  if (arr[iMax] > arr[iMin]) {
+    arr[iMid] = ((arr[iMid] - arr[iMin]) * s) / (arr[iMax] - arr[iMin]);
+    arr[iMax] = s;
+  } else {
+    arr[iMid] = 0;
+    arr[iMax] = 0;
+  }
+  arr[iMin] = 0;
+  return [arr[0], arr[1], arr[2]];
+}
+
+function blendNonSeparable(
+  mode: BlendMode,
+  dr: number, dg: number, db: number,
+  sr: number, sg: number, sb: number,
+): [number, number, number] | null {
+  switch (mode) {
+    case 'darker-color':
+      return lum(sr, sg, sb) < lum(dr, dg, db) ? [sr, sg, sb] : [dr, dg, db];
+    case 'lighter-color':
+      return lum(sr, sg, sb) > lum(dr, dg, db) ? [sr, sg, sb] : [dr, dg, db];
+    case 'hue': {
+      const [r, g, b] = setSat(sr, sg, sb, sat(dr, dg, db));
+      return setLum(r, g, b, lum(dr, dg, db));
+    }
+    case 'saturation': {
+      const [r, g, b] = setSat(dr, dg, db, sat(sr, sg, sb));
+      return setLum(r, g, b, lum(dr, dg, db));
+    }
+    case 'color':
+      return setLum(sr, sg, sb, lum(dr, dg, db));
+    case 'luminosity':
+      return setLum(dr, dg, db, lum(sr, sg, sb));
+    default:
+      return null;
+  }
+}
+
+const NON_SEPARABLE = new Set<BlendMode>([
+  'darker-color', 'lighter-color', 'hue', 'saturation', 'color', 'luminosity',
+]);
 
 /**
  * Composite all visible layers of `doc` into a fresh DOM-free pixel frame
@@ -91,7 +180,17 @@ function renderLayers(doc: PaintDocument, out: Uint8ClampedArray): void {
       if (sharedIds.has(group.id) && skippedCycles === frame.skippedCycles) {
         sharedBuffers.set(group, buffer ?? null);
       }
-      if (buffer) compositeGroup(stack[stack.length - 1], group, buffer);
+      if (buffer) {
+        const parent = stack[stack.length - 1];
+        if (group.blendMode === 'pass-through') {
+          const parentBuf = parent.buffer ??= allocateBuffer();
+          if (buffer !== parentBuf) {
+            blendAdjustment(parentBuf, buffer, group.opacity, group.mask);
+          }
+        } else {
+          compositeGroup(parent, group, buffer);
+        }
+      }
       continue;
     }
 
@@ -120,7 +219,20 @@ function renderLayers(doc: PaintDocument, out: Uint8ClampedArray): void {
       }
       if (children.length) {
         activeGroups.add(layer);
-        stack.push({ layers: children, index: 0, group: layer, skippedCycles });
+        if (layer.blendMode === 'pass-through') {
+          // Pass-through group: children composite directly onto a snapshot of the parent backdrop,
+          // then lerp back by group opacity/mask so adjustment layers and blend modes see the parent backdrop.
+          const parentBuf = frame.buffer ??= allocateBuffer();
+          stack.push({
+            layers: children,
+            index: 0,
+            group: layer,
+            skippedCycles,
+            buffer: layer.opacity === 1 && !layer.mask ? parentBuf : parentBuf.slice(),
+          });
+        } else {
+          stack.push({ layers: children, index: 0, group: layer, skippedCycles });
+        }
       }
       continue;
     }
@@ -248,7 +360,8 @@ export function blendBuffer(
   mask?: Uint8ClampedArray,
   clipMask?: Uint8ClampedArray | null,
 ): void {
-  const blend = BLENDS[blendMode] ?? BLENDS.normal;
+  const isNonSep = NON_SEPARABLE.has(blendMode);
+  const blend = BLENDS[blendMode] ?? BLENDS.normal!;
   for (let i = 0, p = 0; i < src.length; i += 4, p++) {
     let sa = (src[i + 3] / 255) * opacity;
     if (sa <= 0) continue;
@@ -259,9 +372,19 @@ export function blendBuffer(
     const sr = src[i] / 255, sg = src[i + 1] / 255, sb = src[i + 2] / 255;
     const dr = out[i] / 255, dg = out[i + 1] / 255, db = out[i + 2] / 255;
     // Blended source color (only meaningful where backdrop is opaque).
-    const br = da > 0 ? blend(dr, sr) : sr;
-    const bg2 = da > 0 ? blend(dg, sg) : sg;
-    const bb = da > 0 ? blend(db, sb) : sb;
+    let br: number, bg2: number, bb: number;
+    if (da > 0) {
+      if (isNonSep) {
+        const res = blendNonSeparable(blendMode, dr, dg, db, sr, sg, sb)!;
+        br = res[0]; bg2 = res[1]; bb = res[2];
+      } else {
+        br = blend(dr, sr);
+        bg2 = blend(dg, sg);
+        bb = blend(db, sb);
+      }
+    } else {
+      br = sr; bg2 = sg; bb = sb;
+    }
     // Mix blended vs raw source by backdrop alpha (per W3C compositing).
     const mr = (1 - da) * sr + da * br;
     const mg = (1 - da) * sg + da * bg2;
