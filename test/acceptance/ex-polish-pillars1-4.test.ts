@@ -8,7 +8,7 @@ import {
 } from '../../src/domain/canvas-handles';
 import { generatePanelLayout } from '../../src/domain/manga/panel-auto-layout';
 import type { BalloonSpec } from '../../src/domain/manga/balloon';
-import { createBuiltinCubeProp, parseObjMesh } from '../../src/domain/scene3d/mesh-loader';
+import { createBuiltinCubeProp, parseGltfMesh, parseObjMesh } from '../../src/domain/scene3d/mesh-loader';
 import { renderMeshToGBuffer } from '../../src/domain/scene3d/software-mesh-rasterizer';
 import { convertLtRegion } from '../../src/domain/scene3d/lt-conversion';
 import {
@@ -19,8 +19,11 @@ import {
 } from '../../src/color/cmyk';
 import { exportStreamingPdf } from '../../src/io/pdf';
 import {
+  exportTimelapseFolderNative,
+  getDefaultProjectsDirNative,
   getDesktopAppInfo,
   isTauriDesktop,
+  nativeSha256,
   readBinaryFileNative,
   saveBinaryFileNative,
 } from '../../src/platform/browser/tauri-bridge';
@@ -96,6 +99,21 @@ describe('Pillar 2: Zero-Dependency OBJ Mesh Loader & Software 3D Rasterizer -> 
 
     const lt = convertLtRegion(gbuffer, 0, 0, 96, 96, { toneLevels: 3 });
     expect(lt.vectorPolylines.length).toBeGreaterThan(0);
+
+    // glTF 2.0 embedded base64 buffer triangle roundtrip
+    const posF32 = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+    const b64 = Buffer.from(posF32.buffer).toString('base64');
+    const gltf = JSON.stringify({
+      buffers: [{ uri: `data:application/octet-stream;base64,${b64}` }],
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: posF32.byteLength }],
+      accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: 'VEC3' }],
+      meshes: [{ name: 'TriMesh', primitives: [{ attributes: { POSITION: 0 } }] }],
+    });
+    const parsedGltf = parseGltfMesh(gltf);
+    expect(parsedGltf.name).toBe('TriMesh');
+    expect(parsedGltf.indices.length).toBe(3);
+    expect(parsedGltf.positions[3]).toBeCloseTo(1, 5);
+    expect(parsedGltf.positions[7]).toBeCloseTo(1, 5);
   });
 });
 
@@ -144,6 +162,9 @@ describe('Pillar 4: Rust / Tauri v2 Native IPC Bridge', () => {
       }
       if (cmd === 'save_binary_file') return 4;
       if (cmd === 'read_binary_file') return [80, 75, 3, 4];
+      if (cmd === 'native_sha256') return 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
+      if (cmd === 'get_default_projects_dir') return '/home/user/HITPaintProjects';
+      if (cmd === 'export_timelapse_folder') return 2;
       return null;
     });
 
@@ -154,6 +175,16 @@ describe('Pillar 4: Rust / Tauri v2 Native IPC Bridge', () => {
       expect(info?.runtime).toBe('Rust / Tauri v2');
       expect(await saveBinaryFileNative('/tmp/a.hitbook', new Uint8Array([1, 2, 3, 4]))).toBe(4);
       expect(await readBinaryFileNative('/tmp/a.hitbook')).toEqual(new Uint8Array([80, 75, 3, 4]));
+      expect(await nativeSha256(new Uint8Array([97, 98, 99]))).toBe(
+        'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+      );
+      expect(await getDefaultProjectsDirNative()).toBe('/home/user/HITPaintProjects');
+      expect(
+        await exportTimelapseFolderNative('/tmp/tl', [
+          { name: 'f1.rgba', data: new Uint8Array([1, 2, 3, 4]) },
+          { name: 'f2.rgba', data: new Uint8Array([5, 6, 7, 8]) },
+        ]),
+      ).toBe(2);
     } finally {
       vi.unstubAllGlobals();
     }

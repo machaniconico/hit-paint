@@ -89,3 +89,113 @@ export function createBuiltinCubeProp(size = 1.0, name = '3D Cube Prop'): Mesh3D
   const triangleObjectIds = new Uint32Array(indices.length / 3).fill(1);
   return { name, positions, indices, triangleObjectIds };
 }
+
+const B64_LOOKUP = (() => {
+  const table = new Int16Array(128).fill(-1);
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  for (let i = 0; i < chars.length; i += 1) {
+    table[chars.charCodeAt(i)] = i;
+  }
+  return table;
+})();
+
+function decodeBase64Bytes(b64: string): Uint8Array {
+  const clean = b64.replace(/[^A-Za-z0-9+/=]/g, '');
+  let pad = 0;
+  if (clean.endsWith('==')) pad = 2;
+  else if (clean.endsWith('=')) pad = 1;
+  const outLen = Math.max(0, ((clean.length * 3) >> 2) - pad);
+  const out = new Uint8Array(outLen);
+  let outIdx = 0;
+  for (let i = 0; i < clean.length; i += 4) {
+    const c0 = B64_LOOKUP[clean.charCodeAt(i)] & 63;
+    const c1 = B64_LOOKUP[clean.charCodeAt(i + 1)] & 63;
+    const c2 = i + 2 < clean.length && clean[i + 2] !== '=' ? B64_LOOKUP[clean.charCodeAt(i + 2)] & 63 : 0;
+    const c3 = i + 3 < clean.length && clean[i + 3] !== '=' ? B64_LOOKUP[clean.charCodeAt(i + 3)] & 63 : 0;
+    const triple = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+    if (outIdx < outLen) out[outIdx++] = (triple >>> 16) & 0xff;
+    if (outIdx < outLen) out[outIdx++] = (triple >>> 8) & 0xff;
+    if (outIdx < outLen) out[outIdx++] = triple & 0xff;
+  }
+  return out;
+}
+
+/**
+ * Parse a glTF 2.0 JSON file (`.gltf` with embedded base64 data URI buffers)
+ * into a triangulated `Mesh3D` (zero external dependencies).
+ */
+export function parseGltfMesh(gltfJson: string, defaultName = 'glTF Mesh'): Mesh3D {
+  const root = JSON.parse(gltfJson) as {
+    buffers?: Array<{ uri?: string }>;
+    bufferViews?: Array<{ buffer: number; byteOffset?: number; byteLength: number }>;
+    accessors?: Array<{ bufferView: number; byteOffset?: number; componentType: number; count: number; type: string }>;
+    meshes?: Array<{ name?: string; primitives: Array<{ attributes: { POSITION?: number }; indices?: number }> }>;
+  };
+
+  const rawBuffers: Uint8Array[] = (root.buffers ?? []).map((b) => {
+    if (!b.uri || !b.uri.includes('base64,')) {
+      throw new Error('GLTF_EXTERNAL_BUFFER_UNSUPPORTED: embed buffer as data URI');
+    }
+    return decodeBase64Bytes(b.uri.split('base64,')[1]);
+  });
+
+  const positions: number[] = [];
+  const indices: number[] = [];
+  const triObjIds: number[] = [];
+  let objId = 0;
+  let name = defaultName;
+
+  for (const mesh of root.meshes ?? []) {
+    if (mesh.name) name = mesh.name;
+    for (const prim of mesh.primitives) {
+      objId += 1;
+      const posAccIdx = prim.attributes.POSITION;
+      if (posAccIdx === undefined || !root.accessors || !root.bufferViews) continue;
+      const posAcc = root.accessors[posAccIdx];
+      const posView = root.bufferViews[posAcc.bufferView];
+      const buf = rawBuffers[posView.buffer];
+      const baseOff = (posView.byteOffset ?? 0) + (posAcc.byteOffset ?? 0);
+      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      const vertexBase = positions.length / 3;
+
+      for (let i = 0; i < posAcc.count; i += 1) {
+        const o = baseOff + i * 12;
+        positions.push(dv.getFloat32(o, true), dv.getFloat32(o + 4, true), dv.getFloat32(o + 8, true));
+      }
+
+      if (prim.indices !== undefined) {
+        const idxAcc = root.accessors[prim.indices];
+        const idxView = root.bufferViews[idxAcc.bufferView];
+        const ibuf = rawBuffers[idxView.buffer];
+        const ioff = (idxView.byteOffset ?? 0) + (idxAcc.byteOffset ?? 0);
+        const idv = new DataView(ibuf.buffer, ibuf.byteOffset, ibuf.byteLength);
+        const triCount = Math.floor(idxAcc.count / 3);
+        for (let t = 0; t < triCount; t += 1) {
+          for (let k = 0; k < 3; k += 1) {
+            const n = t * 3 + k;
+            const vIdx = idxAcc.componentType === 5125
+              ? idv.getUint32(ioff + n * 4, true)
+              : idxAcc.componentType === 5123
+                ? idv.getUint16(ioff + n * 2, true)
+                : idv.getUint8(ioff + n);
+            indices.push(vertexBase + vIdx);
+          }
+          triObjIds.push(objId);
+        }
+      } else {
+        const triCount = Math.floor(posAcc.count / 3);
+        for (let t = 0; t < triCount; t += 1) {
+          indices.push(vertexBase + t * 3, vertexBase + t * 3 + 1, vertexBase + t * 3 + 2);
+          triObjIds.push(objId);
+        }
+      }
+    }
+  }
+
+  return {
+    name,
+    positions: new Float32Array(positions),
+    indices: new Uint32Array(indices),
+    triangleObjectIds: new Uint32Array(triObjIds),
+  };
+}

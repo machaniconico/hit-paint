@@ -15,7 +15,9 @@ import { useStore } from '../../state/store';
 import { BLEND_MODES, type BlendMode, type RGBA } from '../../types';
 import type { ScreentoneShape } from '../../domain/manga/screentone';
 import type { PanelTemplateId, RectPanel } from '../../domain/manga/panel-auto-layout';
-import type { BalloonBodyShape, BalloonTailStyle } from '../../domain/manga/balloon';
+import type { BalloonBodyShape, BalloonSpec, BalloonTailStyle } from '../../domain/manga/balloon';
+import type { CanvasHandle } from '../../domain/canvas-handles';
+import type { Mesh3D } from '../../domain/scene3d/mesh-loader';
 import type { ExpressionColorMode } from '../../domain/workflow/layer-expression';
 import type { AutoActionSet } from '../../domain/workflow/auto-action';
 import type { VectorEraserMode } from '../../vector/vector-eraser';
@@ -77,6 +79,14 @@ export function ExStudioDock() {
   const [balloonShape, setBalloonShape] = useState<BalloonBodyShape>('ellipse');
   const [balloonTail, setBalloonTail] = useState<BalloonTailStyle>('straight');
   const [balloonText, setBalloonText] = useState('セリフ');
+  const [activeBalloon, setActiveBalloon] = useState<BalloonSpec | null>(null);
+  const [balloonLayerId, setBalloonLayerId] = useState<string | null>(null);
+  const [handlesVisible, setHandlesVisible] = useState(true);
+  const draggingHandleRef = useRef<CanvasHandle | null>(null);
+  const panelsRef = useRef<RectPanel[]>([]);
+  const balloonRef = useRef<BalloonSpec | null>(null);
+  panelsRef.current = currentPanels;
+  balloonRef.current = activeBalloon;
   const [storySearch, setStorySearch] = useState('');
   const [storyReplace, setStoryReplace] = useState('');
 
@@ -90,6 +100,14 @@ export function ExStudioDock() {
   const [objPitchDeg, setObjPitchDeg] = useState(18);
   const [cmykPdfMode, setCmykPdfMode] = useState(true);
   const [desktopRuntime, setDesktopRuntime] = useState<string | null>(null);
+  const preview3dCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const preview3dDragRef = useRef<{ x: number; y: number; yaw: number; pitch: number } | null>(null);
+  const loadedMeshRef = useRef<Mesh3D | null>(null);
+  const [loadedMeshName, setLoadedMeshName] = useState<string>('Cube Prop');
+
+  // Sub View Reference Image & Eyedropper
+  const subViewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [subViewLoaded, setSubViewLoaded] = useState(false);
 
   // Animation EX controls
   const [animFpsChoice, setAnimFpsChoice] = useState<'24' | '23.976' | '12'>('24');
@@ -147,6 +165,32 @@ export function ExStudioDock() {
     });
   }, [primary.r, primary.g, primary.b]);
 
+  // Render live 140x140 3D orbit preview when on 3D/LT tab
+  useEffect(() => {
+    if (activeTab !== 'subview') return;
+    const canvas = preview3dCanvasRef.current;
+    if (!canvas) return;
+    let cancelled = false;
+    void Promise.all([
+      import('../../domain/scene3d/mesh-loader'),
+      import('../../domain/scene3d/software-mesh-rasterizer'),
+    ]).then(([{ createBuiltinCubeProp }, { renderMeshToGBuffer }]) => {
+      if (cancelled) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx || typeof ctx.createImageData !== 'function') return;
+      const mesh = loadedMeshRef.current ?? createBuiltinCubeProp(1.2);
+      const { shadedRgba } = renderMeshToGBuffer(mesh, 140, 140, {
+        yawDeg: objYawDeg,
+        pitchDeg: objPitchDeg,
+        distanceM: camDistM,
+      });
+      const img = ctx.createImageData(140, 140);
+      img.data.set(shadedRgba);
+      ctx.putImageData(img, 0, 0);
+    });
+    return () => { cancelled = true; };
+  }, [activeTab, objYawDeg, objPitchDeg, camDistM, loadedMeshName]);
+
   // Auto-capture Timelapse frames whenever `rev` increments while timelapseOn is true
   useEffect(() => {
     if (!timelapseOn) {
@@ -198,8 +242,11 @@ export function ExStudioDock() {
       import('../../tools/smart-fill'),
       import('../../vector/vector-eraser'),
       import('../../vector/vector-layer'),
+      import('../../domain/canvas-handles'),
+      import('../../domain/manga/panel-auto-layout'),
+      import('../../domain/manga/balloon'),
       perspSnapOn ? import('../../domain/scene3d/perspective-ruler') : Promise.resolve(null),
-    ]).then(([sf, ve, vl, pr]) => {
+    ]).then(([sf, ve, vl, ch, pal, bal, pr]) => {
       if (cancelled) return;
       smartFillFn = sf.floodFillAdvanced;
       vectorEraseFn = ve.eraseVectorLayer;
@@ -208,6 +255,18 @@ export function ExStudioDock() {
         perspBuildFn = pr.buildPerspectiveRuler;
         perspSnapFn = pr.snapPointToPerspectiveRuler;
       }
+
+      const collectHandles = (): CanvasHandle[] => {
+        if (!handlesVisible) return [];
+        const all: CanvasHandle[] = [];
+        if (panelsRef.current.length > 1) {
+          all.push(...ch.extractPanelGutterHandles(panelsRef.current, panelGutter));
+        }
+        if (balloonRef.current) {
+          all.push(...ch.extractBalloonHandles(balloonRef.current));
+        }
+        return all;
+      };
 
       registerCanvasRulerBridge({
         snapPoint: perspSnapOn
@@ -231,19 +290,79 @@ export function ExStudioDock() {
               return res.snapped;
             }
           : undefined,
-        drawOverlay: perspSnapOn
-          ? (ctx, w, h, zoom) => {
-              ctx.save();
-              ctx.lineWidth = 1 / zoom;
-              ctx.strokeStyle = '#a855f7';
-              ctx.setLineDash([4 / zoom, 4 / zoom]);
+        drawOverlay: (ctx, w, h, zoom) => {
+          if (perspSnapOn) {
+            ctx.save();
+            ctx.lineWidth = 1 / zoom;
+            ctx.strokeStyle = '#a855f7';
+            ctx.setLineDash([4 / zoom, 4 / zoom]);
+            ctx.beginPath();
+            ctx.moveTo(0, h * 0.5);
+            ctx.lineTo(w, h * 0.5);
+            ctx.stroke();
+            ctx.restore();
+          }
+          const handles = collectHandles();
+          if (handles.length > 0 && typeof ctx.arc === 'function') {
+            ctx.save();
+            const r = 6 / zoom;
+            ctx.lineWidth = 1.5 / zoom;
+            for (const hd of handles) {
               ctx.beginPath();
-              ctx.moveTo(0, h * 0.5);
-              ctx.lineTo(w, h * 0.5);
+              ctx.arc(hd.x, hd.y, r, 0, Math.PI * 2);
+              ctx.fillStyle = hd.kind === 'panel-gutter' ? '#38bdf8' : '#fb923c';
+              ctx.fill();
+              ctx.strokeStyle = '#ffffff';
               ctx.stroke();
-              ctx.restore();
             }
-          : undefined,
+            ctx.restore();
+          }
+        },
+        onHandle: (phase, x, y) => {
+          if (phase === 'down') {
+            const hit = ch.hitTestCanvasHandles(collectHandles(), x, y, 14);
+            if (!hit) return false;
+            draggingHandleRef.current = hit;
+            return true;
+          }
+          if (phase === 'move') {
+            const active = draggingHandleRef.current;
+            if (!active) return false;
+            const s = useStore.getState();
+            if (active.kind === 'panel-gutter' && panelLayerId) {
+              const nextPanels = ch.dragPanelGutterHandle(panelsRef.current, active, x, y, panelGutter);
+              const layer = s.doc.layers.find((l) => l.id === panelLayerId);
+              if (layer?.pixels) {
+                layer.pixels.fill(0);
+                pal.rasterizePanelBorders(nextPanels, layer.pixels, s.doc.width, s.doc.height);
+                panelsRef.current = nextPanels;
+                setCurrentPanels(nextPanels);
+                s.bump();
+              }
+              return true;
+            }
+            if ((active.kind === 'balloon-center' || active.kind === 'balloon-tail') && balloonRef.current && balloonLayerId) {
+              const nextBal = ch.dragBalloonHandle(balloonRef.current, active, x, y);
+              const layer = s.doc.layers.find((l) => l.id === balloonLayerId);
+              if (layer?.pixels) {
+                const rgba = bal.rasterizeBalloon(nextBal, s.doc.width, s.doc.height);
+                layer.pixels.set(rgba);
+                balloonRef.current = nextBal;
+                setActiveBalloon(nextBal);
+                s.bump();
+              }
+              return true;
+            }
+            return true;
+          }
+          if (phase === 'up') {
+            if (!draggingHandleRef.current) return false;
+            draggingHandleRef.current = null;
+            setStatusMsg('ハンドル操作を確定しました');
+            return true;
+          }
+          return false;
+        },
         onFillAt: smartFillOn
           ? (x, y) => {
               if (!smartFillFn) return false;
@@ -296,7 +415,7 @@ export function ExStudioDock() {
       cancelled = true;
       registerCanvasRulerBridge(null);
     };
-  }, [perspSnapOn, smartFillOn, gapClosePx, areaScalingPx, vectorEraserMode]);
+  }, [perspSnapOn, smartFillOn, gapClosePx, areaScalingPx, vectorEraserMode, handlesVisible, panelGutter, panelLayerId, balloonLayerId]);
 
   const recordMacroStep = (action: string, params?: Record<string, unknown>) => {
     if (isRecordingAction) {
@@ -507,31 +626,30 @@ export function ExStudioDock() {
     if (!layer?.pixels) return;
     const { width, height } = state.doc;
     const before = layer.pixels.slice();
-    const rgba = rasterizeBalloon(
-      {
-        id: `balloon-${Date.now()}`,
-        shape: balloonShape,
-        cx: width * 0.5,
-        cy: height * 0.42,
-        rx: Math.max(24, width * 0.22),
-        ry: Math.max(18, height * 0.14),
-        tails: [{
-          style: balloonTail,
-          baseAngleRad: Math.PI / 2,
-          baseWidthPx: Math.max(10, width * 0.06),
-          tipX: width * 0.5,
-          tipY: height * 0.68,
-        }],
-        fillColor: { r: 255, g: 255, b: 255, a: 255 },
-        strokeColor: { r: 0, g: 0, b: 0, a: 255 },
-        strokeWidth: 2,
-        text: balloonText,
-        vertical: true,
-      },
-      width,
-      height,
-    );
+    const spec: BalloonSpec = {
+      id: `balloon-${Date.now()}`,
+      shape: balloonShape,
+      cx: width * 0.5,
+      cy: height * 0.42,
+      rx: Math.max(24, width * 0.22),
+      ry: Math.max(18, height * 0.14),
+      tails: [{
+        style: balloonTail,
+        baseAngleRad: Math.PI / 2,
+        baseWidthPx: Math.max(10, width * 0.06),
+        tipX: width * 0.5,
+        tipY: height * 0.68,
+      }],
+      fillColor: { r: 255, g: 255, b: 255, a: 255 },
+      strokeColor: { r: 0, g: 0, b: 0, a: 255 },
+      strokeWidth: 2,
+      text: balloonText,
+      vertical: true,
+    };
+    const rgba = rasterizeBalloon(spec, width, height);
     layer.pixels.set(rgba);
+    setActiveBalloon(spec);
+    setBalloonLayerId(layer.id);
     setLayerProps(layer.id, { name: `フキダシ(${balloonText.slice(0, 6)})`, role: 'balloon' });
     commitEdit('フキダシ作成', layer.id, before);
     setStatusMsg(`フキダシを作成 (${balloonShape}/${balloonTail})`);
@@ -644,7 +762,11 @@ export function ExStudioDock() {
     const { createBuiltinCubeProp, parseObjMesh } = await import('../../domain/scene3d/mesh-loader');
     const { renderMeshToGBuffer } = await import('../../domain/scene3d/software-mesh-rasterizer');
     const { convertLtRegion } = await import('../../domain/scene3d/lt-conversion');
-    const mesh = objText ? parseObjMesh(objText, 'Imported OBJ') : createBuiltinCubeProp(1.2);
+    const mesh = objText ? parseObjMesh(objText, 'Imported OBJ') : (loadedMeshRef.current ?? createBuiltinCubeProp(1.2));
+    if (objText) {
+      loadedMeshRef.current = mesh;
+      setLoadedMeshName(mesh.name);
+    }
     const { width, height } = useStore.getState().doc;
     const { gbuffer, shadedRgba } = renderMeshToGBuffer(mesh, width, height, {
       yawDeg: objYawDeg,
@@ -672,9 +794,49 @@ export function ExStudioDock() {
 
   const handleImportObjFile = async () => {
     const { pickFile } = await import('../../io/files');
-    const picked = await pickFile('.obj');
+    const picked = await pickFile('.obj,.gltf');
     if (!picked) return;
-    await handleRender3dObjProp(new TextDecoder().decode(picked.buffer));
+    const text = new TextDecoder().decode(picked.buffer);
+    if (picked.name.toLowerCase().endsWith('.gltf')) {
+      const { parseGltfMesh } = await import('../../domain/scene3d/mesh-loader');
+      const { renderMeshToGBuffer } = await import('../../domain/scene3d/software-mesh-rasterizer');
+      const { convertLtRegion } = await import('../../domain/scene3d/lt-conversion');
+      const mesh = parseGltfMesh(text, picked.name);
+      loadedMeshRef.current = mesh;
+      setLoadedMeshName(mesh.name);
+      const { width, height } = useStore.getState().doc;
+      const { gbuffer, shadedRgba } = renderMeshToGBuffer(mesh, width, height, {
+        yawDeg: objYawDeg,
+        pitchDeg: objPitchDeg,
+        distanceM: camDistM,
+      });
+      const lt = convertLtRegion(gbuffer, 0, 0, width, height, { toneLevels: 3 });
+      addLayer();
+      const state = useStore.getState();
+      const layer = state.doc.layers.find((l) => l.id === state.doc.activeLayerId);
+      if (!layer?.pixels) return;
+      const before = layer.pixels.slice();
+      layer.pixels.set(shadedRgba);
+      for (let i = 0; i < lt.lineMask.length; i += 1) {
+        if (lt.lineMask[i] === 255) {
+          const o = i * 4;
+          layer.pixels[o] = 0; layer.pixels[o + 1] = 0; layer.pixels[o + 2] = 0; layer.pixels[o + 3] = 255;
+        }
+      }
+      setLayerProps(layer.id, { name: `3D(${mesh.name})`, role: 'scene3d' });
+      commitEdit('glTF 3D陰影+LT出力', layer.id, before);
+      setStatusMsg(`glTF読込完了 (${mesh.indices.length / 3}面)`);
+      return;
+    }
+    await handleRender3dObjProp(text);
+  };
+
+  const applyPosePreset = (preset: 'stand' | 'action' | 'raise' | 'lookup') => {
+    if (preset === 'stand') { setArmLeftDeg(0); setArmRightDeg(0); setHeadTiltDeg(0); setCamDistM(3.0); }
+    else if (preset === 'action') { setArmLeftDeg(-55); setArmRightDeg(70); setHeadTiltDeg(-15); setCamDistM(2.6); }
+    else if (preset === 'raise') { setArmLeftDeg(-85); setArmRightDeg(-85); setHeadTiltDeg(10); setCamDistM(3.2); }
+    else { setArmLeftDeg(20); setArmRightDeg(20); setHeadTiltDeg(-30); setCamDistM(2.2); }
+    setStatusMsg(`3Dポーズ適用: ${preset}`);
   };
 
   // --- Animation EX: Export Sequence ZIP64 ---
@@ -755,13 +917,75 @@ export function ExStudioDock() {
     setStatusMsg(`タイムラプスZIP64書出完了 (${entries.length}フレーム)`);
   };
 
-  // --- Book / PDF Actions ---
+  // --- Sub View Reference Image & Click-to-Eyedropper ---
+  const handleDrawDemoSubView = () => {
+    const canvas = subViewCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const palette = ['#e63946', '#f4a261', '#e9c46a', '#2a9d8f', '#457b9d', '#1d3557', '#ffcdb2', '#b5838d'];
+    const cellW = canvas.width / 4;
+    const cellH = canvas.height / 2;
+    palette.forEach((hex, idx) => {
+      ctx.fillStyle = hex;
+      ctx.fillRect((idx % 4) * cellW, Math.floor(idx / 4) * cellH, cellW, cellH);
+    });
+    setSubViewLoaded(true);
+    setStatusMsg('サブビュー: テスト参照パレット表示 (クリックでスポイト)');
+  };
+
+  const handleLoadSubViewImage = async () => {
+    const { pickFile } = await import('../../io/files');
+    const picked = await pickFile('image/*');
+    if (!picked) return;
+    const blob = new Blob([picked.buffer]);
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      const canvas = subViewCanvasRef.current;
+      const ctx = canvas?.getContext('2d');
+      if (canvas && ctx) {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        setSubViewLoaded(true);
+        setStatusMsg(`サブビュー読込: ${picked.name}`);
+      }
+      URL.revokeObjectURL(url);
+    };
+    img.src = url;
+  };
+
+  const handleSubViewPick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const canvas = subViewCanvasRef.current;
+    const ctx = canvas?.getContext('2d');
+    if (!canvas || !ctx || typeof ctx.getImageData !== 'function') return;
+    const rect = canvas.getBoundingClientRect();
+    const x = Math.max(0, Math.min(canvas.width - 1, Math.floor(((e.clientX - rect.left) / Math.max(1, rect.width)) * canvas.width)));
+    const y = Math.max(0, Math.min(canvas.height - 1, Math.floor(((e.clientY - rect.top) / Math.max(1, rect.height)) * canvas.height)));
+    const px = ctx.getImageData(x, y, 1, 1).data;
+    if (px[3] === 0) return;
+    setPrimary({ r: px[0], g: px[1], b: px[2], a: 255 });
+    setStatusMsg(`サブビュースポイト: rgb(${px[0]}, ${px[1]}, ${px[2]})`);
+  };
+
+  // --- Book / PDF Actions (Rust/Tauri Native Save + Web Fallback) ---
   const handleSaveHitbook = async () => {
     try {
       const { serializeHitbook } = await import('../../io/hitbook');
       const { downloadBlob } = await import('../../io/files');
+      const { isTauriDesktop, getDefaultProjectsDirNative, saveBinaryFileNative } = await import('../../platform/browser/tauri-bridge');
       const { archive, uniqueChunkCount } = serializeHitbook(project, { revision: Date.now() });
-      downloadBlob(new Blob([archive.buffer as ArrayBuffer], { type: 'application/octet-stream' }), `${project.name || 'book'}.hitbook`);
+      const fileName = `${project.name || 'book'}.hitbook`;
+      if (isTauriDesktop()) {
+        const dir = await getDefaultProjectsDirNative();
+        if (dir) {
+          const savedPath = `${dir}/${fileName}`;
+          const bytes = await saveBinaryFileNative(savedPath, archive);
+          setStatusMsg(`Rust保存完了: ${fileName} (${bytes} B / ${uniqueChunkCount}タイル)`);
+          return;
+        }
+      }
+      downloadBlob(new Blob([archive.buffer as ArrayBuffer], { type: 'application/octet-stream' }), fileName);
       setStatusMsg(`.hitbook 保存完了 (${uniqueChunkCount} タイル)`);
     } catch (err) {
       setStatusMsg(`保存エラー: ${err instanceof Error ? err.message : String(err)}`);
@@ -773,6 +997,7 @@ export function ExStudioDock() {
       const { exportStreamingPdf } = await import('../../io/pdf');
       const { composite } = await import('../../core/compositor');
       const { downloadBlob } = await import('../../io/files');
+      const { isTauriDesktop, getDefaultProjectsDirNative, saveBinaryFileNative } = await import('../../platform/browser/tauri-bridge');
       const sources = project.pages.map((page) => {
         const frame = composite(page).data;
         return {
@@ -787,7 +1012,16 @@ export function ExStudioDock() {
         };
       });
       const res = exportStreamingPdf(sources, { colorSpace: cmykPdfMode ? 'cmyk' : 'rgb', maxTac: 3.0 });
-      downloadBlob(new Blob([res.bytes.buffer as ArrayBuffer], { type: 'application/pdf' }), `${project.name || 'manga'}${cmykPdfMode ? '-cmyk' : ''}.pdf`);
+      const fileName = `${project.name || 'manga'}${cmykPdfMode ? '-cmyk' : ''}.pdf`;
+      if (isTauriDesktop()) {
+        const dir = await getDefaultProjectsDirNative();
+        if (dir) {
+          const bytes = await saveBinaryFileNative(`${dir}/${fileName}`, res.bytes);
+          setStatusMsg(`Rust PDF書出完了: ${fileName} (${res.pageCount}P / ${bytes} B)`);
+          return;
+        }
+      }
+      downloadBlob(new Blob([res.bytes.buffer as ArrayBuffer], { type: 'application/pdf' }), fileName);
       setStatusMsg(`PDF 書出完了 (${res.pageCount}P / ${cmykPdfMode ? 'DeviceCMYK' : 'DeviceRGB'})`);
     } catch (err) {
       setStatusMsg(`PDFエラー: ${err instanceof Error ? err.message : String(err)}`);
@@ -994,31 +1228,56 @@ export function ExStudioDock() {
         )}
 
         {activeTab === 'color' && (
-          <div className="ex-card">
-            <h4>混色パレット & カラーヒストリー</h4>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(9, 1fr)', gap: 2 }}>
-              {mixGrid.map((c, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  aria-label={`混色 ${idx + 1}`}
-                  style={{ height: 18, border: '1px solid #444', background: `rgb(${c.r},${c.g},${c.b})`, cursor: 'pointer' }}
-                  onClick={() => setPrimary(c)}
-                />
-              ))}
+          <>
+            <div className="ex-card">
+              <h4>混色パレット & カラーヒストリー</h4>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(9, 1fr)', gap: 2 }}>
+                {mixGrid.map((c, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    aria-label={`混色 ${idx + 1}`}
+                    style={{ height: 18, border: '1px solid #444', background: `rgb(${c.r},${c.g},${c.b})`, cursor: 'pointer' }}
+                    onClick={() => setPrimary(c)}
+                  />
+                ))}
+              </div>
+              <div className="ex-status">履歴 ({colorHistory.length}色)</div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
+                {colorHistory.map((c, i) => (
+                  <button
+                    key={i}
+                    type="button"
+                    style={{ width: 16, height: 16, border: '1px solid #555', background: `rgb(${c.r},${c.g},${c.b})`, cursor: 'pointer' }}
+                    onClick={() => setPrimary(c)}
+                  />
+                ))}
+              </div>
             </div>
-            <div className="ex-status">履歴 ({colorHistory.length}色)</div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
-              {colorHistory.map((c, i) => (
-                <button
-                  key={i}
-                  type="button"
-                  style={{ width: 16, height: 16, border: '1px solid #555', background: `rgb(${c.r},${c.g},${c.b})`, cursor: 'pointer' }}
-                  onClick={() => setPrimary(c)}
-                />
-              ))}
+
+            <div className="ex-card">
+              <h4>サブビュー (参照画像スポイト)</h4>
+              <canvas
+                ref={subViewCanvasRef}
+                width={160}
+                height={96}
+                aria-label="サブビュー参照画像"
+                onClick={handleSubViewPick}
+                style={{
+                  width: '100%',
+                  height: 96,
+                  background: '#1b1d24',
+                  border: '1px solid #3a3f4b',
+                  cursor: subViewLoaded ? 'crosshair' : 'default',
+                  display: 'block',
+                }}
+              />
+              <div className="ex-row">
+                <button type="button" className="ex-btn" onClick={() => void handleLoadSubViewImage()}>画像読込</button>
+                <button type="button" className="ex-btn" onClick={handleDrawDemoSubView}>参照色票</button>
+              </div>
             </div>
-          </div>
+          </>
         )}
 
         {activeTab === 'subview' && (
@@ -1042,13 +1301,46 @@ export function ExStudioDock() {
                 <input type="range" aria-label="3Dカメラ距離" min={1.5} max={6.0} step={0.1} value={camDistM} onChange={(e) => setCamDistM(Number(e.target.value))} />
               </label>
               <div className="ex-row">
+                <button type="button" className="ex-btn" onClick={() => applyPosePreset('stand')}>立ち</button>
+                <button type="button" className="ex-btn" onClick={() => applyPosePreset('action')}>アクション</button>
+                <button type="button" className="ex-btn" onClick={() => applyPosePreset('raise')}>挙手</button>
+                <button type="button" className="ex-btn" onClick={() => applyPosePreset('lookup')}>見上げ</button>
+              </div>
+              <div className="ex-row">
                 <button type="button" className="ex-btn primary" onClick={() => void handleRun3dLt('line')}>LT線画出力</button>
                 <button type="button" className="ex-btn" onClick={() => void handleRun3dLt('tone')}>LTトーン出力</button>
               </div>
             </div>
 
             <div className="ex-card">
-              <h4>3D OBJメッシュ読込 & 陰影+LT</h4>
+              <h4>3D OBJ / glTF プレビュー & 陰影+LT</h4>
+              <canvas
+                ref={preview3dCanvasRef}
+                width={140}
+                height={140}
+                aria-label="3Dオービットプレビュー"
+                onPointerDown={(e) => {
+                  preview3dDragRef.current = { x: e.clientX, y: e.clientY, yaw: objYawDeg, pitch: objPitchDeg };
+                }}
+                onPointerMove={(e) => {
+                  const drag = preview3dDragRef.current;
+                  if (!drag) return;
+                  setObjYawDeg(Math.max(-180, Math.min(180, Math.round(drag.yaw + (e.clientX - drag.x) * 1.2))));
+                  setObjPitchDeg(Math.max(-80, Math.min(80, Math.round(drag.pitch + (e.clientY - drag.y) * 0.8))));
+                }}
+                onPointerUp={() => { preview3dDragRef.current = null; }}
+                onPointerLeave={() => { preview3dDragRef.current = null; }}
+                style={{
+                  width: 140,
+                  height: 140,
+                  margin: '0 auto 6px',
+                  display: 'block',
+                  background: '#181a20',
+                  border: '1px solid #3a3f4b',
+                  cursor: 'grab',
+                }}
+              />
+              <div className="ex-status">モデル: {loadedMeshName} (ドラッグ回転可)</div>
               <label className="ex-row">
                 <span>Yaw ({objYawDeg}°)</span>
                 <input type="range" min={-180} max={180} value={objYawDeg} onChange={(e) => setObjYawDeg(Number(e.target.value))} />
@@ -1058,7 +1350,7 @@ export function ExStudioDock() {
                 <input type="range" min={-80} max={80} value={objPitchDeg} onChange={(e) => setObjPitchDeg(Number(e.target.value))} />
               </label>
               <div className="ex-row">
-                <button type="button" className="ex-btn" onClick={() => void handleImportObjFile()}>.OBJ 読込</button>
+                <button type="button" className="ex-btn" onClick={() => void handleImportObjFile()}>.OBJ/.glTF 読込</button>
                 <button type="button" className="ex-btn" onClick={() => void handleRender3dObjProp()}>3D小物テスト</button>
               </div>
             </div>
@@ -1126,6 +1418,10 @@ export function ExStudioDock() {
                 <button type="button" className="ex-btn" disabled={currentPanels.length < 2} onClick={() => void handleEqualizePanels()}>均等整列</button>
               </div>
               <button type="button" className="ex-btn" disabled={currentPanels.length === 0} onClick={() => void handleBleedFirstPanel()}>1コマ目を断ち切り</button>
+              <label className="ex-row">
+                <span>直接ハンドル表示</span>
+                <input type="checkbox" aria-label="直接ハンドル表示" checked={handlesVisible} onChange={(e) => setHandlesVisible(e.target.checked)} />
+              </label>
             </div>
 
             <div className="ex-card">

@@ -86,4 +86,43 @@ describe('EX Interactive Wiring: Animation EX, 3D Pose/LT, and Auto Timelapse UI
       container.remove();
     }
   });
+
+  it('exposes 3D orbit preview, pose presets, Sub View eyedropper canvas, and direct handle toggle', () => {
+    useStore.getState().newDocument(64, 64, 'EX Polish UI');
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      act(() => root.render(createElement(ExStudioDock)));
+
+      // 3D/LT tab: orbit preview canvas & pose preset
+      const tab3d = Array.from(container.querySelectorAll('[role="tab"]')).find(
+        (el) => el.textContent === '3D/LT',
+      ) as HTMLButtonElement;
+      act(() => tab3d.click());
+      expect(container.querySelector('canvas[aria-label="3Dオービットプレビュー"]')).not.toBeNull();
+      const actionPreset = Array.from(container.querySelectorAll('button')).find(
+        (el) => el.textContent === 'アクション',
+      ) as HTMLButtonElement;
+      act(() => actionPreset.click());
+      expect(container.textContent).toContain('3Dポーズ適用: action');
+
+      // カラー tab: Sub View reference image canvas
+      const colorTab = Array.from(container.querySelectorAll('[role="tab"]')).find(
+        (el) => el.textContent === 'カラー',
+      ) as HTMLButtonElement;
+      act(() => colorTab.click());
+      expect(container.querySelector('canvas[aria-label="サブビュー参照画像"]')).not.toBeNull();
+
+      // 作品/コマ tab: Direct handle visibility toggle
+      const pagesTab = Array.from(container.querySelectorAll('[role="tab"]')).find(
+        (el) => el.textContent === '作品/コマ',
+      ) as HTMLButtonElement;
+      act(() => pagesTab.click());
+      expect(container.querySelector('input[aria-label="直接ハンドル表示"]')).not.toBeNull();
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+    }
+  });
 });

@@ -45,3 +45,27 @@ export async function readBinaryFileNative(path: string): Promise<Uint8Array | n
   const arr = await tauri.invoke<number[]>('read_binary_file', { path });
   return new Uint8Array(arr);
 }
+
+export async function nativeSha256(bytes: Uint8Array): Promise<string | null> {
+  const tauri = getTauriInternals();
+  if (!tauri) return null;
+  return tauri.invoke<string>('native_sha256', { bytes: Array.from(bytes) });
+}
+
+export async function getDefaultProjectsDirNative(): Promise<string | null> {
+  const tauri = getTauriInternals();
+  if (!tauri) return null;
+  return tauri.invoke<string>('get_default_projects_dir');
+}
+
+export async function exportTimelapseFolderNative(
+  dir: string,
+  frames: ReadonlyArray<{ name: string; data: Uint8Array }>,
+): Promise<number | null> {
+  const tauri = getTauriInternals();
+  if (!tauri) return null;
+  return tauri.invoke<number>('export_timelapse_folder', {
+    dir,
+    frames: frames.map((f) => [f.name, Array.from(f.data)]),
+  });
+}

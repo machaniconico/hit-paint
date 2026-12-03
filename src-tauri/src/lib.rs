@@ -1,8 +1,95 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 const SUPPORTED_EXTENSIONS: &[&str] = &["hitbook", "hitproj", "psd", "clip", "sut", "png", "pdf"];
+
+// FIPS 180-4 SHA-256 round constants
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// Native Rust FIPS 180-4 SHA-256 returning lowercase 64-char hex digest.
+/// Used for high-speed `.hitbook` 256x256 tile content addressing.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    format!(
+        "{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]
+    )
+}
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct AppInfo {
@@ -21,8 +108,13 @@ pub struct ProjectFileEntry {
     pub extension: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct NamedFramePayload {
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
 /// Atomically write binary data to `dest` via a sibling temporary file + rename.
-/// Prevents half-written `.hitbook` / `.psd` / `.clip` / `.pdf` files on crash or power loss.
 pub fn atomic_write_bytes(dest: &Path, data: &[u8]) -> Result<usize, String> {
     if dest.as_os_str().is_empty() {
         return Err("EMPTY_PATH".to_string());
@@ -86,6 +178,29 @@ pub fn list_supported_files(dir: &Path) -> Result<Vec<ProjectFileEntry>, String>
     Ok(results)
 }
 
+/// Write sequential frames (e.g. timelapse / animation export) atomically into `dir`.
+pub fn export_frames_to_dir(dir: &Path, frames: &[NamedFramePayload]) -> Result<usize, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
+    let mut count = 0;
+    for frame in frames {
+        // Reject path traversal in frame filenames
+        if frame.name.contains('/') || frame.name.contains('\\') || frame.name.contains("..") {
+            return Err(format!("INVALID_FRAME_NAME: {}", frame.name));
+        }
+        atomic_write_bytes(&dir.join(&frame.name), &frame.bytes)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+pub fn resolve_default_projects_dir() -> PathBuf {
+    let base = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("Documents").join("HIT-Paint-EX")
+}
+
 #[tauri::command]
 fn app_info() -> AppInfo {
     AppInfo {
@@ -95,6 +210,16 @@ fn app_info() -> AppInfo {
         arch: std::env::consts::ARCH.to_string(),
         runtime: "Rust / Tauri v2".to_string(),
     }
+}
+
+#[tauri::command]
+fn native_sha256(bytes: Vec<u8>) -> String {
+    sha256_hex(&bytes)
+}
+
+#[tauri::command]
+fn get_default_projects_dir() -> String {
+    resolve_default_projects_dir().to_string_lossy().to_string()
 }
 
 #[tauri::command]
@@ -112,14 +237,22 @@ fn list_project_files(dir: String) -> Result<Vec<ProjectFileEntry>, String> {
     list_supported_files(&PathBuf::from(dir))
 }
 
+#[tauri::command]
+fn export_timelapse_folder(dir: String, frames: Vec<NamedFramePayload>) -> Result<usize, String> {
+    export_frames_to_dir(&PathBuf::from(dir), &frames)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             app_info,
+            native_sha256,
+            get_default_projects_dir,
             save_binary_file,
             read_binary_file,
             list_project_files,
+            export_timelapse_folder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running HIT Paint EX desktop application");
@@ -128,6 +261,18 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha256_matches_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
 
     #[test]
     fn atomic_write_and_read_roundtrip() {
@@ -157,6 +302,24 @@ mod tests {
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].name, "chapter1.hitbook");
         assert_eq!(listed[1].name, "cover.psd");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exports_timelapse_folder_and_blocks_path_traversal() {
+        let dir = std::env::temp_dir().join(format!("hitpaint-rust-tl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let frames = vec![
+            NamedFramePayload { name: "f0001.png".to_string(), bytes: vec![1, 2, 3] },
+            NamedFramePayload { name: "f0002.png".to_string(), bytes: vec![4, 5, 6] },
+        ];
+        assert_eq!(export_frames_to_dir(&dir, &frames).unwrap(), 2);
+        assert_eq!(fs::read(dir.join("f0002.png")).unwrap(), vec![4, 5, 6]);
+
+        let bad = vec![NamedFramePayload { name: "../escape.png".to_string(), bytes: vec![0] }];
+        assert!(export_frames_to_dir(&dir, &bad).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
