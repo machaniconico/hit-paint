@@ -43,6 +43,16 @@ type Gesture =
   | { type: 'shape'; startX: number; startY: number; lastX: number; lastY: number }
   | { type: 'lasso'; points: { x: number; y: number }[]; mode: SelectionCombineMode };
 
+export interface CanvasRulerBridge {
+  snapPoint?(anchor: { x: number; y: number } | null, pt: { x: number; y: number }): { x: number; y: number };
+  drawOverlay?(ctx: CanvasRenderingContext2D, docWidth: number, docHeight: number, zoom: number): void;
+}
+
+let activeRulerBridge: CanvasRulerBridge | null = null;
+export function registerCanvasRulerBridge(bridge: CanvasRulerBridge | null): void {
+  activeRulerBridge = bridge;
+}
+
 export function Canvas() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
@@ -65,6 +75,7 @@ export function Canvas() {
   const addShapeLayer = useStore((s) => s.addShapeLayer);
 
   const panState = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
+  const strokeAnchor = useRef<{ x: number; y: number } | null>(null);
   const gesture = useRef<Gesture | null>(null);
   const [gestureRev, forceDraw] = useReducer((n: number) => n + 1, 0);
 
@@ -170,6 +181,19 @@ export function Canvas() {
       for (const p of g.points) ctx.lineTo(p.x, p.y);
       ctx.stroke();
     }
+    const sym = useStore.getState().symmetry;
+    if (sym?.mode && sym.mode !== 'none' && typeof ctx.beginPath === 'function') {
+      ctx.lineWidth = 1 / viewport.zoom;
+      ctx.setLineDash([6 / viewport.zoom, 4 / viewport.zoom]);
+      ctx.strokeStyle = '#38bdf8';
+      ctx.beginPath();
+      if (sym.mode !== 'vertical') { ctx.moveTo(doc.width / 2, 0); ctx.lineTo(doc.width / 2, doc.height); }
+      if (sym.mode !== 'horizontal') { ctx.moveTo(0, doc.height / 2); ctx.lineTo(doc.width, doc.height / 2); }
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    activeRulerBridge?.drawOverlay?.(ctx, doc.width, doc.height, viewport.zoom);
+
     ctx.restore();
   }, [doc, viewport, marquee]);
 
@@ -199,10 +223,15 @@ export function Canvas() {
     return screenToDoc(e.clientX - rect.left, e.clientY - rect.top, viewport);
   };
 
-  const sampleFrom = (e: React.PointerEvent): PointerSample => {
-    const { x, y } = docPoint(e);
+  const sampleFrom = (e: React.PointerEvent, isStart = false): PointerSample => {
+    let pt = docPoint(e);
+    if (isStart) {
+      strokeAnchor.current = pt;
+    } else if (activeRulerBridge?.snapPoint) {
+      pt = activeRulerBridge.snapPoint(strokeAnchor.current, pt);
+    }
     return {
-      x, y,
+      x: pt.x, y: pt.y,
       pressure: e.pressure && e.pressure > 0 ? e.pressure : 0.5,
       tiltX: (e as any).tiltX, tiltY: (e as any).tiltY,
       t: e.timeStamp,
@@ -218,7 +247,7 @@ export function Canvas() {
       panState.current = { x: e.clientX, y: e.clientY, panX: viewport.panX, panY: viewport.panY };
       return;
     }
-    const s = sampleFrom(e);
+    const s = sampleFrom(e, true);
     const mode = selectionCombineMode(e);
     switch (tool) {
       case 'eyedropper': pickColorAt(s.x, s.y); break;

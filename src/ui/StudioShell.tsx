@@ -54,21 +54,9 @@ export function StudioShell({ children, showExDockByDefault = false }: StudioShe
       <button
         type="button"
         aria-label="EX Studio パレット切替"
-        title="EX Studio 12パレットを表示/非表示"
         onClick={() => setExDockOpen((v) => !v)}
-        style={{
-          position: 'fixed',
-          right: 8,
-          bottom: 8,
-          zIndex: 50,
-          background: 'var(--studio-accent-strong, #2f80ed)',
-          color: '#fff',
-          border: '1px solid var(--studio-accent, #4c9eff)',
-          borderRadius: 6,
-          padding: '4px 10px',
-          fontSize: 11,
-          cursor: 'pointer',
-        }}
+        className="ex-btn primary"
+        style={{ position: 'fixed', right: 8, bottom: 8, zIndex: 50 }}
       >
         {exDockOpen ? 'EX 閉じる' : 'EX Studio'}
       </button>

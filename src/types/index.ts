@@ -258,6 +258,16 @@ export interface Layer {
   mask?: Uint8ClampedArray;
   /** Optional EX semantic role (maintains backward compatibility with 3 LayerKind values). */
   role?: LayerRole;
+  /** Reference layer flag for cross-layer smart fill (CLIP STUDIO PAINT 参照レイヤー). */
+  isReference?: boolean;
+  /** Non-destructive expression color mode (カラー / グレー / モノクロ). */
+  expressionColor?: 'color' | 'gray' | 'monochrome';
+  /** Non-destructive border effect (境界効果・フチ取り). */
+  borderEffect?: {
+    enabled: boolean;
+    width: number;
+    color: RGBA;
+  };
   /** child layer ids, for kind==='group' */
   children?: LayerId[];
 }
