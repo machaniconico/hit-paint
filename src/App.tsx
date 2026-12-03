@@ -4,6 +4,7 @@ import { useStore, selectionCombineMode, type LayerEffectKind, type LiquifyMode 
 import { Canvas } from './ui/Canvas';
 import type { SelectionCombineMode } from './tools/selection';
 import { PageBar } from './ui/PageBar';
+import { StudioShell } from './ui/StudioShell';
 import { rgbaToHex, hexToRgba } from './color/color';
 import { toHex } from './color/swatches';
 import type { AdjustmentSpec, BlendMode, ToolId } from './types';
@@ -380,6 +381,7 @@ export function App() {
   });
 
   return (
+    <StudioShell>
     <div className="app">
       <header className="menubar">
         <span className="brand">HIT&nbsp;Paint</span>
@@ -1546,5 +1548,6 @@ export function App() {
         </aside>
       </div>
     </div>
+    </StudioShell>
   );
 }

@@ -1,0 +1,126 @@
+/* Phase 6: Dark Graphite Studio Design Tokens (WCAG AA >= 4.5:1, tabular-nums) */
+:root {
+  --studio-bg: #181a1f;
+  --studio-surface: #20232a;
+  --studio-panel: #252932;
+  --studio-panel-2: #2f3440;
+  --studio-border: #3c4252;
+  --studio-text: #e8ecf2;
+  --studio-muted: #a3adbf;
+  --studio-accent: #4c9eff;
+  --studio-accent-strong: #2f80ed;
+  --studio-danger: #f06565;
+  --studio-success: #45c486;
+
+  /* Map legacy CSS variables onto Dark Graphite Studio tokens */
+  --bg: var(--studio-bg);
+  --panel: var(--studio-panel);
+  --panel-2: var(--studio-panel-2);
+  --border: var(--studio-border);
+  --text: var(--studio-text);
+  --accent: var(--studio-accent);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.ex-dock {
+  display: flex;
+  flex-direction: column;
+  width: 268px;
+  min-width: 220px;
+  background: var(--studio-surface);
+  border-left: 1px solid var(--studio-border);
+  color: var(--studio-text);
+  font-size: 12px;
+  overflow: hidden;
+}
+
+.ex-dock-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 2px;
+  padding: 4px;
+  background: var(--studio-panel);
+  border-bottom: 1px solid var(--studio-border);
+}
+
+.ex-dock-tab {
+  background: var(--studio-panel-2);
+  color: var(--studio-muted);
+  border: 1px solid transparent;
+  border-radius: 4px;
+  padding: 4px 2px;
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ex-dock-tab[aria-selected="true"] {
+  color: var(--studio-text);
+  border-color: var(--studio-accent);
+  background: #27374d;
+}
+
+.ex-dock-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ex-card {
+  background: var(--studio-panel);
+  border: 1px solid var(--studio-border);
+  border-radius: 6px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ex-card h4 {
+  margin: 0;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--studio-muted);
+}
+
+.ex-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ex-btn {
+  background: var(--studio-panel-2);
+  color: var(--studio-text);
+  border: 1px solid var(--studio-border);
+  border-radius: 4px;
+  padding: 4px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.ex-btn:hover {
+  border-color: var(--studio-accent);
+}
+
+.ex-btn.primary {
+  background: var(--studio-accent-strong);
+  border-color: var(--studio-accent);
+  color: #ffffff;
+}
+
+.ex-status {
+  font-size: 11px;
+  color: var(--studio-muted);
+  font-variant-numeric: tabular-nums;
+}
