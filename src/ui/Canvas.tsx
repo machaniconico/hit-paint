@@ -46,6 +46,8 @@ type Gesture =
 export interface CanvasRulerBridge {
   snapPoint?(anchor: { x: number; y: number } | null, pt: { x: number; y: number }): { x: number; y: number };
   drawOverlay?(ctx: CanvasRenderingContext2D, docWidth: number, docHeight: number, zoom: number): void;
+  onFillAt?(x: number, y: number): boolean;
+  onVectorEraser?(x: number, y: number): boolean;
 }
 
 let activeRulerBridge: CanvasRulerBridge | null = null;
@@ -251,9 +253,9 @@ export function Canvas() {
     const mode = selectionCombineMode(e);
     switch (tool) {
       case 'eyedropper': pickColorAt(s.x, s.y); break;
-      case 'fill': floodFillAt(s.x, s.y); break;
+      case 'fill': if (!activeRulerBridge?.onFillAt?.(s.x, s.y)) floodFillAt(s.x, s.y); break;
+      case 'eraser': if (activeRulerBridge?.onVectorEraser?.(s.x, s.y)) break; beginStroke(s); break;
       case 'brush':
-      case 'eraser':
       case 'liquify': beginStroke(s); break;
       case 'move':
       case 'transform': gesture.current = { type: 'move', startX: s.x, startY: s.y, lastX: s.x, lastY: s.y }; break;

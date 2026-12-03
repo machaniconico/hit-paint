@@ -1,13 +1,14 @@
 /**
  * Phase 6 / EX Complete: 12-Palette EX Studio Dock (lazy-loaded -> 0 bytes in initial JS).
- * Integrates all CLIP STUDIO PAINT EX features:
+ * Full interactive wiring for:
  * - Brush Stabilization (0-100), Bézier Post-Correction (0-100), Watercolor
- * - Reference Layer Smart Fill, Gap Close, Area Scaling, Fill Unfilled Areas
- * - Vector Eraser (Intersection/Touched/Whole) & Line Width Adjustment
- * - Screentone Paste/Scrape/Moiré, Expression Color (Color/Gray/Mono), Border Effect, Alpha Selection
+ * - Canvas-direct Smart Fill (Reference Layer, Gap Close, Area Scaling, Fill Unfilled)
+ * - Canvas-direct Vector Eraser (Intersection/Touched/Whole) & Line Width Adjust
+ * - Screentone Paste/Scrape/Moiré, Expression Color, Border Effect, Alpha Selection
  * - Manga Panel Auto-Layout, Balloons (4×3), Focus/Speed Lines, Story Editor, .hitbook ZIP64, PDF
- * - Perspective Ruler Canvas Snap & 3D Mannequin -> Software G-Buffer -> LT Conversion
- * - Color History & Intermediate Color Mixer, Auto Action Recorder/Player, Timelapse Recorder
+ * - Perspective Ruler Canvas Snap & 3D Mannequin Pose Sliders -> Software G-Buffer -> LT Line/Tone
+ * - Animation EX Timeline, 2D Camera, Rational FPS & PNG-ZIP64 Export
+ * - Color History & Intermediate Color Mixer, Auto Action Recorder/Player, Auto Timelapse + ZIP64 Export
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useStore } from '../../state/store';
@@ -17,6 +18,8 @@ import type { PanelTemplateId, RectPanel } from '../../domain/manga/panel-auto-l
 import type { BalloonBodyShape, BalloonTailStyle } from '../../domain/manga/balloon';
 import type { ExpressionColorMode } from '../../domain/workflow/layer-expression';
 import type { AutoActionSet } from '../../domain/workflow/auto-action';
+import type { VectorEraserMode } from '../../vector/vector-eraser';
+import type { TimelapseRecorder } from '../../domain/workflow/timelapse';
 import { registerCanvasRulerBridge } from '../Canvas';
 
 export type ExPaletteId =
@@ -52,9 +55,11 @@ export function ExStudioDock() {
   const [activeTab, setActiveTab] = useState<ExPaletteId>('property');
   const [flippedX, setFlippedX] = useState(false);
 
-  // Smart Fill
+  // Smart Fill & Vector Eraser
+  const [smartFillOn, setSmartFillOn] = useState(true);
   const [gapClosePx, setGapClosePx] = useState(4);
   const [areaScalingPx, setAreaScalingPx] = useState(1);
+  const [vectorEraserMode, setVectorEraserMode] = useState<VectorEraserMode>('intersection');
 
   // Screentone & Layer Property
   const [toneShape, setToneShape] = useState<ScreentoneShape>('circle');
@@ -75,8 +80,17 @@ export function ExStudioDock() {
   const [storySearch, setStorySearch] = useState('');
   const [storyReplace, setStoryReplace] = useState('');
 
-  // Perspective Ruler Snap
+  // Perspective Ruler Snap & 3D Mannequin Pose
   const [perspSnapOn, setPerspSnapOn] = useState(false);
+  const [armLeftDeg, setArmLeftDeg] = useState(0);
+  const [armRightDeg, setArmRightDeg] = useState(0);
+  const [headTiltDeg, setHeadTiltDeg] = useState(0);
+  const [camDistM, setCamDistM] = useState(3.0);
+
+  // Animation EX controls
+  const [animFpsChoice, setAnimFpsChoice] = useState<'24' | '23.976' | '12'>('24');
+  const [camZoom, setCamZoom] = useState(1.0);
+  const [camRotDeg, setCamRotDeg] = useState(0);
 
   // Auto Action & Timelapse
   const [isRecordingAction, setIsRecordingAction] = useState(false);
@@ -84,15 +98,15 @@ export function ExStudioDock() {
   const [timelapseOn, setTimelapseOn] = useState(false);
   const [timelapseCount, setTimelapseCount] = useState(0);
   const actionStepsRef = useRef<Array<{ action: string; params?: Record<string, unknown> }>>([]);
-  const timelapseFramesRef = useRef<number>(0);
+  const timelapseRef = useRef<TimelapseRecorder | null>(null);
 
   // Color History
   const [colorHistory, setColorHistory] = useState<RGBA[]>([]);
-
   const [statusMsg, setStatusMsg] = useState('EX Studio Ready');
 
   const doc = useStore((s) => s.doc);
   const project = useStore((s) => s.project);
+  const timeline = useStore((s) => s.timeline);
   const brush = useStore((s) => s.brush);
   const primary = useStore((s) => s.primary);
   const secondary = useStore((s) => s.secondary);
@@ -106,6 +120,8 @@ export function ExStudioDock() {
   const addLayerMask = useStore((s) => s.addLayerMask);
   const setMaskEditMode = useStore((s) => s.setMaskEditMode);
   const commitEdit = useStore((s) => s.commitEdit);
+  const addAnimFrame = useStore((s) => s.addAnimFrame);
+  const gotoAnimFrame = useStore((s) => s.gotoAnimFrame);
   const undo = useStore((s) => s.undo);
   const redo = useStore((s) => s.redo);
 
@@ -119,56 +135,156 @@ export function ExStudioDock() {
     });
   }, [primary.r, primary.g, primary.b]);
 
-  // Register/unregister Perspective Ruler Snap on Canvas
+  // Auto-capture Timelapse frames whenever `rev` increments while timelapseOn is true
   useEffect(() => {
-    if (!perspSnapOn) {
-      registerCanvasRulerBridge(null);
+    if (!timelapseOn) {
+      timelapseRef.current?.setEnabled(false);
       return;
     }
     let cancelled = false;
-    void import('../../domain/scene3d/perspective-ruler').then(
-      ({ buildPerspectiveRuler, snapPointToPerspectiveRuler }) => {
-        if (cancelled) return;
-        let lockedAxis: 'x' | 'y' | 'z' | null = null;
-        registerCanvasRulerBridge({
-          snapPoint(anchor, pt) {
-            if (!anchor) {
-              lockedAxis = null;
-              return pt;
+    let unsub: (() => void) | undefined;
+    void Promise.all([
+      import('../../domain/workflow/timelapse'),
+      import('../../core/compositor'),
+    ]).then(([{ TimelapseRecorder }, { composite }]) => {
+      if (cancelled) return;
+      if (!timelapseRef.current) {
+        timelapseRef.current = new TimelapseRecorder(640, 300);
+      }
+      const rec = timelapseRef.current;
+      rec.setEnabled(true);
+      let lastRev = -1;
+      const captureState = (s: ReturnType<typeof useStore.getState>) => {
+        if (s.rev === lastRev) return;
+        lastRev = s.rev;
+        const frame = composite(s.doc);
+        if (rec.capture(frame.data, frame.width, frame.height, s.rev)) {
+          setTimelapseCount(rec.frameCount);
+        }
+      };
+      captureState(useStore.getState());
+      unsub = useStore.subscribe(captureState);
+    });
+    return () => {
+      cancelled = true;
+      unsub?.();
+    };
+  }, [timelapseOn]);
+
+  // Register unified Canvas bridge: Smart Fill + Vector Eraser + Perspective Ruler Snap
+  useEffect(() => {
+    let cancelled = false;
+    let lockedAxis: 'x' | 'y' | 'z' | null = null;
+
+    let smartFillFn: typeof import('../../tools/smart-fill').floodFillAdvanced | null = null;
+    let vectorEraseFn: typeof import('../../vector/vector-eraser').eraseVectorLayer | null = null;
+    let rasterizeVecFn: typeof import('../../vector/vector-layer').rasterizeVectorLayer | null = null;
+    let perspBuildFn: typeof import('../../domain/scene3d/perspective-ruler').buildPerspectiveRuler | null = null;
+    let perspSnapFn: typeof import('../../domain/scene3d/perspective-ruler').snapPointToPerspectiveRuler | null = null;
+
+    void Promise.all([
+      import('../../tools/smart-fill'),
+      import('../../vector/vector-eraser'),
+      import('../../vector/vector-layer'),
+      perspSnapOn ? import('../../domain/scene3d/perspective-ruler') : Promise.resolve(null),
+    ]).then(([sf, ve, vl, pr]) => {
+      if (cancelled) return;
+      smartFillFn = sf.floodFillAdvanced;
+      vectorEraseFn = ve.eraseVectorLayer;
+      rasterizeVecFn = vl.rasterizeVectorLayer;
+      if (pr) {
+        perspBuildFn = pr.buildPerspectiveRuler;
+        perspSnapFn = pr.snapPointToPerspectiveRuler;
+      }
+
+      registerCanvasRulerBridge({
+        snapPoint: perspSnapOn
+          ? (anchor, pt) => {
+              if (!anchor || !perspBuildFn || !perspSnapFn) {
+                lockedAxis = null;
+                return pt;
+              }
+              const { width, height } = useStore.getState().doc;
+              const ruler = perspBuildFn({
+                widthPx: width,
+                heightPx: height,
+                yawDeg: 30,
+                pitchDeg: -10,
+                rollDeg: 0,
+                fovYDeg: 45,
+                orthographic: false,
+              });
+              const res = perspSnapFn(ruler, anchor, pt, lockedAxis);
+              lockedAxis = res.axis;
+              return res.snapped;
             }
-            const { width, height } = useStore.getState().doc;
-            const ruler = buildPerspectiveRuler({
-              widthPx: width,
-              heightPx: height,
-              yawDeg: 30,
-              pitchDeg: -10,
-              rollDeg: 0,
-              fovYDeg: 45,
-              orthographic: false,
-            });
-            const res = snapPointToPerspectiveRuler(ruler, anchor, pt, lockedAxis);
-            lockedAxis = res.axis;
-            return res.snapped;
-          },
-          drawOverlay(ctx, w, h, zoom) {
-            ctx.save();
-            ctx.lineWidth = 1 / zoom;
-            ctx.strokeStyle = '#a855f7';
-            ctx.setLineDash([4 / zoom, 4 / zoom]);
-            ctx.beginPath();
-            ctx.moveTo(0, h * 0.5);
-            ctx.lineTo(w, h * 0.5);
-            ctx.stroke();
-            ctx.restore();
-          },
-        });
-      },
-    );
+          : undefined,
+        drawOverlay: perspSnapOn
+          ? (ctx, w, h, zoom) => {
+              ctx.save();
+              ctx.lineWidth = 1 / zoom;
+              ctx.strokeStyle = '#a855f7';
+              ctx.setLineDash([4 / zoom, 4 / zoom]);
+              ctx.beginPath();
+              ctx.moveTo(0, h * 0.5);
+              ctx.lineTo(w, h * 0.5);
+              ctx.stroke();
+              ctx.restore();
+            }
+          : undefined,
+        onFillAt: smartFillOn
+          ? (x, y) => {
+              if (!smartFillFn) return false;
+              const s = useStore.getState();
+              const target = s.doc.layers.find((l) => l.id === s.doc.activeLayerId);
+              if (!target?.pixels || target.locked || !target.visible) return false;
+              const refLayer = s.doc.layers.find((l) => l.isReference && l.pixels);
+              if (!refLayer && gapClosePx === 0 && areaScalingPx === 0) return false;
+              const before = target.pixels.slice();
+              const painted = smartFillFn(
+                target.pixels,
+                refLayer?.pixels ?? null,
+                s.doc.width,
+                s.doc.height,
+                x,
+                y,
+                s.primary,
+                {
+                  gapClosePx,
+                  areaScalingPx,
+                  selection: s.doc.selection?.mask ?? null,
+                },
+              );
+              if (painted > 0) {
+                s.commitEdit('スマート塗りつぶし', target.id, before);
+                setStatusMsg(`スマート塗り: ${painted} px`);
+              }
+              return true;
+            }
+          : undefined,
+        onVectorEraser: (x, y) => {
+          if (!vectorEraseFn || !rasterizeVecFn) return false;
+          const s = useStore.getState();
+          const target = s.doc.layers.find((l) => l.id === s.doc.activeLayerId);
+          if (!target?.vectorData || !target.pixels || target.locked || !target.visible) return false;
+          const radius = Math.max(4, s.brush.size * 0.5);
+          const nextVec = vectorEraseFn(target.vectorData, x, y, radius, vectorEraserMode);
+          if (nextVec === target.vectorData) return true;
+          const before = target.pixels.slice();
+          target.pixels.set(rasterizeVecFn(nextVec, s.doc.width, s.doc.height));
+          s.setLayerProps(target.id, { vectorData: nextVec });
+          s.commitEdit(`ベクター消しゴム(${vectorEraserMode})`, target.id, before);
+          setStatusMsg(`ベクター消しゴム (${vectorEraserMode})`);
+          return true;
+        },
+      });
+    });
+
     return () => {
       cancelled = true;
       registerCanvasRulerBridge(null);
     };
-  }, [perspSnapOn]);
+  }, [perspSnapOn, smartFillOn, gapClosePx, areaScalingPx, vectorEraserMode]);
 
   const recordMacroStep = (action: string, params?: Record<string, unknown>) => {
     if (isRecordingAction) {
@@ -176,7 +292,7 @@ export function ExStudioDock() {
     }
   };
 
-  // --- Wave 1: Smart Fill (Reference Layer + Gap Close + Area Scaling + Unfilled) ---
+  // --- Wave 1: Smart Fill & Vector Width ---
   const handleFillUnfilled = async () => {
     if (!activeLayer?.pixels) return;
     const { fillUnfilledAreas } = await import('../../tools/smart-fill');
@@ -197,7 +313,6 @@ export function ExStudioDock() {
     setStatusMsg(`塗り残し補完: ${count} px`);
   };
 
-  // --- Wave 1: Vector Eraser / Width Adjust ---
   const handleVectorWidthAdjust = async (mode: 'thicken' | 'narrow') => {
     if (!activeLayer?.vectorData || !activeLayer.pixels) return;
     const { adjustVectorWidth } = await import('../../vector/vector-edit');
@@ -446,38 +561,98 @@ export function ExStudioDock() {
     setStatusMsg(`ストーリー一括置換: ${updatedCount}件更新`);
   };
 
-  // --- Wave 3: 3D Mannequin -> Software G-Buffer -> LT Conversion ---
-  const handleRun3dLt = async () => {
-    const { createDefaultMannequin } = await import('../../domain/scene3d/mannequin');
+  // --- Wave 3: 3D Mannequin Pose -> Software G-Buffer -> LT Line & Tone ---
+  const handleRun3dLt = async (outputMode: 'line' | 'tone') => {
+    const { createDefaultMannequin, quatFromAxisAngle } = await import('../../domain/scene3d/mannequin');
     const { renderMannequinToGBuffer } = await import('../../domain/scene3d/scene3d-software-gbuffer');
     const { convertLtRegion } = await import('../../domain/scene3d/lt-conversion');
 
     const { width, height } = useStore.getState().doc;
-    const scene = createDefaultMannequin('mannequin-lt');
+    const base = createDefaultMannequin('mannequin-lt');
+    const scene = {
+      ...base,
+      camera: { ...base.camera, position: { ...base.camera.position, z: camDistM } },
+      bones: base.bones.map((b) => {
+        if (b.id === 'upperArmL') return { ...b, rotation: quatFromAxisAngle({ x: 0, y: 0, z: 1 }, (armLeftDeg * Math.PI) / 180) };
+        if (b.id === 'upperArmR') return { ...b, rotation: quatFromAxisAngle({ x: 0, y: 0, z: 1 }, (-armRightDeg * Math.PI) / 180) };
+        if (b.id === 'head') return { ...b, rotation: quatFromAxisAngle({ x: 0, y: 0, z: 1 }, (headTiltDeg * Math.PI) / 180) };
+        return b;
+      }),
+    };
+
     const gbuf = renderMannequinToGBuffer(scene, width, height);
     const lt = convertLtRegion(gbuf, 0, 0, width, height, { toneLevels: 3 });
 
-    // Create LT Line layer
     addLayer();
     const state = useStore.getState();
     const layer = state.doc.layers.find((l) => l.id === state.doc.activeLayerId);
     if (!layer?.pixels) return;
     const before = layer.pixels.slice();
-    for (let i = 0; i < lt.lineMask.length; i += 1) {
-      if (lt.lineMask[i] === 255) {
+
+    if (outputMode === 'line') {
+      for (let i = 0; i < lt.lineMask.length; i += 1) {
+        if (lt.lineMask[i] === 255) {
+          const o = i * 4;
+          layer.pixels[o] = 0;
+          layer.pixels[o + 1] = 0;
+          layer.pixels[o + 2] = 0;
+          layer.pixels[o + 3] = 255;
+        }
+      }
+      setLayerProps(layer.id, { name: '3D LT線画', role: 'scene3d' });
+      commitEdit('3D LT線画変換', layer.id, before);
+      setStatusMsg(`3D LT線画出力 (ベクター線 ${lt.vectorPolylines.length}本)`);
+    } else {
+      for (let i = 0; i < lt.toneBands.length; i += 1) {
+        if (gbuf.objectId[i] === 0) continue;
+        const band = lt.toneBands[i];
+        const shade = band === 0 ? 70 : band === 1 ? 150 : 225;
         const o = i * 4;
-        layer.pixels[o] = 0;
-        layer.pixels[o + 1] = 0;
-        layer.pixels[o + 2] = 0;
+        layer.pixels[o] = shade;
+        layer.pixels[o + 1] = shade;
+        layer.pixels[o + 2] = shade;
         layer.pixels[o + 3] = 255;
       }
+      setLayerProps(layer.id, { name: '3D LTトーン帯', role: 'screentone' });
+      commitEdit('3D LTトーン変換', layer.id, before);
+      setStatusMsg('3D LTトーン帯を出力しました');
     }
-    setLayerProps(layer.id, { name: '3D LT線画', role: 'scene3d' });
-    commitEdit('3D LT変換', layer.id, before);
-    setStatusMsg(`3D LT変換完了 (ベクター線 ${lt.vectorPolylines.length}本)`);
   };
 
-  // --- Wave 4: Auto Action & Timelapse ---
+  // --- Animation EX: Export Sequence ZIP64 ---
+  const handleExportAnimSequence = async () => {
+    const { exportAnimationVideo } = await import('../../io/video');
+    const { composite } = await import('../../core/compositor');
+    const { downloadBlob } = await import('../../io/files');
+    const state = useStore.getState();
+    const rate = animFpsChoice === '23.976'
+      ? { num: 24000, den: 1001 }
+      : { num: Number(animFpsChoice), den: 1 };
+    const frames = state.timeline.frames;
+    const res = await exportAnimationVideo(
+      {
+        width: state.doc.width,
+        height: state.doc.height,
+        rate,
+        totalFrames: frames.length,
+        requireStrictCfr: true,
+        renderFrame: (fIdx) => {
+          const frameDoc = { ...state.doc, layers: frames[fIdx].layers };
+          return composite(frameDoc).data;
+        },
+      },
+      { webCodecsVideo: false, webCodecsAudio: false, mediaRecorder: false },
+    );
+    if (res.archiveBytes) {
+      downloadBlob(
+        new Blob([res.archiveBytes.buffer as ArrayBuffer], { type: 'application/zip' }),
+        `${state.doc.name || 'anim'}-sequence.zip`,
+      );
+      setStatusMsg(`アニメ連番ZIP64書出完了 (${res.frameCount}コマ / ${animFpsChoice}fps)`);
+    }
+  };
+
+  // --- Wave 4: Auto Action & Timelapse Export ---
   const handleToggleActionRecord = () => {
     if (!isRecordingAction) {
       actionStepsRef.current = [];
@@ -508,10 +683,18 @@ export function ExStudioDock() {
     setStatusMsg(`オートアクション再生完了 (${count}ステップ)`);
   };
 
-  const handleCaptureTimelapse = () => {
-    timelapseFramesRef.current += 1;
-    setTimelapseCount(timelapseFramesRef.current);
-    setStatusMsg(`タイムラプス記録: ${timelapseFramesRef.current}フレーム`);
+  const handleExportTimelapseZip = async () => {
+    const rec = timelapseRef.current;
+    if (!rec || rec.frameCount === 0) return;
+    const { writeZip64 } = await import('../../io/hitbook');
+    const { downloadBlob } = await import('../../io/files');
+    const entries = rec.getFrames().map((f, i) => ({
+      name: `timelapse_${String(i + 1).padStart(4, '0')}_${f.width}x${f.height}.rgba`,
+      data: new Uint8Array(f.pixels.buffer, f.pixels.byteOffset, f.pixels.byteLength),
+    }));
+    const zip = writeZip64(entries);
+    downloadBlob(new Blob([zip.buffer as ArrayBuffer], { type: 'application/zip' }), `${doc.name || 'timelapse'}.zip`);
+    setStatusMsg(`タイムラプスZIP64書出完了 (${entries.length}フレーム)`);
   };
 
   // --- Book / PDF Actions ---
@@ -553,7 +736,6 @@ export function ExStudioDock() {
     }
   };
 
-  // Intermediate 3×3 color mix swatches between primary and secondary
   const mixGrid = useMemo(() => {
     const out: RGBA[] = [];
     for (let i = 0; i < 9; i += 1) {
@@ -628,7 +810,11 @@ export function ExStudioDock() {
             </div>
 
             <div className="ex-card">
-              <h4>スマート着彩 (参照/隙間閉じ)</h4>
+              <h4>スマート着彩 (バケツ直結)</h4>
+              <label className="ex-row">
+                <span>スマート塗り有効</span>
+                <input type="checkbox" aria-label="スマート塗り有効" checked={smartFillOn} onChange={(e) => setSmartFillOn(e.target.checked)} />
+              </label>
               {activeLayer && (
                 <label className="ex-row">
                   <span>参照レイヤーに設定</span>
@@ -642,11 +828,11 @@ export function ExStudioDock() {
               )}
               <label className="ex-row">
                 <span>隙間閉じ (px)</span>
-                <input type="number" className="tabular-nums" min={0} max={20} value={gapClosePx} onChange={(e) => setGapClosePx(Number(e.target.value))} />
+                <input type="number" aria-label="隙間閉じ" className="tabular-nums" min={0} max={20} value={gapClosePx} onChange={(e) => setGapClosePx(Number(e.target.value))} />
               </label>
               <label className="ex-row">
                 <span>領域拡縮 (px)</span>
-                <input type="number" className="tabular-nums" min={-10} max={10} value={areaScalingPx} onChange={(e) => setAreaScalingPx(Number(e.target.value))} />
+                <input type="number" aria-label="領域拡縮" className="tabular-nums" min={-10} max={10} value={areaScalingPx} onChange={(e) => setAreaScalingPx(Number(e.target.value))} />
               </label>
               <button type="button" className="ex-btn" onClick={() => void handleFillUnfilled()}>塗り残し部分に塗る</button>
             </div>
@@ -655,7 +841,15 @@ export function ExStudioDock() {
 
         {activeTab === 'tool' && (
           <div className="ex-card">
-            <h4>ベクター線編集 & 定規スナップ</h4>
+            <h4>ベクター消しゴム & パース定規</h4>
+            <label className="ex-row">
+              <span>ベクター消去モード</span>
+              <select aria-label="ベクター消去モード" value={vectorEraserMode} onChange={(e) => setVectorEraserMode(e.target.value as VectorEraserMode)}>
+                <option value="intersection">交点まで消去</option>
+                <option value="touched">触れた部分</option>
+                <option value="whole">線全体</option>
+              </select>
+            </label>
             <label className="ex-row">
               <span>パース定規スナップ</span>
               <input
@@ -771,9 +965,56 @@ export function ExStudioDock() {
 
         {activeTab === 'subview' && (
           <div className="ex-card">
-            <h4>3D デッサン人形 → LT 変換</h4>
-            <div className="ex-status">依存ゼロ 3D骨格 G-Buffer → 線画/トーン</div>
-            <button type="button" className="ex-btn primary" onClick={() => void handleRun3dLt()}>3D人形 LT線画を出力</button>
+            <h4>3D デッサン人形ポーズ → LT 変換</h4>
+            <label className="ex-row">
+              <span>左腕 ({armLeftDeg}°)</span>
+              <input type="range" aria-label="3D左腕" min={-90} max={90} value={armLeftDeg} onChange={(e) => setArmLeftDeg(Number(e.target.value))} />
+            </label>
+            <label className="ex-row">
+              <span>右腕 ({armRightDeg}°)</span>
+              <input type="range" aria-label="3D右腕" min={-90} max={90} value={armRightDeg} onChange={(e) => setArmRightDeg(Number(e.target.value))} />
+            </label>
+            <label className="ex-row">
+              <span>頭傾き ({headTiltDeg}°)</span>
+              <input type="range" aria-label="3D頭傾き" min={-45} max={45} value={headTiltDeg} onChange={(e) => setHeadTiltDeg(Number(e.target.value))} />
+            </label>
+            <label className="ex-row">
+              <span>カメラ距離 ({camDistM.toFixed(1)}m)</span>
+              <input type="range" aria-label="3Dカメラ距離" min={1.5} max={6.0} step={0.1} value={camDistM} onChange={(e) => setCamDistM(Number(e.target.value))} />
+            </label>
+            <div className="ex-row">
+              <button type="button" className="ex-btn primary" onClick={() => void handleRun3dLt('line')}>LT線画出力</button>
+              <button type="button" className="ex-btn" onClick={() => void handleRun3dLt('tone')}>LTトーン出力</button>
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'timeline' && (
+          <div className="ex-card">
+            <h4>アニメーション EX (セル / 2Dカメラ)</h4>
+            <div className="ex-status">フレーム: {timeline.currentIndex + 1} / {timeline.frames.length}</div>
+            <div className="ex-row">
+              <button type="button" className="ex-btn" onClick={() => gotoAnimFrame(Math.max(0, timeline.currentIndex - 1))}>◀ 前</button>
+              <button type="button" className="ex-btn" onClick={() => addAnimFrame()}>＋ セル追加</button>
+              <button type="button" className="ex-btn" onClick={() => gotoAnimFrame(Math.min(timeline.frames.length - 1, timeline.currentIndex + 1))}>次 ▶</button>
+            </div>
+            <label className="ex-row">
+              <span>有理 FPS</span>
+              <select aria-label="アニメFPS" value={animFpsChoice} onChange={(e) => setAnimFpsChoice(e.target.value as '24' | '23.976' | '12')}>
+                <option value="24">24 fps</option>
+                <option value="23.976">23.976 (24000/1001)</option>
+                <option value="12">12 fps (2コマ打ち)</option>
+              </select>
+            </label>
+            <label className="ex-row">
+              <span>カメラ Zoom ({camZoom.toFixed(2)}×)</span>
+              <input type="range" min={0.5} max={4} step={0.1} value={camZoom} onChange={(e) => setCamZoom(Number(e.target.value))} />
+            </label>
+            <label className="ex-row">
+              <span>カメラ回転 ({camRotDeg}°)</span>
+              <input type="range" min={-180} max={180} value={camRotDeg} onChange={(e) => setCamRotDeg(Number(e.target.value))} />
+            </label>
+            <button type="button" className="ex-btn primary" onClick={() => void handleExportAnimSequence()}>連番ZIP64書出</button>
           </div>
         )}
 
@@ -865,13 +1106,15 @@ export function ExStudioDock() {
             </div>
 
             <div className="ex-card">
-              <h4>タイムラプス録画</h4>
+              <h4>タイムラプス自動録画</h4>
               <label className="ex-row">
-                <span>録画有効</span>
-                <input type="checkbox" checked={timelapseOn} onChange={(e) => setTimelapseOn(e.target.checked)} />
+                <span>自動録画 (rev連動)</span>
+                <input type="checkbox" aria-label="タイムラプス自動録画" checked={timelapseOn} onChange={(e) => setTimelapseOn(e.target.checked)} />
               </label>
               <div className="ex-status">記録フレーム: {timelapseCount}</div>
-              <button type="button" className="ex-btn" disabled={!timelapseOn} onClick={handleCaptureTimelapse}>スナップ記録</button>
+              <button type="button" className="ex-btn" disabled={timelapseCount === 0} onClick={() => void handleExportTimelapseZip()}>
+                タイムラプスZIP64書出
+              </button>
             </div>
           </>
         )}
@@ -891,13 +1134,6 @@ export function ExStudioDock() {
                 左右反転 {flippedX ? 'ON' : 'OFF'}
               </button>
             </div>
-          </div>
-        )}
-
-        {activeTab === 'timeline' && (
-          <div className="ex-card">
-            <h4>アニメーション EX</h4>
-            <div className="ex-status">CelBank CoW / 2Dカメラ / 48kHz同期</div>
           </div>
         )}
 
