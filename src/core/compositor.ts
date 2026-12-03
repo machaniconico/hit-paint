@@ -7,6 +7,12 @@ import {
 } from './adjustments';
 import type { AdjustmentSpec, BlendMode, Layer, LayerId, PaintDocument, PixelFrame } from '../types';
 
+type ExtendedAdjustmentFn = (pixels: Uint8ClampedArray, w: number, h: number, adj: AdjustmentSpec) => void;
+let extendedAdjustmentFn: ExtendedAdjustmentFn | null = null;
+export function registerExtendedAdjustmentFilter(fn: ExtendedAdjustmentFn): void {
+  extendedAdjustmentFn = fn;
+}
+
 /** Per-channel blend function on normalized 0..1 backdrop(b) and source(s). */
 type BlendFn = (b: number, s: number) => number;
 
@@ -300,6 +306,9 @@ function applyAdjustmentFilter(
         outBlack: opts.outBlack ?? 0,
         outWhite: opts.outWhite ?? 255,
       });
+      break;
+    default:
+      extendedAdjustmentFn?.(pixels, width, height, adjustment);
       break;
   }
 }

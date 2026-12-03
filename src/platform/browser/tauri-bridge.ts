@@ -69,3 +69,29 @@ export async function exportTimelapseFolderNative(
     frames: frames.map((f) => [f.name, Array.from(f.data)]),
   });
 }
+
+export async function checkFfmpegAvailableNative(): Promise<boolean> {
+  const tauri = getTauriInternals();
+  if (!tauri) return false;
+  return tauri.invoke<boolean>('check_ffmpeg_available');
+}
+
+export async function encodeVideoNative(params: {
+  framePattern: string;
+  audioWavPath?: string;
+  outputPath: string;
+  fpsNum: number;
+  fpsDen: number;
+  format: 'mp4' | 'mov';
+}): Promise<string | null> {
+  const tauri = getTauriInternals();
+  if (!tauri) return null;
+  return tauri.invoke<string>('encode_video_native', {
+    framePattern: params.framePattern,
+    audioWavPath: params.audioWavPath ?? null,
+    outputPath: params.outputPath,
+    fpsNum: params.fpsNum,
+    fpsDen: params.fpsDen,
+    format: params.format,
+  });
+}

@@ -9,7 +9,7 @@
 import { readPsd, writePsd, initializeCanvas } from 'ag-psd';
 import type { Layer as AgLayer, Psd } from 'ag-psd';
 import { createDocument, createRasterLayer, uid } from '../core/document';
-import type { ActiveBlendMode, BlendMode, ImportResult, Layer, PaintDocument } from '../types';
+import type { ActiveBlendMode, AdjustmentSpec, BlendMode, ImportResult, Layer, PaintDocument } from '../types';
 
 // ---------------------------------------------------------------------------
 // Headless canvas initialisation
@@ -39,7 +39,7 @@ initializeCanvas(
 // Blend-mode look-up tables
 // ---------------------------------------------------------------------------
 
-/** ag-psd blend-mode string → our BlendMode */
+/** ag-psd blend-mode string → our BlendMode (all 28 + pass-through) */
 const AG_TO_OUR: Record<string, BlendMode> = {
   'normal': 'normal',
   'multiply': 'multiply',
@@ -49,13 +49,25 @@ const AG_TO_OUR: Record<string, BlendMode> = {
   'lighten': 'lighten',
   'color dodge': 'color-dodge',
   'color burn': 'color-burn',
+  'linear burn': 'linear-burn',
   'hard light': 'hard-light',
   'soft light': 'soft-light',
+  'vivid light': 'vivid-light',
+  'linear light': 'linear-light',
+  'pin light': 'pin-light',
+  'hard mix': 'hard-mix',
   'difference': 'difference',
   'exclusion': 'exclusion',
-  'linear dodge': 'add',     // "Add" in PS
-  'subtract': 'subtract',    // PS "Subtract" (fsub)
-  'linear burn': 'subtract', // lossy: our model has no Linear Burn — nearest is subtract
+  'linear dodge': 'add',
+  'subtract': 'subtract',
+  'divide': 'divide',
+  'darker color': 'darker-color',
+  'lighter color': 'lighter-color',
+  'hue': 'hue',
+  'saturation': 'saturation',
+  'color': 'color',
+  'luminosity': 'luminosity',
+  'pass through': 'pass-through',
 };
 
 /** our BlendMode → ag-psd blend-mode string */
@@ -67,14 +79,100 @@ const OUR_TO_AG: Record<ActiveBlendMode, string> & Partial<Record<BlendMode, str
   'darken': 'darken',
   'lighten': 'lighten',
   'color-dodge': 'color dodge',
+  'glow-dodge': 'color dodge',
   'color-burn': 'color burn',
+  'linear-burn': 'linear burn',
   'hard-light': 'hard light',
   'soft-light': 'soft light',
+  'vivid-light': 'vivid light',
+  'linear-light': 'linear light',
+  'pin-light': 'pin light',
+  'hard-mix': 'hard mix',
   'difference': 'difference',
   'exclusion': 'exclusion',
   'add': 'linear dodge',
+  'add-glow': 'linear dodge',
   'subtract': 'subtract',
+  'divide': 'divide',
+  'darker-color': 'darker color',
+  'lighter-color': 'lighter color',
+  'hue': 'hue',
+  'saturation': 'saturation',
+  'color': 'color',
+  'luminosity': 'luminosity',
+  'pass-through': 'pass through',
 };
+
+function importPsdAdjustment(agLayer: AgLayer): AdjustmentSpec | undefined {
+  const adj = agLayer.adjustment;
+  if (!adj) return undefined;
+  if (adj.type === 'brightness/contrast') {
+    return {
+      type: 'brightness-contrast',
+      opts: { brightness: adj.brightness ?? 0, contrast: adj.contrast ?? 0 },
+    };
+  }
+  if (adj.type === 'hue/saturation') {
+    return {
+      type: 'hue-saturation',
+      opts: { hue: adj.master?.a ?? 0, saturation: adj.master?.b ?? 0 },
+    };
+  }
+  if (adj.type === 'invert') {
+    return { type: 'invert' };
+  }
+  if (adj.type === 'levels' && adj.rgb) {
+    return {
+      type: 'levels',
+      opts: {
+        inBlack: adj.rgb.shadowInput ?? 0,
+        inWhite: adj.rgb.highlightInput ?? 255,
+        gamma: adj.rgb.midtoneInput ?? 1,
+        outBlack: adj.rgb.shadowOutput ?? 0,
+        outWhite: adj.rgb.highlightOutput ?? 255,
+      },
+    };
+  }
+  if (adj.type === 'curves' && adj.rgb && adj.rgb.length >= 2) {
+    return {
+      type: 'tone-curve',
+      curvePoints: adj.rgb.map((pt) => [pt.input, pt.output] as [number, number]),
+    };
+  }
+  return undefined;
+}
+
+function exportPsdAdjustment(spec: AdjustmentSpec): AgLayer['adjustment'] | undefined {
+  if (spec.type === 'brightness-contrast') {
+    return {
+      type: 'brightness/contrast',
+      brightness: spec.opts?.brightness ?? 0,
+      contrast: spec.opts?.contrast ?? 0,
+    };
+  }
+  if (spec.type === 'invert') {
+    return { type: 'invert' };
+  }
+  if (spec.type === 'levels') {
+    return {
+      type: 'levels',
+      rgb: {
+        shadowInput: spec.opts?.inBlack ?? 0,
+        highlightInput: spec.opts?.inWhite ?? 255,
+        midtoneInput: spec.opts?.gamma ?? 1,
+        shadowOutput: spec.opts?.outBlack ?? 0,
+        highlightOutput: spec.opts?.outWhite ?? 255,
+      },
+    };
+  }
+  if (spec.type === 'tone-curve' && spec.curvePoints && spec.curvePoints.length >= 2) {
+    return {
+      type: 'curves',
+      rgb: spec.curvePoints.map(([input, output]) => ({ input, output })),
+    };
+  }
+  return undefined;
+}
 
 // ---------------------------------------------------------------------------
 // Import
@@ -132,6 +230,23 @@ export async function importPSD(buffer: ArrayBuffer): Promise<ImportResult> {
     const opacity = agLayer.opacity !== undefined ? agLayer.opacity : 1;
     const visible = !agLayer.hidden;
     const clipping = agLayer.clipping ?? false;
+
+    // Preserve non-destructive PSD adjustment layers when present
+    const importedAdj = importPsdAdjustment(agLayer);
+    if (importedAdj) {
+      doc.layers.push({
+        id: uid('layer'),
+        name: layerName,
+        kind: 'adjustment',
+        visible,
+        opacity,
+        blendMode,
+        locked: false,
+        clipping,
+        adjustment: importedAdj,
+      });
+      continue;
+    }
 
     // Layers without imageData (group or empty) get an empty raster + warning.
     if (!agLayer.imageData) {
@@ -248,9 +363,14 @@ export function exportPSD(doc: PaintDocument): ArrayBuffer {
         }
       : undefined;
 
+    const exportedAdj = layer.kind === 'adjustment' && layer.adjustment
+      ? exportPsdAdjustment(layer.adjustment)
+      : undefined;
+
     return {
       name: layer.name,
       imageData: pixelData,
+      ...(exportedAdj ? { adjustment: exportedAdj } : {}),
       // ag-psd expects opacity 0-1 (it converts to 0-255 internally).
       opacity: layer.opacity,
       hidden: !layer.visible,

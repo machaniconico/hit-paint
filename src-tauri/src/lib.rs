@@ -242,6 +242,92 @@ fn export_timelapse_folder(dir: String, frames: Vec<NamedFramePayload>) -> Resul
     export_frames_to_dir(&PathBuf::from(dir), &frames)
 }
 
+/// Build strict-CFR FFmpeg arguments for MP4 (H.264) or MOV (ProRes 422 HQ) with optional WAV audio.
+pub fn build_ffmpeg_args(
+    frame_pattern: &str,
+    audio_wav_path: Option<&str>,
+    output_path: &str,
+    fps_num: u32,
+    fps_den: u32,
+    format: &str,
+) -> Vec<String> {
+    let fps = format!("{}/{}", fps_num.max(1), fps_den.max(1));
+    let mut args = vec![
+        "-y".to_string(),
+        "-framerate".to_string(),
+        fps.clone(),
+        "-i".to_string(),
+        frame_pattern.to_string(),
+    ];
+    if let Some(wav) = audio_wav_path {
+        if !wav.is_empty() {
+            args.push("-i".to_string());
+            args.push(wav.to_string());
+        }
+    }
+    if format.eq_ignore_ascii_case("mov") {
+        args.extend([
+            "-c:v".to_string(),
+            "prores_ks".to_string(),
+            "-profile:v".to_string(),
+            "3".to_string(),
+            "-r".to_string(),
+            fps,
+        ]);
+    } else {
+        args.extend([
+            "-c:v".to_string(),
+            "libx264".to_string(),
+            "-pix_fmt".to_string(),
+            "yuv420p".to_string(),
+            "-r".to_string(),
+            fps,
+        ]);
+    }
+    if audio_wav_path.map(|s| !s.is_empty()).unwrap_or(false) {
+        args.extend(["-c:a".to_string(), "aac".to_string(), "-shortest".to_string()]);
+    }
+    args.push(output_path.to_string());
+    args
+}
+
+#[tauri::command]
+fn check_ffmpeg_available() -> bool {
+    std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn encode_video_native(
+    frame_pattern: String,
+    audio_wav_path: Option<String>,
+    output_path: String,
+    fps_num: u32,
+    fps_den: u32,
+    format: String,
+) -> Result<String, String> {
+    let args = build_ffmpeg_args(
+        &frame_pattern,
+        audio_wav_path.as_deref(),
+        &output_path,
+        fps_num,
+        fps_den,
+        &format,
+    );
+    let output = std::process::Command::new("ffmpeg")
+        .args(&args)
+        .output()
+        .map_err(|e| format!("FFMPEG_NOT_AVAILABLE: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("FFMPEG_ENCODE_FAILED: {stderr}"));
+    }
+    Ok(output_path)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -253,6 +339,8 @@ pub fn run() {
             read_binary_file,
             list_project_files,
             export_timelapse_folder,
+            check_ffmpeg_available,
+            encode_video_native,
         ])
         .run(tauri::generate_context!())
         .expect("error while running HIT Paint EX desktop application");
@@ -322,5 +410,18 @@ mod tests {
         assert!(export_frames_to_dir(&dir, &bad).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builds_strict_cfr_ffmpeg_args_for_mp4_and_mov() {
+        let mp4 = build_ffmpeg_args("frame_%04d.png", Some("audio.wav"), "out.mp4", 24000, 1001, "mp4");
+        assert!(mp4.contains(&"24000/1001".to_string()));
+        assert!(mp4.contains(&"libx264".to_string()));
+        assert!(mp4.contains(&"audio.wav".to_string()));
+        assert!(mp4.contains(&"aac".to_string()));
+
+        let mov = build_ffmpeg_args("frame_%04d.png", None, "out.mov", 24, 1, "mov");
+        assert!(mov.contains(&"prores_ks".to_string()));
+        assert!(!mov.contains(&"aac".to_string()));
     }
 }

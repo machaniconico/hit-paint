@@ -223,9 +223,27 @@ export type LayerKind = 'raster' | 'group' | 'adjustment';
  * opts stores filter-specific numeric controls such as brightness/contrast,
  * hue/saturation, or levels input/output/gamma values.
  */
+export interface GradientMapStop {
+  pos: number;
+  r: number;
+  g: number;
+  b: number;
+}
+
 export interface AdjustmentSpec {
-  type: 'brightness-contrast' | 'invert' | 'grayscale' | 'hue-saturation' | 'levels';
+  type:
+    | 'brightness-contrast'
+    | 'invert'
+    | 'grayscale'
+    | 'hue-saturation'
+    | 'levels'
+    | 'tone-curve'
+    | 'gradient-map';
   opts?: Record<string, number>;
+  /** Control points [in 0..255, out 0..255] for 'tone-curve'. */
+  curvePoints?: Array<[number, number]>;
+  /** Color stops for 'gradient-map'. */
+  gradientStops?: GradientMapStop[];
 }
 
 /**

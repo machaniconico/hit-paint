@@ -7,6 +7,7 @@
  * Guarantees finalizedFiles === 0 on abort/failure.
  */
 import { frameToSeconds, type RationalRate } from '../domain/anim/cel-bank';
+import { encodePcm16Wav } from './audio-wav';
 import { writeZip64, type ZipEntryInput } from './hitbook';
 
 export type VideoExportPath = 'webcodecs-cfr' | 'mediarecorder-vfr' | 'png-sequence-zip';
@@ -172,5 +173,69 @@ export async function exportAnimationVideo(
     maxObservedQueueSize: 0,
     finalizedFiles: 1,
     archiveBytes: zipBytes,
+  };
+}
+
+/**
+ * Gap 4: Export an audio-synchronized movie bundle (ZIP64) containing:
+ * - Lossless numbered frames
+ * - `audio.wav` (16-bit PCM RIFF/WAVE matched to rational FPS duration)
+ * - `manifest.json` (rational FPS, resolution, duration, sampleRate)
+ * - `encode_mp4.sh` (strict CFR H.264 + AAC FFmpeg muxing script)
+ */
+export function exportSyncedMovieBundle(
+  req: VideoExportRequest,
+  audioPcm: Float32Array,
+  sampleRate = 48_000,
+): { archiveBytes: Uint8Array; frameCount: number; durationSec: number; wavBytes: number } {
+  const entries: ZipEntryInput[] = [];
+  const pad = Math.max(4, String(req.totalFrames).length);
+  const durationSec = frameToSeconds(req.totalFrames, req.rate);
+
+  for (let f = 0; f < req.totalFrames; f += 1) {
+    const rgba = req.renderFrame(f);
+    const data = req.encodeFramePng
+      ? req.encodeFramePng(rgba, req.width, req.height)
+      : new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+    entries.push({
+      name: `frame_${String(f + 1).padStart(pad, '0')}.${req.encodeFramePng ? 'png' : 'rgba'}`,
+      data,
+    });
+  }
+
+  const wav = encodePcm16Wav(audioPcm, sampleRate, 1);
+  entries.push({ name: 'audio.wav', data: wav });
+
+  const fpsExpr = `${req.rate.num}/${req.rate.den}`;
+  const manifestJson = JSON.stringify(
+    {
+      width: req.width,
+      height: req.height,
+      fps: req.rate,
+      fpsExpr,
+      frameCount: req.totalFrames,
+      durationSec,
+      audioSampleRate: sampleRate,
+      audioFile: 'audio.wav',
+    },
+    null,
+    2,
+  );
+  const enc = new TextEncoder();
+  entries.push({ name: 'manifest.json', data: enc.encode(manifestJson) });
+
+  const script = [
+    '#!/usr/bin/env bash',
+    'set -euo pipefail',
+    `ffmpeg -y -framerate ${fpsExpr} -i frame_%0${pad}d.png -i audio.wav -c:v libx264 -pix_fmt yuv420p -r ${fpsExpr} -c:a aac -shortest output.mp4`,
+    '',
+  ].join('\n');
+  entries.push({ name: 'encode_mp4.sh', data: enc.encode(script) });
+
+  return {
+    archiveBytes: writeZip64(entries),
+    frameCount: req.totalFrames,
+    durationSec,
+    wavBytes: wav.byteLength,
   };
 }

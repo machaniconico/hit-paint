@@ -26,6 +26,8 @@ function adjustmentLayerName(type: AdjustmentSpec['type']): string {
     case 'grayscale': return 'グレースケール';
     case 'hue-saturation': return '色相・彩度';
     case 'levels': return 'レベル';
+    case 'tone-curve': return 'トーンカーブ';
+    case 'gradient-map': return 'グラデーションマップ';
   }
 }
 

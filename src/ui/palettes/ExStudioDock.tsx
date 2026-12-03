@@ -104,6 +104,12 @@ export function ExStudioDock() {
   const preview3dDragRef = useRef<{ x: number; y: number; yaw: number; pitch: number } | null>(null);
   const loadedMeshRef = useRef<Mesh3D | null>(null);
   const [loadedMeshName, setLoadedMeshName] = useState<string>('Cube Prop');
+  const [bodyHeadScale, setBodyHeadScale] = useState(1.0);
+  const [bodyShoulderW, setBodyShoulderW] = useState(1.0);
+  const [groundShadowOn, setGroundShadowOn] = useState(true);
+  const [liquifyMode, setLiquifyMode] = useState<'push' | 'bloat' | 'pinch' | 'twirl-cw' | 'twirl-ccw' | 'reconstruct'>('push');
+  const [mangaFont, setMangaFont] = useState('Hiragino Kaku Gothic ProN');
+  const [mangaFonts, setMangaFonts] = useState<string[]>(['Hiragino Kaku Gothic ProN', 'Yu Gothic', 'Noto Sans JP', 'Hiragino Mincho ProN']);
 
   // Sub View Reference Image & Eyedropper
   const subViewCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -149,8 +155,9 @@ export function ExStudioDock() {
 
   const activeLayer = doc.layers.find((l) => l.id === doc.activeLayerId) ?? null;
 
-  // Detect Rust / Tauri v2 desktop runtime if present
+  // Detect Rust / Tauri v2 desktop runtime & register lazy extended adjustments
   useEffect(() => {
+    void import('../../core/adjustments-ex');
     void import('../../platform/browser/tauri-bridge').then(async ({ getDesktopAppInfo }) => {
       const info = await getDesktopAppInfo();
       if (info) setDesktopRuntime(`${info.runtime} (${info.os}/${info.arch})`);
@@ -710,7 +717,10 @@ export function ExStudioDock() {
       }),
     };
 
-    const gbuf = renderMannequinToGBuffer(scene, width, height);
+    const gbuf = renderMannequinToGBuffer(scene, width, height, {
+      morph: { headScale: bodyHeadScale, shoulderWidth: bodyShoulderW },
+      groundShadow: groundShadowOn,
+    });
     const lt = convertLtRegion(gbuf, 0, 0, width, height, { toneLevels: 3 });
 
     addLayer();
@@ -794,14 +804,16 @@ export function ExStudioDock() {
 
   const handleImportObjFile = async () => {
     const { pickFile } = await import('../../io/files');
-    const picked = await pickFile('.obj,.gltf');
+    const picked = await pickFile('.obj,.gltf,.glb,.vrm');
     if (!picked) return;
-    const text = new TextDecoder().decode(picked.buffer);
-    if (picked.name.toLowerCase().endsWith('.gltf')) {
-      const { parseGltfMesh } = await import('../../domain/scene3d/mesh-loader');
+    const lower = picked.name.toLowerCase();
+    if (lower.endsWith('.gltf') || lower.endsWith('.glb') || lower.endsWith('.vrm')) {
+      const { parseGltfMesh, parseGlbMesh } = await import('../../domain/scene3d/mesh-loader');
       const { renderMeshToGBuffer } = await import('../../domain/scene3d/software-mesh-rasterizer');
       const { convertLtRegion } = await import('../../domain/scene3d/lt-conversion');
-      const mesh = parseGltfMesh(text, picked.name);
+      const mesh = lower.endsWith('.gltf')
+        ? parseGltfMesh(new TextDecoder().decode(picked.buffer), picked.name)
+        : parseGlbMesh(new Uint8Array(picked.buffer), picked.name);
       loadedMeshRef.current = mesh;
       setLoadedMeshName(mesh.name);
       const { width, height } = useStore.getState().doc;
@@ -824,11 +836,110 @@ export function ExStudioDock() {
         }
       }
       setLayerProps(layer.id, { name: `3D(${mesh.name})`, role: 'scene3d' });
-      commitEdit('glTF 3D陰影+LT出力', layer.id, before);
-      setStatusMsg(`glTF読込完了 (${mesh.indices.length / 3}面)`);
+      commitEdit('3D GLB/VRM/glTF陰影+LT出力', layer.id, before);
+      setStatusMsg(`3D読込完了 (${mesh.indices.length / 3}面)`);
       return;
     }
-    await handleRender3dObjProp(text);
+    await handleRender3dObjProp(new TextDecoder().decode(picked.buffer));
+  };
+
+  // --- Gap 1: Non-destructive Adjustment Layer & Liquify ---
+  const handleAddAdjustmentLayer = (kind: 'tone-curve' | 'gradient-map' | 'hue-saturation') => {
+    const id = `adj-${Date.now()}`;
+    const spec = kind === 'tone-curve'
+      ? { type: 'tone-curve' as const, curvePoints: [[0, 0], [96, 128], [255, 255]] as Array<[number, number]> }
+      : kind === 'gradient-map'
+        ? {
+            type: 'gradient-map' as const,
+            gradientStops: [
+              { pos: 0, r: 22, g: 18, b: 56 },
+              { pos: 0.55, r: 196, g: 92, b: 120 },
+              { pos: 1, r: 255, g: 244, b: 214 },
+            ],
+          }
+        : { type: 'hue-saturation' as const, opts: { hue: 15, saturation: 20 } };
+    useStore.setState((s) => ({
+      doc: {
+        ...s.doc,
+        layers: [
+          ...s.doc.layers,
+          {
+            id,
+            name: kind === 'tone-curve' ? 'トーンカーブ補正' : kind === 'gradient-map' ? 'グラデーションマップ' : '色相・彩度補正',
+            kind: 'adjustment',
+            visible: true,
+            opacity: 1,
+            blendMode: 'normal',
+            locked: false,
+            clipping: false,
+            adjustment: spec,
+          },
+        ],
+        activeLayerId: id,
+      },
+      rev: s.rev + 1,
+    }));
+    setStatusMsg(`非破壊・色調補正レイヤーを追加 (${kind})`);
+  };
+
+  const handleApplyLiquifyCenter = async () => {
+    if (!activeLayer?.pixels) return;
+    const { applyLiquifyDab } = await import('../../tools/liquify-ex');
+    const before = activeLayer.pixels.slice();
+    applyLiquifyDab(activeLayer.pixels, doc.width, doc.height, {
+      mode: liquifyMode,
+      x: doc.width * 0.5,
+      y: doc.height * 0.5,
+      dx: 12,
+      dy: 0,
+      radius: Math.max(16, Math.min(doc.width, doc.height) * 0.25),
+      strength: 0.65,
+      originalSnapshot: before,
+    });
+    commitEdit(`ゆがみ(${liquifyMode})`, activeLayer.id, before);
+    setStatusMsg(`ゆがみ適用完了 (${liquifyMode})`);
+  };
+
+  // --- Gap 2: Load Local Japanese Fonts ---
+  const handleLoadLocalFonts = async () => {
+    const { listAvailableJapaneseFonts } = await import('../../platform/browser/font-catalog');
+    const list = await listAvailableJapaneseFonts();
+    setMangaFonts(list);
+    if (list.length > 0) setMangaFont(list[0]);
+    setStatusMsg(`日本語フォント読込完了 (${list.length}件)`);
+  };
+
+  // --- Gap 4: Export Audio-Synced Movie Bundle (WAV + Frames + FFmpeg Script) ---
+  const handleExportSyncedMovieBundle = async () => {
+    const { exportSyncedMovieBundle } = await import('../../io/video');
+    const { synthesizeCueAudioTrack } = await import('../../io/audio-wav');
+    const { composite } = await import('../../core/compositor');
+    const { downloadBlob } = await import('../../io/files');
+    const state = useStore.getState();
+    const rate = animFpsChoice === '23.976'
+      ? { num: 24000, den: 1001 }
+      : { num: Number(animFpsChoice), den: 1 };
+    const frames = state.timeline.frames;
+    const durSec = Math.max(0.25, (frames.length * rate.den) / rate.num);
+    const audioPcm = synthesizeCueAudioTrack(durSec, 48_000, [0, durSec * 0.5]);
+    const res = exportSyncedMovieBundle(
+      {
+        width: state.doc.width,
+        height: state.doc.height,
+        rate,
+        totalFrames: frames.length,
+        requireStrictCfr: true,
+        includeAudio: true,
+        renderFrame: (fIdx) => composite({ ...state.doc, layers: frames[fIdx].layers }).data,
+      },
+      audioPcm,
+      48_000,
+    );
+    downloadBlob(
+      new Blob([res.archiveBytes.buffer as ArrayBuffer], { type: 'application/zip' }),
+      `${state.doc.name || 'movie'}-synced-bundle.zip`,
+    );
+    setStatusMsg(`音声同期動画バンドル書出 (${res.frameCount}コマ + WAV ${res.wavBytes}B)`);
   };
 
   const applyPosePreset = (preset: 'stand' | 'action' | 'raise' | 'lookup') => {
@@ -1132,30 +1243,52 @@ export function ExStudioDock() {
         )}
 
         {activeTab === 'tool' && (
-          <div className="ex-card">
-            <h4>ベクター消しゴム & パース定規</h4>
-            <label className="ex-row">
-              <span>ベクター消去モード</span>
-              <select aria-label="ベクター消去モード" value={vectorEraserMode} onChange={(e) => setVectorEraserMode(e.target.value as VectorEraserMode)}>
-                <option value="intersection">交点まで消去</option>
-                <option value="touched">触れた部分</option>
-                <option value="whole">線全体</option>
-              </select>
-            </label>
-            <label className="ex-row">
-              <span>パース定規スナップ</span>
-              <input
-                type="checkbox"
-                aria-label="パース定規スナップ"
-                checked={perspSnapOn}
-                onChange={(e) => setPerspSnapOn(e.target.checked)}
-              />
-            </label>
-            <div className="ex-row">
-              <button type="button" className="ex-btn" onClick={() => void handleVectorWidthAdjust('thicken')}>線幅＋</button>
-              <button type="button" className="ex-btn" onClick={() => void handleVectorWidthAdjust('narrow')}>線幅−</button>
+          <>
+            <div className="ex-card">
+              <h4>ベクター消しゴム & パース定規</h4>
+              <label className="ex-row">
+                <span>ベクター消去モード</span>
+                <select aria-label="ベクター消去モード" value={vectorEraserMode} onChange={(e) => setVectorEraserMode(e.target.value as VectorEraserMode)}>
+                  <option value="intersection">交点まで消去</option>
+                  <option value="touched">触れた部分</option>
+                  <option value="whole">線全体</option>
+                </select>
+              </label>
+              <label className="ex-row">
+                <span>パース定規スナップ</span>
+                <input
+                  type="checkbox"
+                  aria-label="パース定規スナップ"
+                  checked={perspSnapOn}
+                  onChange={(e) => setPerspSnapOn(e.target.checked)}
+                />
+              </label>
+              <div className="ex-row">
+                <button type="button" className="ex-btn" onClick={() => void handleVectorWidthAdjust('thicken')}>線幅＋</button>
+                <button type="button" className="ex-btn" onClick={() => void handleVectorWidthAdjust('narrow')}>線幅−</button>
+              </div>
             </div>
-          </div>
+
+            <div className="ex-card">
+              <h4>ゆがみ (Liquify) ツール</h4>
+              <label className="ex-row">
+                <span>モード</span>
+                <select
+                  aria-label="ゆがみモード"
+                  value={liquifyMode}
+                  onChange={(e) => setLiquifyMode(e.target.value as typeof liquifyMode)}
+                >
+                  <option value="push">押す (Push)</option>
+                  <option value="bloat">膨らませる (Bloat)</option>
+                  <option value="pinch">つまむ (Pinch)</option>
+                  <option value="twirl-cw">右回転 (Twirl CW)</option>
+                  <option value="twirl-ccw">左回転 (Twirl CCW)</option>
+                  <option value="reconstruct">復元 (Reconstruct)</option>
+                </select>
+              </label>
+              <button type="button" className="ex-btn" onClick={() => void handleApplyLiquifyCenter()}>ゆがみ適用</button>
+            </div>
+          </>
         )}
 
         {activeTab === 'layer-prop' && (
@@ -1208,6 +1341,15 @@ export function ExStudioDock() {
                 <button type="button" className="ex-btn" onClick={() => void handleBorderEffect()}>境界効果</button>
                 <button type="button" className="ex-btn" onClick={() => void handleSelectFromLayerAlpha()}>αから選択</button>
               </div>
+            </div>
+
+            <div className="ex-card">
+              <h4>非破壊・色調補正レイヤー</h4>
+              <div className="ex-row">
+                <button type="button" className="ex-btn" onClick={() => handleAddAdjustmentLayer('tone-curve')}>トーンカーブ</button>
+                <button type="button" className="ex-btn" onClick={() => handleAddAdjustmentLayer('gradient-map')}>グラデマップ</button>
+              </div>
+              <button type="button" className="ex-btn" onClick={() => handleAddAdjustmentLayer('hue-saturation')}>色相・彩度補正</button>
             </div>
           </>
         )}
@@ -1306,6 +1448,18 @@ export function ExStudioDock() {
                 <button type="button" className="ex-btn" onClick={() => applyPosePreset('raise')}>挙手</button>
                 <button type="button" className="ex-btn" onClick={() => applyPosePreset('lookup')}>見上げ</button>
               </div>
+              <label className="ex-row">
+                <span>頭身 ({bodyHeadScale.toFixed(2)}×)</span>
+                <input type="range" aria-label="3D頭身" min={0.7} max={1.5} step={0.05} value={bodyHeadScale} onChange={(e) => setBodyHeadScale(Number(e.target.value))} />
+              </label>
+              <label className="ex-row">
+                <span>肩幅 ({bodyShoulderW.toFixed(2)}×)</span>
+                <input type="range" aria-label="3D肩幅" min={0.7} max={1.5} step={0.05} value={bodyShoulderW} onChange={(e) => setBodyShoulderW(Number(e.target.value))} />
+              </label>
+              <label className="ex-row">
+                <span>接地影 (Ground Shadow)</span>
+                <input type="checkbox" aria-label="3D接地影" checked={groundShadowOn} onChange={(e) => setGroundShadowOn(e.target.checked)} />
+              </label>
               <div className="ex-row">
                 <button type="button" className="ex-btn primary" onClick={() => void handleRun3dLt('line')}>LT線画出力</button>
                 <button type="button" className="ex-btn" onClick={() => void handleRun3dLt('tone')}>LTトーン出力</button>
@@ -1350,7 +1504,7 @@ export function ExStudioDock() {
                 <input type="range" min={-80} max={80} value={objPitchDeg} onChange={(e) => setObjPitchDeg(Number(e.target.value))} />
               </label>
               <div className="ex-row">
-                <button type="button" className="ex-btn" onClick={() => void handleImportObjFile()}>.OBJ/.glTF 読込</button>
+                <button type="button" className="ex-btn" onClick={() => void handleImportObjFile()}>.OBJ/.glTF/.VRM</button>
                 <button type="button" className="ex-btn" onClick={() => void handleRender3dObjProp()}>3D小物テスト</button>
               </div>
             </div>
@@ -1383,6 +1537,7 @@ export function ExStudioDock() {
               <input type="range" min={-180} max={180} value={camRotDeg} onChange={(e) => setCamRotDeg(Number(e.target.value))} />
             </label>
             <button type="button" className="ex-btn primary" onClick={() => void handleExportAnimSequence()}>連番ZIP64書出</button>
+            <button type="button" className="ex-btn" onClick={() => void handleExportSyncedMovieBundle()}>音声同期WAV+動画書出</button>
           </div>
         )}
 
@@ -1440,6 +1595,12 @@ export function ExStudioDock() {
                 </select>
               </div>
               <input type="text" aria-label="フキダシセリフ" value={balloonText} onChange={(e) => setBalloonText(e.target.value)} />
+              <div className="ex-row">
+                <select aria-label="マンガ書体" value={mangaFont} onChange={(e) => setMangaFont(e.target.value)}>
+                  {mangaFonts.map((f) => <option key={f} value={f}>{f}</option>)}
+                </select>
+                <button type="button" className="ex-btn" onClick={() => void handleLoadLocalFonts()}>書体取得</button>
+              </div>
               <button type="button" className="ex-btn" onClick={() => void handleAddBalloon()}>フキダシを配置</button>
               <div className="ex-row">
                 <button type="button" className="ex-btn" onClick={() => void handleGenerateEffectLines('focus')}>集中線</button>
