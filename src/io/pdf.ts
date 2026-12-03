@@ -4,6 +4,7 @@
  * optional extractable text, concurrent expanded pages <= 1, and atomic cancellation.
  */
 import { computePrintLayoutPt, type PdfBoxPt } from '../domain/manga/spread';
+import { rgbaToDeviceCmykBytes } from '../color/cmyk';
 
 export const PDF_BAND_ROWS = 256;
 
@@ -22,6 +23,8 @@ export interface PdfPageSource {
 export interface PdfExportOptions {
   readonly signal?: AbortSignal;
   readonly onPageProgress?: (pageIndex: number, totalPages: number) => void;
+  readonly colorSpace?: 'rgb' | 'cmyk';
+  readonly maxTac?: number;
 }
 
 export interface PdfExportResult {
@@ -99,23 +102,30 @@ export function exportStreamingPdf(
       }
       const rows = Math.min(PDF_BAND_ROWS, page.heightPx - y0);
       const rgba = page.renderBand(y0, rows);
-      const rgb = new Uint8Array(page.widthPx * rows * 3);
-      for (let i = 0, j = 0; i < page.widthPx * rows; i += 1, j += 3) {
-        const a = rgba[i * 4 + 3] / 255;
-        rgb[j] = Math.round(rgba[i * 4] * a + 255 * (1 - a));
-        rgb[j + 1] = Math.round(rgba[i * 4 + 1] * a + 255 * (1 - a));
-        rgb[j + 2] = Math.round(rgba[i * 4 + 2] * a + 255 * (1 - a));
+      const isCmyk = options.colorSpace === 'cmyk';
+      let pixelBytes: Uint8Array;
+      if (isCmyk) {
+        pixelBytes = rgbaToDeviceCmykBytes(rgba, { maxTac: options.maxTac ?? 3.0 });
+      } else {
+        pixelBytes = new Uint8Array(page.widthPx * rows * 3);
+        for (let i = 0, j = 0; i < page.widthPx * rows; i += 1, j += 3) {
+          const a = rgba[i * 4 + 3] / 255;
+          pixelBytes[j] = Math.round(rgba[i * 4] * a + 255 * (1 - a));
+          pixelBytes[j + 1] = Math.round(rgba[i * 4 + 1] * a + 255 * (1 - a));
+          pixelBytes[j + 2] = Math.round(rgba[i * 4 + 2] * a + 255 * (1 - a));
+        }
       }
 
+      const csName = isCmyk ? '/DeviceCMYK' : '/DeviceRGB';
       const header = enc.encode(
         `<< /Type /XObject /Subtype /Image /Width ${page.widthPx} /Height ${rows} `
-        + `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Length ${rgb.byteLength} >>\nstream\n`,
+        + `/ColorSpace ${csName} /BitsPerComponent 8 /Length ${pixelBytes.byteLength} >>\nstream\n`,
       );
       const footer = enc.encode('\nendstream');
-      const objBytes = new Uint8Array(header.byteLength + rgb.byteLength + footer.byteLength);
+      const objBytes = new Uint8Array(header.byteLength + pixelBytes.byteLength + footer.byteLength);
       objBytes.set(header, 0);
-      objBytes.set(rgb, header.byteLength);
-      objBytes.set(footer, header.byteLength + rgb.byteLength);
+      objBytes.set(pixelBytes, header.byteLength);
+      objBytes.set(footer, header.byteLength + pixelBytes.byteLength);
 
       const imgId = addObj(objBytes);
       const name = `Im${bandIdx}`;

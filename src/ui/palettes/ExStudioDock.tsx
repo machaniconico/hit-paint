@@ -80,12 +80,16 @@ export function ExStudioDock() {
   const [storySearch, setStorySearch] = useState('');
   const [storyReplace, setStoryReplace] = useState('');
 
-  // Perspective Ruler Snap & 3D Mannequin Pose
+  // Perspective Ruler Snap & 3D Mannequin / OBJ Mesh
   const [perspSnapOn, setPerspSnapOn] = useState(false);
   const [armLeftDeg, setArmLeftDeg] = useState(0);
   const [armRightDeg, setArmRightDeg] = useState(0);
   const [headTiltDeg, setHeadTiltDeg] = useState(0);
   const [camDistM, setCamDistM] = useState(3.0);
+  const [objYawDeg, setObjYawDeg] = useState(28);
+  const [objPitchDeg, setObjPitchDeg] = useState(18);
+  const [cmykPdfMode, setCmykPdfMode] = useState(true);
+  const [desktopRuntime, setDesktopRuntime] = useState<string | null>(null);
 
   // Animation EX controls
   const [animFpsChoice, setAnimFpsChoice] = useState<'24' | '23.976' | '12'>('24');
@@ -126,6 +130,14 @@ export function ExStudioDock() {
   const redo = useStore((s) => s.redo);
 
   const activeLayer = doc.layers.find((l) => l.id === doc.activeLayerId) ?? null;
+
+  // Detect Rust / Tauri v2 desktop runtime if present
+  useEffect(() => {
+    void import('../../platform/browser/tauri-bridge').then(async ({ getDesktopAppInfo }) => {
+      const info = await getDesktopAppInfo();
+      if (info) setDesktopRuntime(`${info.runtime} (${info.os}/${info.arch})`);
+    });
+  }, []);
 
   // Record primary color into Color History
   useEffect(() => {
@@ -619,6 +631,52 @@ export function ExStudioDock() {
     }
   };
 
+  const handleSoftProofCmyk = async () => {
+    if (!activeLayer?.pixels) return;
+    const { softProofRgbaBuffer } = await import('../../color/cmyk');
+    const before = activeLayer.pixels.slice();
+    activeLayer.pixels.set(softProofRgbaBuffer(activeLayer.pixels, { maxTac: 3.0 }));
+    commitEdit('CMYKソフトプルーフ', activeLayer.id, before);
+    setStatusMsg('CMYK (Japan Color 近似 / TAC 300%) プルーフ適用');
+  };
+
+  const handleRender3dObjProp = async (objText?: string) => {
+    const { createBuiltinCubeProp, parseObjMesh } = await import('../../domain/scene3d/mesh-loader');
+    const { renderMeshToGBuffer } = await import('../../domain/scene3d/software-mesh-rasterizer');
+    const { convertLtRegion } = await import('../../domain/scene3d/lt-conversion');
+    const mesh = objText ? parseObjMesh(objText, 'Imported OBJ') : createBuiltinCubeProp(1.2);
+    const { width, height } = useStore.getState().doc;
+    const { gbuffer, shadedRgba } = renderMeshToGBuffer(mesh, width, height, {
+      yawDeg: objYawDeg,
+      pitchDeg: objPitchDeg,
+      distanceM: camDistM,
+    });
+    const lt = convertLtRegion(gbuffer, 0, 0, width, height, { toneLevels: 3 });
+
+    addLayer();
+    const state = useStore.getState();
+    const layer = state.doc.layers.find((l) => l.id === state.doc.activeLayerId);
+    if (!layer?.pixels) return;
+    const before = layer.pixels.slice();
+    layer.pixels.set(shadedRgba);
+    for (let i = 0; i < lt.lineMask.length; i += 1) {
+      if (lt.lineMask[i] === 255) {
+        const o = i * 4;
+        layer.pixels[o] = 0; layer.pixels[o + 1] = 0; layer.pixels[o + 2] = 0; layer.pixels[o + 3] = 255;
+      }
+    }
+    setLayerProps(layer.id, { name: `3D(${mesh.name})`, role: 'scene3d' });
+    commitEdit('3Dメッシュ陰影+LT出力', layer.id, before);
+    setStatusMsg(`3Dメッシュ出力 (${mesh.indices.length / 3}面 / 線${lt.vectorPolylines.length}本)`);
+  };
+
+  const handleImportObjFile = async () => {
+    const { pickFile } = await import('../../io/files');
+    const picked = await pickFile('.obj');
+    if (!picked) return;
+    await handleRender3dObjProp(new TextDecoder().decode(picked.buffer));
+  };
+
   // --- Animation EX: Export Sequence ZIP64 ---
   const handleExportAnimSequence = async () => {
     const { exportAnimationVideo } = await import('../../io/video');
@@ -728,9 +786,9 @@ export function ExStudioDock() {
             frame.subarray(y0 * page.width * 4, (y0 + rows) * page.width * 4),
         };
       });
-      const res = exportStreamingPdf(sources);
-      downloadBlob(new Blob([res.bytes.buffer as ArrayBuffer], { type: 'application/pdf' }), `${project.name || 'manga'}.pdf`);
-      setStatusMsg(`PDF 書出完了 (${res.pageCount}P / 256行帯)`);
+      const res = exportStreamingPdf(sources, { colorSpace: cmykPdfMode ? 'cmyk' : 'rgb', maxTac: 3.0 });
+      downloadBlob(new Blob([res.bytes.buffer as ArrayBuffer], { type: 'application/pdf' }), `${project.name || 'manga'}${cmykPdfMode ? '-cmyk' : ''}.pdf`);
+      setStatusMsg(`PDF 書出完了 (${res.pageCount}P / ${cmykPdfMode ? 'DeviceCMYK' : 'DeviceRGB'})`);
     } catch (err) {
       setStatusMsg(`PDFエラー: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -964,29 +1022,47 @@ export function ExStudioDock() {
         )}
 
         {activeTab === 'subview' && (
-          <div className="ex-card">
-            <h4>3D デッサン人形ポーズ → LT 変換</h4>
-            <label className="ex-row">
-              <span>左腕 ({armLeftDeg}°)</span>
-              <input type="range" aria-label="3D左腕" min={-90} max={90} value={armLeftDeg} onChange={(e) => setArmLeftDeg(Number(e.target.value))} />
-            </label>
-            <label className="ex-row">
-              <span>右腕 ({armRightDeg}°)</span>
-              <input type="range" aria-label="3D右腕" min={-90} max={90} value={armRightDeg} onChange={(e) => setArmRightDeg(Number(e.target.value))} />
-            </label>
-            <label className="ex-row">
-              <span>頭傾き ({headTiltDeg}°)</span>
-              <input type="range" aria-label="3D頭傾き" min={-45} max={45} value={headTiltDeg} onChange={(e) => setHeadTiltDeg(Number(e.target.value))} />
-            </label>
-            <label className="ex-row">
-              <span>カメラ距離 ({camDistM.toFixed(1)}m)</span>
-              <input type="range" aria-label="3Dカメラ距離" min={1.5} max={6.0} step={0.1} value={camDistM} onChange={(e) => setCamDistM(Number(e.target.value))} />
-            </label>
-            <div className="ex-row">
-              <button type="button" className="ex-btn primary" onClick={() => void handleRun3dLt('line')}>LT線画出力</button>
-              <button type="button" className="ex-btn" onClick={() => void handleRun3dLt('tone')}>LTトーン出力</button>
+          <>
+            <div className="ex-card">
+              <h4>3D デッサン人形ポーズ → LT 変換</h4>
+              <label className="ex-row">
+                <span>左腕 ({armLeftDeg}°)</span>
+                <input type="range" aria-label="3D左腕" min={-90} max={90} value={armLeftDeg} onChange={(e) => setArmLeftDeg(Number(e.target.value))} />
+              </label>
+              <label className="ex-row">
+                <span>右腕 ({armRightDeg}°)</span>
+                <input type="range" aria-label="3D右腕" min={-90} max={90} value={armRightDeg} onChange={(e) => setArmRightDeg(Number(e.target.value))} />
+              </label>
+              <label className="ex-row">
+                <span>頭傾き ({headTiltDeg}°)</span>
+                <input type="range" aria-label="3D頭傾き" min={-45} max={45} value={headTiltDeg} onChange={(e) => setHeadTiltDeg(Number(e.target.value))} />
+              </label>
+              <label className="ex-row">
+                <span>カメラ距離 ({camDistM.toFixed(1)}m)</span>
+                <input type="range" aria-label="3Dカメラ距離" min={1.5} max={6.0} step={0.1} value={camDistM} onChange={(e) => setCamDistM(Number(e.target.value))} />
+              </label>
+              <div className="ex-row">
+                <button type="button" className="ex-btn primary" onClick={() => void handleRun3dLt('line')}>LT線画出力</button>
+                <button type="button" className="ex-btn" onClick={() => void handleRun3dLt('tone')}>LTトーン出力</button>
+              </div>
             </div>
-          </div>
+
+            <div className="ex-card">
+              <h4>3D OBJメッシュ読込 & 陰影+LT</h4>
+              <label className="ex-row">
+                <span>Yaw ({objYawDeg}°)</span>
+                <input type="range" min={-180} max={180} value={objYawDeg} onChange={(e) => setObjYawDeg(Number(e.target.value))} />
+              </label>
+              <label className="ex-row">
+                <span>Pitch ({objPitchDeg}°)</span>
+                <input type="range" min={-80} max={80} value={objPitchDeg} onChange={(e) => setObjPitchDeg(Number(e.target.value))} />
+              </label>
+              <div className="ex-row">
+                <button type="button" className="ex-btn" onClick={() => void handleImportObjFile()}>.OBJ 読込</button>
+                <button type="button" className="ex-btn" onClick={() => void handleRender3dObjProp()}>3D小物テスト</button>
+              </div>
+            </div>
+          </>
         )}
 
         {activeTab === 'timeline' && (
@@ -1083,10 +1159,16 @@ export function ExStudioDock() {
             </div>
 
             <div className="ex-card">
-              <h4>作品保存・印刷PDF (.hitbook)</h4>
+              <h4>作品保存・CMYK印刷PDF (.hitbook)</h4>
               <div className="ex-status">ページ数: {project.pages.length} / DPI: {doc.dpi}</div>
+              {desktopRuntime && <div className="ex-status">実行環境: {desktopRuntime}</div>}
+              <label className="ex-row">
+                <span>PDF 色空間 (CMYK TAC300%)</span>
+                <input type="checkbox" aria-label="CMYK PDF" checked={cmykPdfMode} onChange={(e) => setCmykPdfMode(e.target.checked)} />
+              </label>
+              <button type="button" className="ex-btn" onClick={() => void handleSoftProofCmyk()}>CMYKソフトプルーフ</button>
               <button type="button" className="ex-btn" onClick={() => void handleSaveHitbook()}>.hitbook (ZIP64) 保存</button>
-              <button type="button" className="ex-btn" onClick={() => void handleExportPdf()}>印刷PDF (トンボ付) 書出</button>
+              <button type="button" className="ex-btn primary" onClick={() => void handleExportPdf()}>印刷PDF ({cmykPdfMode ? 'CMYK' : 'RGB'}) 書出</button>
             </div>
           </>
         )}

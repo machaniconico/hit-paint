@@ -48,6 +48,7 @@ export interface CanvasRulerBridge {
   drawOverlay?(ctx: CanvasRenderingContext2D, docWidth: number, docHeight: number, zoom: number): void;
   onFillAt?(x: number, y: number): boolean;
   onVectorEraser?(x: number, y: number): boolean;
+  onHandle?(phase: 'down' | 'move' | 'up', x: number, y: number): boolean;
 }
 
 let activeRulerBridge: CanvasRulerBridge | null = null;
@@ -250,6 +251,7 @@ export function Canvas() {
       return;
     }
     const s = sampleFrom(e, true);
+    if (activeRulerBridge?.onHandle?.('down', s.x, s.y)) return;
     const mode = selectionCombineMode(e);
     switch (tool) {
       case 'eyedropper': pickColorAt(s.x, s.y); break;
@@ -276,6 +278,10 @@ export function Canvas() {
       setViewport({ panX: panState.current.panX + dx, panY: panState.current.panY + dy });
       return;
     }
+    if (activeRulerBridge?.onHandle) {
+      const p = docPoint(e);
+      if (activeRulerBridge.onHandle('move', p.x, p.y)) return;
+    }
     const g = gesture.current;
     if (g) {
       const p = docPoint(e);
@@ -288,8 +294,9 @@ export function Canvas() {
     const evts = (e.nativeEvent as any).getCoalescedEvents?.() ?? [e.nativeEvent];
     const rect = canvasRef.current!.getBoundingClientRect();
     for (const ne of evts) {
-      const { x, y } = screenToDoc(ne.clientX - rect.left, ne.clientY - rect.top, viewport);
-      extendStroke({ x, y, pressure: ne.pressure > 0 ? ne.pressure : 0.5, t: ne.timeStamp });
+      let pt = screenToDoc(ne.clientX - rect.left, ne.clientY - rect.top, viewport);
+      if (activeRulerBridge?.snapPoint) pt = activeRulerBridge.snapPoint(strokeAnchor.current, pt);
+      extendStroke({ x: pt.x, y: pt.y, pressure: ne.pressure > 0 ? ne.pressure : 0.5, t: ne.timeStamp });
     }
   };
 
@@ -321,6 +328,7 @@ export function Canvas() {
   };
 
   const onPointerUp = (e: React.PointerEvent) => {
+    if (activeRulerBridge?.onHandle?.('up', 0, 0)) return;
     if (panState.current) { panState.current = null; return; }
     if (gesture.current) { finishGesture(); }
     else if (isStroking) endStroke();

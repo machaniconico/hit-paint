@@ -4,7 +4,6 @@
  */
 import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
 import { useStore } from '../state/store';
-import { ShortcutService } from './input/shortcut-service';
 
 const ExStudioDock = lazy(() =>
   import('./palettes/ExStudioDock').then((m) => ({ default: m.ExStudioDock })),
@@ -19,25 +18,30 @@ export function StudioShell({ children, showExDockByDefault = false }: StudioShe
   const [exDockOpen, setExDockOpen] = useState(showExDockByDefault);
 
   useEffect(() => {
-    const shortcuts = new ShortcutService(
-      () => useStore.getState().tool,
-      (t) => useStore.getState().setTool(t),
-    );
-    const onDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
-        return;
-      }
-      shortcuts.handleKeyDown(e);
-    };
-    const onUp = (e: KeyboardEvent) => {
-      shortcuts.handleKeyUp(e);
-    };
-    window.addEventListener('keydown', onDown);
-    window.addEventListener('keyup', onUp);
+    let cleanup: (() => void) | undefined;
+    let cancelled = false;
+    void import('./input/shortcut-service').then(({ ShortcutService }) => {
+      if (cancelled) return;
+      const shortcuts = new ShortcutService(
+        () => useStore.getState().tool,
+        (t) => useStore.getState().setTool(t),
+      );
+      const onDown = (e: KeyboardEvent) => {
+        const t = e.target as HTMLElement | null;
+        if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+        shortcuts.handleKeyDown(e);
+      };
+      const onUp = (e: KeyboardEvent) => shortcuts.handleKeyUp(e);
+      window.addEventListener('keydown', onDown);
+      window.addEventListener('keyup', onUp);
+      cleanup = () => {
+        window.removeEventListener('keydown', onDown);
+        window.removeEventListener('keyup', onUp);
+      };
+    });
     return () => {
-      window.removeEventListener('keydown', onDown);
-      window.removeEventListener('keyup', onUp);
+      cancelled = true;
+      cleanup?.();
     };
   }, []);
 
@@ -47,7 +51,7 @@ export function StudioShell({ children, showExDockByDefault = false }: StudioShe
         {children}
       </div>
       {exDockOpen ? (
-        <Suspense fallback={<aside className="ex-dock"><div className="ex-status" style={{ padding: 8 }}>EX Studio 読込中…</div></aside>}>
+        <Suspense fallback={null}>
           <ExStudioDock />
         </Suspense>
       ) : null}
