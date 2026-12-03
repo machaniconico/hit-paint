@@ -164,6 +164,7 @@ const createAppState = (
     if (!layer?.visible) return;
 
     const before = layer.pixels.slice();
+    strokeLifecycle.freezeBeforeSnapshot(layer.id, before);
     const opts = {
       x,
       y,

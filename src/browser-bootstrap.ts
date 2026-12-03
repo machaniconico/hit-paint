@@ -1,7 +1,6 @@
 import { registerBrowserCompositor } from './core/gpu-compositor';
 import { registerFileServices } from './io/files';
 import { registerRasterImageCodecs } from './io/png';
-import { createGpuComposite, isBrowserWebGLAvailable } from './platform/browser/gpu-compositor';
 import { createCanvasImageData } from './platform/browser/image-data';
 import { rasterizeNativeGlyph } from './platform/browser/native-glyph';
 import * as fileServices from './platform/browser/services';
@@ -12,10 +11,21 @@ import { registerNativeGlyphRasterizer } from './text/native-glyph';
 
 export function installBrowserCapabilities(): void {
   registerBrowserCompositor({
-    isAvailable: isBrowserWebGLAvailable,
-    composite: createGpuComposite,
+    isAvailable: () => false,
+    composite: () => null,
     createImageData: createCanvasImageData,
   });
+  if (typeof document !== 'undefined' && !(typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent))) {
+    void import('./platform/browser/gpu-compositor')
+      .then(({ createGpuComposite, isBrowserWebGLAvailable }) => {
+        registerBrowserCompositor({
+          isAvailable: isBrowserWebGLAvailable,
+          composite: createGpuComposite,
+          createImageData: createCanvasImageData,
+        });
+      })
+      .catch(() => {});
+  }
   registerNativeGlyphRasterizer(rasterizeNativeGlyph);
   registerFileServices(fileServices);
   registerRasterImageCodecs({

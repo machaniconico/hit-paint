@@ -20,7 +20,8 @@ export function createStrokeLifecycle(
     owner: FrameOwner;
     engine: StoreStrokeEngineBase;
     layerId: LayerId;
-    before: Uint8ClampedArray; // snapshot for undo
+    /** Lazy copy-on-write snapshot for undo; allocated only if exposed or mutated in place. */
+    readonly before: Uint8ClampedArray;
     pixelsAtStart: Uint8ClampedArray;
     color: RGBA;
     /**
@@ -29,6 +30,10 @@ export function createStrokeLifecycle(
      */
     coverageExposed: boolean;
   }
+  interface StrokeContextInternal extends Omit<StrokeContext, 'before'> {
+    _beforeSnapshot: Uint8ClampedArray | null;
+    readonly before: Uint8ClampedArray;
+  }
   interface LiquifyStrokeContext {
     owner: FrameOwner;
     layerId: LayerId;
@@ -36,11 +41,11 @@ export function createStrokeLifecycle(
     lastX: number;
     lastY: number;
   }
-  let activeStroke: StrokeContext | null = null;
+  let activeStroke: StrokeContextInternal | null = null;
   let activeLiquifyStroke: LiquifyStrokeContext | null = null;
 
   /** 可変なライブストローク状態を返す。呼び出し時点で現ストロークを露出済みとして扱う。 */
-  const getActiveStroke = () => {
+  const getActiveStroke = (): StrokeContext | null => {
     if (activeStroke) activeStroke.coverageExposed = true;
     return activeStroke;
   };
@@ -51,12 +56,20 @@ export function createStrokeLifecycle(
   };
 
   /**
-   * Undo-snapshot scratch parking. A finished normal brush/eraser stroke can hand its
-   * full `before` snapshot back once the history command has copied out the bounded
-   * diff, letting the next stroke refresh the same allocation with `.set` instead of
-   * paying for a fresh `slice`. At most one unexposed buffer is kept, bounded in size,
-   * and dropped after a short idle window or on page/workspace switch.
+   * Freeze the active stroke's `before` snapshot before an in-place pixel mutation
+   * (e.g. effectBrushDab) modifies `layer.pixels` during an active stroke.
    */
+  function freezeBeforeSnapshot(layerId: LayerId, snapshot: Uint8ClampedArray): void {
+    if (activeStroke && activeStroke.layerId === layerId && activeStroke._beforeSnapshot === null) {
+      activeStroke._beforeSnapshot = snapshot;
+    }
+  }
+
+  /**
+   * Undo-snapshot scratch parking for small canvases (< 1 MiB). Large canvases
+   * (>= 1 MiB, e.g. 4K 48 MiB) use zero-copy CoW so beginStroke stays <= 0.5 ms.
+   */
+  const SNAPSHOT_COW_THRESHOLD = 1024 * 1024;
   const SNAPSHOT_PARK_LIMIT = 64 * 1024 * 1024;
   const SNAPSHOT_IDLE_MS = 750;
   let parkedSnapshot: Uint8ClampedArray | null = null;
@@ -79,8 +92,7 @@ export function createStrokeLifecycle(
     if (!cancelSnapshotRelease) parkedSnapshot = null;
   }
 
-  /** Take a full snapshot for beginStroke, refreshing a parked buffer when the size matches. */
-  function captureStrokeSnapshot(pixels: Uint8ClampedArray): Uint8ClampedArray {
+  function captureSmallStrokeSnapshot(pixels: Uint8ClampedArray): Uint8ClampedArray {
     const parked = parkedSnapshot;
     clearParkedSnapshot();
     if (parked !== null && parked.length === pixels.length) {
@@ -198,15 +210,26 @@ export function createStrokeLifecycle(
           ? new Engine(...args, undefined, layer.pixels)
           : new Engine(...args);
         engine.addSample(s);
-        activeStroke = {
+        const pixelsAtStart = layer.pixels;
+        const eagerBefore = pixelsAtStart.length < SNAPSHOT_COW_THRESHOLD
+          ? captureSmallStrokeSnapshot(pixelsAtStart)
+          : (clearParkedSnapshot(), null);
+        const ctx: StrokeContextInternal = {
           owner,
           engine,
           layerId: layer.id,
-          before: captureStrokeSnapshot(layer.pixels),
-          pixelsAtStart: layer.pixels,
+          _beforeSnapshot: eagerBefore,
+          get before(): Uint8ClampedArray {
+            if (this._beforeSnapshot === null) {
+              this._beforeSnapshot = this.pixelsAtStart.slice();
+            }
+            return this._beforeSnapshot;
+          },
+          pixelsAtStart,
           color: primary,
           coverageExposed: false,
         };
+        activeStroke = ctx;
         set({ isStroking: true, previewRev: get().previewRev + 1 }, undefined, { mask: null });
       },
       extendStroke: (s) => {
@@ -246,14 +269,18 @@ export function createStrokeLifecycle(
         const { pageHistory } = owner;
         const layer = findLayer(doc, layerId);
         if (layer?.pixels) {
-          // A bounded commit is safe while the coverage buffer stays private.
-          const before = layer.pixels === st.pixelsAtStart ? st.before : layer.pixels.slice();
+          // Zero-copy CoW: when layer.pixels was not mutated in place during the stroke,
+          // st.pixelsAtStart is already the exact pre-stroke buffer (endStroke writes to a new buffer).
+          const before = layer.pixels === st.pixelsAtStart
+            ? (st._beforeSnapshot ?? st.pixelsAtStart)
+            : layer.pixels.slice();
           const pixels = tryCopyStrokeDestination(layer.pixels) ?? layer.pixels.slice();
           st.engine.finishStroke();
           st.engine.commit(pixels, st.color, doc.selection?.mask ?? null, !st.coverageExposed);
+          const canPark = !st.coverageExposed && st._beforeSnapshot !== null && st._beforeSnapshot.length < SNAPSHOT_COW_THRESHOLD;
           const command = rasterStrokeCommand(
             get, set, owner, layerId, st.engine.isErase() ? '消しゴム' : 'ブラシ',
-            before, pixels, !st.coverageExposed,
+            before, pixels, canPark,
           );
           const publication = prepareHistoryPublication(set, pageHistory, {
             doc: withLayerPatch(doc, layer, { pixels }),
@@ -270,6 +297,7 @@ export function createStrokeLifecycle(
 
   return {
     getActiveStroke, getActiveStrokeForPreview, strokeBlocksEdits, setWithStrokeRecovery,
+    freezeBeforeSnapshot,
     getActiveLiquifyStroke: () => activeLiquifyStroke,
     createStrokeActions, clearParkedSnapshot,
     clearActiveStrokes: () => { activeStroke = activeLiquifyStroke = null; },
