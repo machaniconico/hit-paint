@@ -60,7 +60,7 @@ function validPath(value: unknown): boolean {
   return isRecord(value) && typeof value.closed === 'boolean' && validPathPoints(value.points);
 }
 
-function validateEditableLayer(layer: Layer): void {
+function validateEditableLayer(layer: Layer, isExtendedAdjustment?: (value: Layer['adjustment']) => boolean): void {
   const { textData, shapeData, vectorData, adjustment } = layer;
   if (textData !== undefined && (
     !isRecord(textData) || typeof textData.text !== 'string' || !finite(textData.x) || !finite(textData.y) || !validColor(textData.color)
@@ -91,7 +91,8 @@ function validateEditableLayer(layer: Layer): void {
     throw new Error('Invalid book: malformed vector layer data');
   }
   if (adjustment !== undefined && (
-    !isRecord(adjustment) || !['brightness-contrast', 'invert', 'grayscale', 'hue-saturation', 'levels'].includes(adjustment.type)
+    !isRecord(adjustment) || (!['brightness-contrast', 'invert', 'grayscale', 'hue-saturation', 'levels'].includes(adjustment.type)
+      && !isExtendedAdjustment?.(adjustment))
     || (adjustment.opts !== undefined && (!isRecord(adjustment.opts) || !Object.values(adjustment.opts).every(finite)))
   )) {
     throw new Error('Invalid book: malformed adjustment layer data');
@@ -126,7 +127,11 @@ function validateGroupGraph(layers: Layer[]): void {
   if (queue.length !== groupChildren.size) throw new Error('Invalid book: cyclic layer groups');
 }
 
-function validatePage(page: PaintDocument, mode: 'v1' | 'v2' | 'serialize'): void {
+export function validatePage(
+  page: PaintDocument,
+  mode: 'v1' | 'v2' | 'serialize',
+  isExtendedAdjustment?: (value: Layer['adjustment']) => boolean,
+): void {
   if (!isId(page.id) || typeof page.name !== 'string') throw new Error('Invalid book: missing page ID or name');
   if (!isValidPageSize(page.width, page.height) || !Number.isFinite(page.dpi) || page.dpi <= 0) {
     throw new Error('Invalid book: invalid page dimensions');
@@ -155,7 +160,7 @@ function validatePage(page: PaintDocument, mode: 'v1' | 'v2' | 'serialize'): voi
     if (layer.mask !== undefined && (!(layer.mask instanceof Uint8ClampedArray) || layer.mask.length !== pixelCount)) {
       throw new Error('Invalid book: incorrect layer mask length');
     }
-    validateEditableLayer(layer);
+    validateEditableLayer(layer, isExtendedAdjustment);
     if (mode !== 'v1' && layer.shapeData && !fitsShapeVertexBudget(layer.shapeData, page.height)) {
       throw new Error('Invalid book: too many shape vertices for the page');
     }

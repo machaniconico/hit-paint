@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ExStudioDock } from '../../src/ui/palettes/ExStudioDock';
@@ -49,7 +49,13 @@ describe('EX Interactive Wiring: Animation EX, 3D Pose/LT, and Auto Timelapse UI
       ) as HTMLButtonElement;
       await act(async () => {
         ltBtn.click();
-        await new Promise((r) => setTimeout(r, 40));
+        await vi.waitFor(
+          () => {
+            const published = useStore.getState().doc.layers.find((l) => l.role === 'scene3d');
+            if (!published) throw new Error('scene3d LT layer not published yet');
+          },
+          { timeout: 2000, interval: 5 },
+        );
       });
       const ltLayer = useStore.getState().doc.layers.find((l) => l.role === 'scene3d');
       expect(ltLayer).toBeDefined();

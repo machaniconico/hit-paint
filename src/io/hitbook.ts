@@ -9,8 +9,11 @@ import {
   type TiledLayerImage,
 } from '../core/tile-store';
 import type { Layer, PaintBook, PaintDocument } from '../types';
-import { deserializePaintBook } from './book';
+import { deserializePaintBook, isValidPageSize, validatePage } from './book';
 import { deserializeProject } from './project';
+import { crc32, decodeTilePng, deflateRaw, encodeTilePng, inflateExact, type TileLayout } from './hitbook-codecs';
+
+export { crc32 } from './hitbook-codecs';
 
 export type HitbookCodec = 'raw/STORE' | 'raw/Deflate' | 'png/STORE';
 
@@ -21,6 +24,7 @@ export interface HitbookManifest {
   readonly revision: number;
   readonly activePageId: string;
   readonly codec: HitbookCodec;
+  readonly encodedTiles?: true;
   readonly tileSize: number;
   readonly pageIds: readonly string[];
   readonly hasExtensions?: {
@@ -63,38 +67,20 @@ export interface HitbookDeserializeResult {
 // CRC-32 (IEEE 802.3)
 // ---------------------------------------------------------------------------
 
-const CRC_TABLE = (() => {
-  const t = new Uint32Array(256);
-  for (let i = 0; i < 256; i += 1) {
-    let c = i;
-    for (let k = 0; k < 8; k += 1) {
-      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-    }
-    t[i] = c >>> 0;
-  }
-  return t;
-})();
-
-export function crc32(data: Uint8Array): number {
-  let c = 0xffffffff;
-  for (let i = 0; i < data.length; i += 1) {
-    c = CRC_TABLE[(c ^ data[i]) & 0xff] ^ (c >>> 8);
-  }
-  return (c ^ 0xffffffff) >>> 0;
-}
-
 // ---------------------------------------------------------------------------
-// ZIP64 Writer / Reader (STORE method 0, full ZIP64 EOCD & extra field 0x0001)
+// ZIP64 Writer / Reader (STORE and DEFLATE, full ZIP64 EOCD & extra fields)
 // ---------------------------------------------------------------------------
 
 export interface ZipEntryInput {
   readonly name: string;
   readonly data: Uint8Array;
+  readonly method?: 0 | 8;
 }
 
 export interface ZipEntryOutput {
   readonly name: string;
   readonly data: Uint8Array;
+  readonly method: 0 | 8;
   readonly crc32: number;
   readonly uncompressedSize: bigint;
 }
@@ -109,7 +95,7 @@ const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
 /**
- * Write a standards-compliant ZIP64 archive (method 0 / STORE).
+ * Write a ZIP64 archive. Entries default to STORE.
  * Always emits ZIP64 End of Central Directory + Locator so readers handle >4 GiB archives.
  */
 export function writeZip64(entries: readonly ZipEntryInput[]): Uint8Array {
@@ -119,9 +105,11 @@ export function writeZip64(entries: readonly ZipEntryInput[]): Uint8Array {
 
   for (const entry of entries) {
     const nameBytes = textEncoder.encode(entry.name);
-    const data = entry.data;
-    const crc = crc32(data);
-    const size = BigInt(data.byteLength);
+    const method = entry.method ?? 0;
+    const data = method === 8 ? deflateRaw(entry.data) : entry.data;
+    const crc = crc32(entry.data);
+    const size = BigInt(entry.data.byteLength);
+    const compressedSize = BigInt(data.byteLength);
 
     // Local file header (30 + nameLen + 20-byte ZIP64 extra)
     const zip64Extra = new Uint8Array(20);
@@ -129,14 +117,14 @@ export function writeZip64(entries: readonly ZipEntryInput[]): Uint8Array {
     zv.setUint16(0, 0x0001, true); // ZIP64 tag
     zv.setUint16(2, 16, true); // payload size (uncompressed + compressed 64-bit)
     zv.setBigUint64(4, size, true);
-    zv.setBigUint64(12, size, true);
+    zv.setBigUint64(12, compressedSize, true);
 
     const local = new Uint8Array(30 + nameBytes.length + zip64Extra.length);
     const lv = new DataView(local.buffer);
     lv.setUint32(0, SIG_LOCAL, true);
     lv.setUint16(4, 45, true); // version needed 4.5 (ZIP64)
     lv.setUint16(6, 0x0800, true); // UTF-8 filename flag
-    lv.setUint16(8, 0, true); // STORE
+    lv.setUint16(8, method, true);
     lv.setUint16(10, 0, true);
     lv.setUint16(12, 0, true);
     lv.setUint32(14, crc, true);
@@ -155,7 +143,7 @@ export function writeZip64(entries: readonly ZipEntryInput[]): Uint8Array {
     cv64.setUint16(0, 0x0001, true);
     cv64.setUint16(2, 24, true);
     cv64.setBigUint64(4, size, true);
-    cv64.setBigUint64(12, size, true);
+    cv64.setBigUint64(12, compressedSize, true);
     cv64.setBigUint64(20, offset, true);
 
     const cd = new Uint8Array(46 + nameBytes.length + cdExtra.length);
@@ -164,7 +152,7 @@ export function writeZip64(entries: readonly ZipEntryInput[]): Uint8Array {
     cv.setUint16(4, 45, true);
     cv.setUint16(6, 45, true);
     cv.setUint16(8, 0x0800, true);
-    cv.setUint16(10, 0, true); // STORE
+    cv.setUint16(10, method, true);
     cv.setUint16(12, 0, true);
     cv.setUint16(14, 0, true);
     cv.setUint32(16, crc, true);
@@ -181,7 +169,7 @@ export function writeZip64(entries: readonly ZipEntryInput[]): Uint8Array {
     cd.set(cdExtra, 46 + nameBytes.length);
     centralParts.push(cd);
 
-    offset += BigInt(local.byteLength) + size;
+    offset += BigInt(local.byteLength) + compressedSize;
   }
 
   const cdOffset = offset;
@@ -236,7 +224,7 @@ export function writeZip64(entries: readonly ZipEntryInput[]): Uint8Array {
 /**
  * Parse a ZIP / ZIP64 archive with strict bounds, duplicate-path, and CRC-32 checks.
  */
-export function readZip64(archive: Uint8Array): Map<string, ZipEntryOutput> {
+export function readZip64(archive: Uint8Array, onCorruptEntry?: (name: string) => void): Map<string, ZipEntryOutput> {
   if (archive.byteLength < 22) {
     throw new Error('ZIP64_TRUNCATED: archive smaller than EOCD');
   }
@@ -277,15 +265,13 @@ export function readZip64(archive: Uint8Array): Map<string, ZipEntryOutput> {
   }
 
   const results = new Map<string, ZipEntryOutput>();
+  const names = new Set<string>();
   let pos = cdStart;
   for (let i = 0n; i < entryCount; i += 1n) {
     if (pos + 46 > cdEnd || view.getUint32(pos, true) !== SIG_CENTRAL) {
       throw new Error('ZIP64_CORRUPT_CD_ENTRY: invalid central directory header');
     }
     const method = view.getUint16(pos + 10, true);
-    if (method !== 0) {
-      throw new Error(`ZIP64_UNSUPPORTED_CODEC: unsupported compression method ${method}`);
-    }
     const expectedCrc = view.getUint32(pos + 16, true);
     let compSize = BigInt(view.getUint32(pos + 20, true));
     let uncompSize = BigInt(view.getUint32(pos + 24, true));
@@ -295,16 +281,20 @@ export function readZip64(archive: Uint8Array): Map<string, ZipEntryOutput> {
     let localOffset = BigInt(view.getUint32(pos + 42, true));
 
     const name = textDecoder.decode(archive.subarray(pos + 46, pos + 46 + nameLen));
-    if (results.has(name)) {
+    if (names.has(name)) {
       throw new Error(`ZIP64_DUPLICATE_PATH: duplicate entry ${name}`);
     }
+
+    names.add(name);
 
     // Parse ZIP64 extra fields if present
     let exPos = pos + 46 + nameLen;
     const exEnd = exPos + extraLen;
+    if (exEnd + commentLen > cdEnd) throw new Error('ZIP64_INVALID_LENGTH: central entry out of bounds');
     while (exPos + 4 <= exEnd) {
       const tag = view.getUint16(exPos, true);
       const len = view.getUint16(exPos + 2, true);
+      if (exPos + len + 4 > exEnd) throw new Error('ZIP64_INVALID_LENGTH: extra field out of bounds');
       if (tag === 0x0001) {
         let fPos = exPos + 4;
         if (uncompSize === 0xffffffffn && fPos + 8 <= exPos + 4 + len) {
@@ -322,26 +312,32 @@ export function readZip64(archive: Uint8Array): Map<string, ZipEntryOutput> {
       exPos += 4 + len;
     }
 
-    const locStart = Number(localOffset);
-    if (locStart < 0 || locStart + 30 > archive.byteLength || view.getUint32(locStart, true) !== SIG_LOCAL) {
-      throw new Error(`ZIP64_CORRUPT_LOCAL: invalid local header for ${name}`);
-    }
-    const locNameLen = view.getUint16(locStart + 26, true);
-    const locExtraLen = view.getUint16(locStart + 28, true);
-    const dataStart = locStart + 30 + locNameLen + locExtraLen;
-    const dataEnd = dataStart + Number(compSize);
-    if (dataEnd > archive.byteLength || compSize !== uncompSize) {
-      throw new Error(`ZIP64_INVALID_LENGTH: corrupt data bounds for ${name}`);
-    }
-
-    const data = archive.slice(dataStart, dataEnd);
-    const actualCrc = crc32(data);
-    if (actualCrc !== expectedCrc) {
-      throw new Error(`ZIP64_CRC_MISMATCH: CRC mismatch for ${name}`);
-    }
-
-    results.set(name, { name, data, crc32: actualCrc, uncompressedSize: uncompSize });
     pos = exEnd + commentLen;
+    try {
+      if (method !== 0 && method !== 8) {
+        throw new Error(`ZIP64_UNSUPPORTED_CODEC: unsupported compression method ${method}`);
+      }
+      const locStart = Number(localOffset);
+      if (locStart < 0 || locStart + 30 > archive.byteLength || view.getUint32(locStart, true) !== SIG_LOCAL) {
+        throw new Error(`ZIP64_CORRUPT_LOCAL: invalid local header for ${name}`);
+      }
+      const locNameLen = view.getUint16(locStart + 26, true);
+      const locExtraLen = view.getUint16(locStart + 28, true);
+      const dataStart = locStart + 30 + locNameLen + locExtraLen;
+      const dataEnd = dataStart + Number(compSize);
+      if (dataEnd > cdStart || dataStart > dataEnd || view.getUint16(locStart + 8, true) !== method
+        || (method === 0 && compSize !== uncompSize)) {
+        throw new Error('ZIP64_INVALID_LENGTH: corrupt data bounds for ' + name);
+      }
+      const payload = archive.subarray(dataStart, dataEnd);
+      const data = method === 8 ? inflateExact(payload, Number(uncompSize), true) : payload.slice();
+      const actualCrc = crc32(data);
+      if (actualCrc !== expectedCrc) throw new Error('ZIP64_CRC_MISMATCH: CRC mismatch for ' + name);
+      results.set(name, { name, data, method, crc32: actualCrc, uncompressedSize: uncompSize });
+    } catch (error) {
+      if (!onCorruptEntry || !(name.startsWith('chunks/') || name.startsWith('pages/'))) throw error;
+      onCorruptEntry(name);
+    }
   }
 
   return results;
@@ -368,6 +364,18 @@ export function serializeHitbook(
 
   const tileStore = new ContentAddressedTileStore();
   const pageEntries: ZipEntryInput[] = [];
+  const layouts = new Map<string, TileLayout>();
+  function recordLayouts(image?: TiledLayerImage): void {
+    if (codec !== 'png/STORE' || !image) return;
+    for (const { hash, tx, ty } of image.tiles) {
+      if (layouts.has(hash)) continue;
+      layouts.set(hash, {
+        width: Math.min(image.tileSize, image.width - tx * image.tileSize),
+        height: Math.min(image.tileSize, image.height - ty * image.tileSize),
+        channels: image.channels,
+      });
+    }
+  }
 
   for (const page of book.pages) {
     const layers: HitbookLayerRecord[] = page.layers.map((layer) => {
@@ -377,6 +385,8 @@ export function serializeHitbook(
         ...(pixels ? { pixelTiles: tileStore.ingestImage(pixels, page.width, page.height, 4, L2_TILE_SIZE) } : {}),
         ...(mask ? { maskTiles: tileStore.ingestImage(mask, page.width, page.height, 1, L2_TILE_SIZE) } : {}),
       };
+      recordLayouts(record.pixelTiles);
+      recordLayouts(record.maskTiles);
       return record;
     });
 
@@ -393,6 +403,7 @@ export function serializeHitbook(
         : {}),
     };
 
+    recordLayouts(pageRecord.selectionTiles);
     pageEntries.push({
       name: `pages/${page.id}.json`,
       data: textEncoder.encode(JSON.stringify(pageRecord)),
@@ -401,7 +412,10 @@ export function serializeHitbook(
 
   const chunkEntries: ZipEntryInput[] = [];
   for (const [hash, bytes] of tileStore.entries()) {
-    chunkEntries.push({ name: `chunks/${hash}`, data: bytes });
+    const name = 'chunks/' + hash;
+    const layout = layouts.get(hash);
+    if (layout) chunkEntries.push({ name, data: encodeTilePng(bytes, layout) });
+    else chunkEntries.push({ name, data: bytes, ...(codec === 'raw/Deflate' ? { method: 8 } as const : {}) });
   }
 
   const manifest: HitbookManifest = {
@@ -411,6 +425,7 @@ export function serializeHitbook(
     revision: options.revision ?? 1,
     activePageId: book.activePageId,
     codec,
+    ...(codec !== 'raw/STORE' ? { encodedTiles: true } as const : {}),
     tileSize: L2_TILE_SIZE,
     pageIds: book.pages.map((p) => p.id),
     ...(options.hasExtensions ? { hasExtensions: options.hasExtensions } : {}),
@@ -426,8 +441,30 @@ export function serializeHitbook(
   return { archive, manifest, uniqueChunkCount: chunkEntries.length };
 }
 
+function isExtendedAdjustment(adjustment: Layer['adjustment']): boolean {
+  if (adjustment?.type === 'tone-curve') {
+    return adjustment.curvePoints === undefined || (Array.isArray(adjustment.curvePoints)
+      && adjustment.curvePoints.every((point) => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite)));
+  }
+  if (adjustment?.type === 'gradient-map') {
+    return adjustment.gradientStops === undefined || (Array.isArray(adjustment.gradientStops)
+      && adjustment.gradientStops.every((stop) => stop && [stop.pos, stop.r, stop.g, stop.b].every(Number.isFinite)));
+  }
+  return false;
+}
+
+function isEncodedPng(path: string, entry: ZipEntryOutput): boolean {
+  if (!path.startsWith('chunks/')) return false;
+  try { return sha256Hex(decodeTilePng(entry.data)) === path.slice('chunks/'.length); } catch { return false; }
+}
+
 export function deserializeHitbook(archive: Uint8Array): HitbookDeserializeResult {
-  const entries = readZip64(archive);
+  const corruptChunks = new Set<string>();
+  const corruptDescriptors = new Set<string>();
+  const entries = readZip64(archive, (name) => {
+    if (name.startsWith('chunks/')) corruptChunks.add(name.slice('chunks/'.length));
+    else corruptDescriptors.add(name);
+  });
   const manifestEntry = entries.get('manifest.json');
   if (!manifestEntry) {
     throw new Error('HITBOOK_MISSING_MANIFEST: manifest.json not found');
@@ -440,17 +477,37 @@ export function deserializeHitbook(archive: Uint8Array): HitbookDeserializeResul
     throw new Error(`HITBOOK_UNKNOWN_CODEC: ${String(manifest.codec)}`);
   }
 
+  if (!Array.isArray(manifest.pageIds) || manifest.pageIds.some((id) => typeof id !== 'string' || !id)
+    || new Set(manifest.pageIds).size !== manifest.pageIds.length
+    || typeof manifest.id !== 'string' || typeof manifest.name !== 'string'
+    || (manifest.encodedTiles !== undefined && manifest.encodedTiles !== true)) {
+    throw new Error('Invalid .hitbook manifest');
+  }
+
+  const png = manifest.codec === 'png/STORE';
+  const deflate = manifest.codec === 'raw/Deflate';
+  // Old writers emitted one all-STORE archive even under the compressed labels.
+  let legacy = manifest.encodedTiles === undefined && (png || deflate);
+  if (legacy) {
+    for (const [path, entry] of entries) {
+      if (entry.method !== 0 || (png && isEncodedPng(path, entry))) {
+        legacy = false;
+        break;
+      }
+    }
+  }
   const tileStore = new ContentAddressedTileStore();
-  const corruptChunks = new Set<string>();
   let uniqueChunkCount = 0;
 
   for (const [path, entry] of entries) {
     if (!path.startsWith('chunks/')) continue;
     const expectedHash = path.slice('chunks/'.length);
-    if (sha256Hex(entry.data) === expectedHash) {
-      tileStore.putVerified(expectedHash, entry.data);
+    try {
+      if (!legacy && entry.method !== (deflate ? 8 : 0)) throw new Error('Invalid tile ZIP method');
+      const bytes = png && !legacy ? decodeTilePng(entry.data) : entry.data;
+      if (!tileStore.putVerified(expectedHash, bytes)) throw new Error('Tile SHA-256 mismatch');
       uniqueChunkCount += 1;
-    } else {
+    } catch {
       corruptChunks.add(expectedHash);
     }
   }
@@ -459,66 +516,93 @@ export function deserializeHitbook(archive: Uint8Array): HitbookDeserializeResul
   const damagedPages: DamagedPageReport[] = [];
 
   for (const pageId of manifest.pageIds) {
-    const pageEntry = entries.get(`pages/${pageId}.json`);
+    const descriptor = 'pages/' + pageId + '.json';
+    const pageEntry = entries.get(descriptor);
     if (!pageEntry) {
-      damagedPages.push({ pageId, reason: 'missing page descriptor', missingOrCorruptChunks: [] });
-      continue;
-    }
-    const record = JSON.parse(textDecoder.decode(pageEntry.data)) as HitbookPageRecord;
-    const missingForPage = new Set<string>();
-    const layers: Layer[] = [];
-
-    for (const lr of record.layers) {
-      const { pixelTiles, maskTiles, ...meta } = lr;
-      let pixels: Uint8ClampedArray | undefined;
-      let mask: Uint8ClampedArray | undefined;
-
-      if (pixelTiles) {
-        const res = tileStore.reassembleImage(pixelTiles);
-        pixels = res.pixels;
-        for (const h of res.missingHashes) missingForPage.add(h);
-      }
-      if (maskTiles) {
-        const res = tileStore.reassembleImage(maskTiles);
-        mask = res.pixels;
-        for (const h of res.missingHashes) missingForPage.add(h);
-      }
-
-      layers.push({ ...meta, ...(pixels ? { pixels } : {}), ...(mask ? { mask } : {}) });
-    }
-
-    let selection: PaintDocument['selection'] = null;
-    if (record.selectionTiles) {
-      const res = tileStore.reassembleImage(record.selectionTiles);
-      for (const h of res.missingHashes) missingForPage.add(h);
-      selection = {
-        mask: res.pixels,
-        width: record.selectionTiles.width,
-        height: record.selectionTiles.height,
-      };
-    }
-
-    if (missingForPage.size > 0) {
-      const bad = [...missingForPage];
-      const hasCorrupt = bad.some((h) => corruptChunks.has(h));
       damagedPages.push({
-        pageId,
-        reason: hasCorrupt ? 'corrupt chunk SHA-256 mismatch' : 'missing tile chunk',
-        missingOrCorruptChunks: bad,
+        pageId, reason: corruptDescriptors.has(descriptor) ? 'corrupt page descriptor' : 'missing page descriptor',
+        missingOrCorruptChunks: [],
       });
       continue;
     }
 
-    pages.push({
-      id: record.id,
-      name: record.name,
-      width: record.width,
-      height: record.height,
-      dpi: record.dpi,
-      layers,
-      activeLayerId: record.activeLayerId,
-      selection,
-    });
+    try {
+      const record = JSON.parse(textDecoder.decode(pageEntry.data)) as HitbookPageRecord;
+      if (!record || record.id !== pageId || typeof record.name !== 'string'
+        || !isValidPageSize(record.width, record.height) || !Array.isArray(record.layers)) {
+        throw new Error('Invalid page descriptor');
+      }
+      const reassemble = (image: TiledLayerImage, channels: 1 | 4) => {
+        if (image.width !== record.width || image.height !== record.height || image.channels !== channels
+          || image.tileSize !== L2_TILE_SIZE || !Array.isArray(image.tiles)
+          || image.tiles.some(({ tx, ty, hash }) => !Number.isInteger(tx) || !Number.isInteger(ty)
+            || tx < 0 || ty < 0 || tx * L2_TILE_SIZE >= image.width || ty * L2_TILE_SIZE >= image.height
+            || typeof hash !== 'string')) throw new Error('Invalid tile layout');
+        return tileStore.reassembleImage(image);
+      };
+      const missingForPage = new Set<string>();
+      const layers: Layer[] = [];
+
+      for (const lr of record.layers) {
+        const { pixelTiles, maskTiles, ...meta } = lr;
+        let pixels: Uint8ClampedArray | undefined;
+        let mask: Uint8ClampedArray | undefined;
+
+        if (pixelTiles) {
+          const res = reassemble(pixelTiles, 4);
+          pixels = res.pixels;
+          for (const h of res.missingHashes) missingForPage.add(h);
+        }
+        if (maskTiles) {
+          const res = reassemble(maskTiles, 1);
+          mask = res.pixels;
+          for (const h of res.missingHashes) missingForPage.add(h);
+        }
+
+        layers.push({ ...meta, ...(pixels ? { pixels } : {}), ...(mask ? { mask } : {}) });
+      }
+
+      let selection: PaintDocument['selection'] = null;
+      if (record.selectionTiles) {
+        const res = reassemble(record.selectionTiles, 1);
+        for (const h of res.missingHashes) missingForPage.add(h);
+        selection = {
+          mask: res.pixels,
+          width: record.selectionTiles.width,
+          height: record.selectionTiles.height,
+        };
+      }
+
+      if (missingForPage.size > 0) {
+        const bad = [...missingForPage];
+        const hasCorrupt = bad.some((h) => corruptChunks.has(h));
+        damagedPages.push({
+          pageId,
+          reason: hasCorrupt ? 'corrupt chunk SHA-256 mismatch' : 'missing tile chunk',
+          missingOrCorruptChunks: bad,
+        });
+        continue;
+      }
+
+      const page: PaintDocument = {
+        id: record.id,
+        name: record.name,
+        width: record.width,
+        height: record.height,
+        dpi: record.dpi,
+        layers,
+        activeLayerId: record.activeLayerId,
+        selection,
+      };
+      validatePage(page, 'v2', isExtendedAdjustment);
+      pages.push(page);
+    } catch (error) {
+      damagedPages.push({
+        pageId,
+        reason: error instanceof Error ? error.message : 'Invalid page',
+        missingOrCorruptChunks: [],
+      });
+    }
   }
 
   const activePageId = pages.some((p) => p.id === manifest.activePageId)

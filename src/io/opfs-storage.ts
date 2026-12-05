@@ -6,17 +6,27 @@ import { deserializeHitbook, serializeHitbook, type HitbookDeserializeResult } f
 import type { PaintBook } from '../types';
 
 export interface AtomicFileBackend {
+  /** Write without mutating the supplied bytes. */
   writeTemp(name: string, data: Uint8Array): Promise<void>;
   readFile(name: string): Promise<Uint8Array | null>;
   deleteFile(name: string): Promise<void>;
 }
 
+interface GenerationPointer {
+  readonly generation: number;
+  readonly fileName: string;
+  readonly revision: number;
+}
+
 export interface GenerationPointerStore {
-  getPointer(bookId: string): Promise<{ generation: number; fileName: string; revision: number } | null>;
-  setPointerAtomic(
-    bookId: string,
-    pointer: { generation: number; fileName: string; revision: number },
-  ): Promise<void>;
+  getPointer(bookId: string): Promise<GenerationPointer | null>;
+  /** Compare and replace as a single transaction. Rejection leaves the pointer unchanged. */
+  publishIf(bookId: string, expected: GenerationPointer | null, next: GenerationPointer): Promise<boolean>;
+}
+
+function samePointer(a: GenerationPointer | null, b: GenerationPointer | null): boolean {
+  return a === b || (a !== null && b !== null && a.generation === b.generation
+    && a.fileName === b.fileName && a.revision === b.revision);
 }
 
 export interface AtomicSaveResult {
@@ -36,7 +46,7 @@ export function createMemoryAtomicStorage(): {
   rawFiles: Map<string, Uint8Array>;
 } {
   const rawFiles = new Map<string, Uint8Array>();
-  const ptrs = new Map<string, { generation: number; fileName: string; revision: number }>();
+  const ptrs = new Map<string, GenerationPointer>();
 
   return {
     rawFiles,
@@ -53,105 +63,71 @@ export function createMemoryAtomicStorage(): {
     },
     pointers: {
       async getPointer(bookId) {
-        return ptrs.get(bookId) ?? null;
+        const pointer = ptrs.get(bookId);
+        return pointer ? { ...pointer } : null;
       },
-      async setPointerAtomic(bookId, pointer) {
-        ptrs.set(bookId, { ...pointer });
+      async publishIf(bookId, expected, next) {
+        const current = ptrs.get(bookId) ?? null;
+        if (!samePointer(current, expected) || (current && next.revision < current.revision)) return false;
+        ptrs.set(bookId, { ...next });
+        return true;
       },
     },
   };
 }
 
-/**
- * Atomic generation save:
- * 1. Serialize immutable snapshot of `book` at `revision`.
- * 2. Write to a new generation file (`<bookId>.gen-<N>.hitbook`).
- * 3. Re-read and verify ZIP64 + manifest + zero damaged pages BEFORE swapping pointer.
- * 4. Swap active generation pointer atomically; reject stale revisions so slow saves
- *    never rewind a newer committed generation.
- * 5. On OPFS failure / quota exceeded, fall back cleanly to returning the ZIP64 archive
- *    while leaving the previous committed generation untouched.
- */
+/** Verify a uniquely named file, then compare and publish its pointer atomically. */
 export async function saveHitbookAtomic(
   book: PaintBook,
   revision: number,
   backend: { files: AtomicFileBackend; pointers: GenerationPointerStore } | null,
 ): Promise<AtomicSaveResult> {
   const { archive } = serializeHitbook(book, { revision });
+  let current: GenerationPointer | null = null;
+  const fallback = (fallbackReason: string): AtomicSaveResult => ({
+    status: 'fallback-zip64', revision, generation: current?.generation ?? 0, archive, fallbackReason,
+  });
+  if (!backend) return fallback('OPFS unavailable');
+  const { files, pointers } = backend;
+  const remove = async (name: string) => {
+    try { await files.deleteFile(name); } catch { /* A cleanup failure must not undo publication. */ }
+  };
 
-  if (!backend) {
-    return {
-      status: 'fallback-zip64',
-      revision,
-      generation: 0,
-      archive,
-      fallbackReason: 'OPFS unavailable',
-    };
-  }
-
-  const current = await backend.pointers.getPointer(book.id);
-  if (current && revision < current.revision) {
-    return {
-      status: 'fallback-zip64',
-      revision,
-      generation: current.generation,
-      archive,
-      fallbackReason: `stale revision ${revision} < committed ${current.revision}`,
-    };
-  }
-
-  const nextGen = (current?.generation ?? 0) + 1;
-  const tempName = `${book.id}.gen-${nextGen}.hitbook`;
-
+  let fileName: string | undefined;
   try {
-    await backend.files.writeTemp(tempName, archive);
-    const readBack = await backend.files.readFile(tempName);
-    if (!readBack) {
-      throw new Error('OPFS_READBACK_MISSING');
+    current = await pointers.getPointer(book.id);
+    if (current && revision < current.revision) return fallback('superseded by revision ' + current.revision);
+
+    fileName = 'hitbook-' + crypto.randomUUID() + '.hitbook';
+    await files.writeTemp(fileName, archive);
+    const readBack = await files.readFile(fileName);
+    if (!readBack) throw new Error('OPFS_READBACK_MISSING');
+    if (readBack.length !== archive.length || readBack.some((byte, index) => byte !== archive[index])) {
+      throw new Error('OPFS_VERIFY_FAILED');
     }
     const verified = deserializeHitbook(readBack);
-    if (verified.damagedPages.length > 0 || verified.manifest.revision !== revision) {
+    if (verified.damagedPages.length > 0 || verified.manifest.id !== book.id
+      || verified.manifest.revision !== revision) {
       throw new Error('OPFS_VERIFY_FAILED');
     }
 
-    // Re-check latest pointer to prevent race with a newer concurrent save
-    const latest = await backend.pointers.getPointer(book.id);
-    if (latest && revision < latest.revision) {
-      await backend.files.deleteFile(tempName).catch(() => {});
-      return {
-        status: 'fallback-zip64',
-        revision,
-        generation: latest.generation,
-        archive,
-        fallbackReason: `superseded by revision ${latest.revision}`,
-      };
+    while (!current || revision >= current.revision) {
+      const generation = (current?.generation ?? 0) + 1;
+      if (await pointers.publishIf(book.id, current, { generation, fileName, revision })) {
+        if (current) await remove(current.fileName);
+        return { status: 'saved-opfs', revision, generation, archive };
+      }
+      const latest = await pointers.getPointer(book.id);
+      if (samePointer(current, latest)) throw new Error('OPFS_POINTER_CONFLICT');
+      current = latest;
+      if (current && revision <= current.revision) break;
     }
 
-    await backend.pointers.setPointerAtomic(book.id, {
-      generation: nextGen,
-      fileName: tempName,
-      revision,
-    });
-
-    if (current && current.fileName !== tempName) {
-      await backend.files.deleteFile(current.fileName).catch(() => {});
-    }
-
-    return {
-      status: 'saved-opfs',
-      revision,
-      generation: nextGen,
-      archive,
-    };
+    await remove(fileName);
+    return fallback('superseded by revision ' + current?.revision);
   } catch (err) {
-    await backend.files.deleteFile(tempName).catch(() => {});
-    return {
-      status: 'fallback-zip64',
-      revision,
-      generation: current?.generation ?? 0,
-      archive,
-      fallbackReason: err instanceof Error ? err.message : String(err),
-    };
+    if (fileName) await remove(fileName);
+    return fallback(err instanceof Error ? err.message : String(err));
   }
 }
 
@@ -159,9 +135,13 @@ export async function loadHitbookAtomic(
   bookId: string,
   backend: { files: AtomicFileBackend; pointers: GenerationPointerStore },
 ): Promise<HitbookDeserializeResult | null> {
-  const ptr = await backend.pointers.getPointer(bookId);
-  if (!ptr) return null;
-  const data = await backend.files.readFile(ptr.fileName);
-  if (!data) return null;
-  return deserializeHitbook(data);
+  let pointer = await backend.pointers.getPointer(bookId);
+  while (pointer) {
+    const data = await backend.files.readFile(pointer.fileName);
+    if (data) return deserializeHitbook(data);
+    const latest = await backend.pointers.getPointer(bookId);
+    if (samePointer(latest, pointer)) return null;
+    pointer = latest;
+  }
+  return null;
 }

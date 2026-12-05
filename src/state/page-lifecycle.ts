@@ -90,13 +90,26 @@ export function createPageLifecycle(set: SetAppState, get: GetAppState, deps: Pa
     return true;
   }
 
+  function loadBook(project: PaintBook, loadRepairs: ShapeSideRepair[] = []): void {
+    const doc = project.pages.find((page) => page.id === project.activePageId);
+    if (!doc) throw new Error('Missing active page');
+    switchActivePage(get(), doc, project, false, loadRepairs);
+  }
+
   const actions: PageActions = {
     loadDocument: (doc) => {
       const state = get();
       doc = committedMaskDocument(deps.maskViews, inactiveTimelines, doc);
       switchActivePage(state, doc, createPaintBook(doc), false, []);
     },
-    loadDocumentAsync: (pending) => applyLatestLoad(pending, get().loadDocument),
+    loadDocumentAsync: (pending) => {
+      const { loadBookJson, loadDocument } = get();
+      return applyLatestLoad(pending, (value) => {
+        if (typeof value === 'string') loadBookJson(value);
+        else if ('pages' in value) loadBook(value);
+        else loadDocument(value);
+      });
+    },
     loadProjectJson: (json) => {
       loadRequest += 1;
       const loadRepairs: ShapeSideRepair[] = [];
@@ -106,10 +119,7 @@ export function createPageLifecycle(set: SetAppState, get: GetAppState, deps: Pa
     loadBookJson: (json) => {
       loadRequest += 1;
       const loadRepairs: ShapeSideRepair[] = [];
-      const project = deserializePaintBook(json, (repair) => loadRepairs.push(repair));
-      const doc = project.pages.find((page) => page.id === project.activePageId);
-      if (!doc) throw new Error('Missing active page');
-      switchActivePage(get(), doc, project, false, loadRepairs);
+      loadBook(deserializePaintBook(json, (repair) => loadRepairs.push(repair)), loadRepairs);
     },
     loadBookJsonAsync: (pending) => applyLatestLoad(pending, get().loadBookJson),
     removePage: (pageId) => {

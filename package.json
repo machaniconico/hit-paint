@@ -21,12 +21,14 @@
   },
   "dependencies": {
     "ag-psd": "^21.0.0",
+    "pako": "2.1.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "sql.js": "^1.12.0",
     "zustand": "^4.5.5"
   },
   "devDependencies": {
+    "@types/pako": "2.0.4",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@types/sql.js": "^1.4.9",

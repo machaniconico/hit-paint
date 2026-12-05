@@ -230,9 +230,15 @@ export function App() {
 
   const openFile = async () => {
     try {
-      const pendingImport = pickFile('.psd,.clip,.png,.jpg,.jpeg,.webp,.gif,image/*').then(async (picked) => {
+      const pendingImport = pickFile('.hitbook,.hitproj,.json,.psd,.clip,.png,.jpg,.jpeg,.webp,.gif,image/*').then(async (picked) => {
         if (!picked) return null;
         const lower = picked.name.toLowerCase();
+        if (/\.hit(book|proj)$/.test(lower)) {
+          const { openAnyProject } = await import('./io/hitbook');
+          const { book, damagedPages } = openAnyProject(new Uint8Array(picked.buffer));
+          return { book, warnings: damagedPages.map(({ pageId, reason }) => pageId + ' — ' + reason) };
+        }
+        if (lower.endsWith('.json')) return { json: new TextDecoder().decode(picked.buffer), warnings: [] };
         if (lower.endsWith('.psd')) {
           const { importPSD } = await loadPsd();
           return importPSD(picked.buffer);
@@ -243,7 +249,9 @@ export function App() {
         }
         return importImageFile(picked.buffer, guessMime(lower), picked.name.replace(/\.[^.]+$/, ''));
       });
-      const applied = await s.loadDocumentAsync(pendingImport.then((result) => result?.doc ?? null));
+      const applied = await s.loadDocumentAsync(pendingImport.then((result) =>
+        result ? ('book' in result ? result.book : 'json' in result ? result.json : result.doc) ?? null : null,
+      ));
       if (!applied) return;
       const result = await pendingImport;
       if (result?.warnings.length) {

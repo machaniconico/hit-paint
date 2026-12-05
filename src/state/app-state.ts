@@ -9,7 +9,7 @@ import type { DocumentSlice } from './slices/document-slice';
 import type { BookSlice } from './slices/book-slice';
 import type { HistorySlice } from './slices/history-slice';
 import type {
-  Layer, LayerId, PaintDocument, PointerSample, RGBA,
+  Layer, LayerId, PaintBook, PaintDocument, PointerSample, RGBA,
 } from '../types';
 import type { ShapeData } from '../vector/shape';
 import type { VectorLayerData } from '../vector/vector-layer';
@@ -41,7 +41,7 @@ export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, Lay
   // document lifecycle
   loadRepairs: readonly ShapeSideRepair[];
   loadDocument: (doc: PaintDocument) => void;
-  loadDocumentAsync: (pending: Promise<PaintDocument | null>) => Promise<boolean>;
+  loadDocumentAsync: (pending: Promise<PaintDocument | PaintBook | string | null>) => Promise<boolean>;
   loadProjectJson: (json: string) => void;
   loadBookJson: (json: string) => void;
   loadBookJsonAsync: (pending: Promise<string>) => Promise<boolean>;
