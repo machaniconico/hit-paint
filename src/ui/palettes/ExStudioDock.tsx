@@ -10,6 +10,7 @@
  * - Animation EX Timeline, 2D Camera, Rational FPS & PNG-ZIP64 Export
  * - Color History & Intermediate Color Mixer, Auto Action Recorder/Player, Auto Timelapse + ZIP64 Export
  */
+import { isTauriDesktop } from '../../platform/browser/tauri-bridge';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useStore } from '../../state/store';
 import { BLEND_MODES, type BlendMode, type RGBA } from '../../types';
@@ -23,6 +24,113 @@ import type { AutoActionSet } from '../../domain/workflow/auto-action';
 import type { VectorEraserMode } from '../../vector/vector-eraser';
 import type { TimelapseRecorder } from '../../domain/workflow/timelapse';
 import { registerCanvasRulerBridge } from '../Canvas';
+import { downloadBlob } from '../../io/files';
+import { loadHitbookAtomic, prepareHitbookSave, savePreparedHitbookAtomic } from '../../io/opfs-storage';
+import { openBrowserHitbookStorage, type BrowserSavedHitbook } from '../../platform/browser/opfs-hitbook';
+
+let lastRevision = 0;
+
+function HitbookBrowserControls({ announce }: { announce(message: string): void }) {
+  const [busy, setBusy] = useState(false);
+  const [books, setBooks] = useState<BrowserSavedHitbook[] | null>(null);
+  const [selected, setSelected] = useState('');
+
+  const updateList = (works: BrowserSavedHitbook[]) => {
+    setBooks(works);
+    setSelected((id) => works.some((work) => work.id === id) ? id : works[0]?.id ?? '');
+  };
+
+  const save = async () => {
+    setBusy(true);
+    announce('ブラウザーに保存しています');
+    try {
+      const { project } = useStore.getState();
+      lastRevision = Math.max(Date.now(), lastRevision + 1);
+      const prepared = prepareHitbookSave(project, lastRevision);
+      const storage = await openBrowserHitbookStorage();
+      const result = await savePreparedHitbookAtomic(prepared, storage);
+      if (result.status === 'saved-opfs') {
+        announce('ブラウザーに保存しました');
+      } else if (result.superseded) {
+        announce('新しい保存がすでにあります');
+      } else {
+        const name = (prepared.bookName || 'book') + '.hitbook';
+        downloadBlob(new Blob([result.archive as Uint8Array<ArrayBuffer>], { type: 'application/octet-stream' }), name);
+        announce('ブラウザーに保存できなかったため、ZIP64をダウンロードしました');
+      }
+    } catch (error) {
+      announce('保存できませんでした。' + String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const list = async () => {
+    setBusy(true);
+    announce('ブラウザーに保存した作品を確認しています');
+    try {
+      const storage = await openBrowserHitbookStorage();
+      if (!storage) {
+        announce('このブラウザーではブラウザー保存を利用できません');
+        return;
+      }
+      const works = await storage.list();
+      updateList(works);
+      announce(works.length ? '開く作品を選んでください' : 'ブラウザーに保存した作品はありません');
+    } catch (error) {
+      announce('保存済み作品を表示できませんでした。' + String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const restore = async () => {
+    setBusy(true);
+    announce('作品を開いています');
+    try {
+      const pending = (async () => {
+        const storage = await openBrowserHitbookStorage();
+        const hitbook = storage && await loadHitbookAtomic(selected, storage);
+        if (!hitbook) throw new Error('作品が見つかりません');
+        return hitbook;
+      })();
+      if (await useStore.getState().loadDocumentAsync(pending.then((hitbook) => hitbook.book))) {
+        const { damagedPages } = await pending;
+        announce(damagedPages.length
+          ? '作品を開きました。読み込めなかったページ ' + damagedPages.map(({ pageId }) => pageId).join('、')
+          : 'ブラウザー保存から作品を開きました');
+      } else {
+        announce('別の操作が優先されました');
+      }
+    } catch (error) {
+      announce('作品を開けませんでした。' + String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div aria-busy={busy} style={{ display: 'grid', gap: 6 }}>
+      <div className="ex-row" style={{ flexWrap: 'wrap' }}>
+        <button type="button" className="ex-btn primary" disabled={busy} onClick={() => void save()}>ブラウザーに保存</button>
+        <button type="button" className="ex-btn" disabled={busy} onClick={() => void list()}>ブラウザー保存を一覧表示</button>
+      </div>
+      {books && books.length > 0 && (
+        <div style={{ display: 'grid', gap: 6, minWidth: 0 }}>
+          <label style={{ display: 'grid', gap: 4, minWidth: 0 }}>
+            ブラウザー保存済み作品
+            <select value={selected} onChange={(event) => setSelected(event.target.value)} disabled={busy} style={{ width: '100%' }}>
+              {books.map(({ id, name, revision }) => (
+                <option key={id} value={id}>{name} {new Date(revision).toLocaleString('ja-JP')}</option>
+              ))}
+            </select>
+          </label>
+          <button type="button" className="ex-btn" disabled={busy || !selected} onClick={() => void restore()}>選んだ作品を開く</button>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export type ExPaletteId =
   | 'tool'
@@ -1624,6 +1732,7 @@ export function ExStudioDock() {
                 <input type="checkbox" aria-label="CMYK PDF" checked={cmykPdfMode} onChange={(e) => setCmykPdfMode(e.target.checked)} />
               </label>
               <button type="button" className="ex-btn" onClick={() => void handleSoftProofCmyk()}>CMYKソフトプルーフ</button>
+              {!isTauriDesktop() && <HitbookBrowserControls announce={setStatusMsg} />}
               <button type="button" className="ex-btn" onClick={() => void handleSaveHitbook()}>.hitbook (ZIP64) 保存</button>
               <button type="button" className="ex-btn primary" onClick={() => void handleExportPdf()}>印刷PDF ({cmykPdfMode ? 'CMYK' : 'RGB'}) 書出</button>
             </div>

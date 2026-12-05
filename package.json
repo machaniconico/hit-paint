@@ -14,6 +14,7 @@
     "check:headless": "tsc -p tsconfig.headless.json --noEmit",
     "check:ui-freeze": "node scripts/check-ui-freeze.mjs",
     "check:initial-js": "node scripts/check-initial-js.mjs",
+    "test:opfs-schedules": "vite-node scripts/check-opfs-schedules.ts",
     "test:arch": "vitest run test/arch/dependency-rules.test.ts",
     "tauri:dev": "cargo tauri dev",
     "tauri:build": "cargo tauri build",
