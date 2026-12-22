@@ -20,7 +20,7 @@ export function SelectionOptions() {
       <h3>選択範囲</h3>
       <label>モード
         <select value={o.mode} onChange={e => update({ mode: e.target.value as typeof o.mode })}>
-          <option value="replace">新規</option><option value="add">追加</option>
+          <option value="replace">置換</option><option value="add">追加</option>
           <option value="subtract">除外</option><option value="intersect">交差</option>
         </select>
       </label>
