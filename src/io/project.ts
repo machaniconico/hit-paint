@@ -233,6 +233,19 @@ function validateProject(value: unknown): PaintDocument {
     fail('Invalid project: document.activeLayerId is required');
   }
   value.selection = validateSelection(value.selection);
+  // Nested masks already use the same recursive base64 codec as selection.mask.
+  if (hasOwn(value, 'savedSelections')) {
+    if (!Array.isArray(value.savedSelections)) fail('Invalid project: savedSelections must be an array');
+    const ids = new Set<string>();
+    for (const channel of value.savedSelections) {
+      const sel = validateSelection(channel);
+      if (!sel || !isRecord(channel) || sel.mask.length !== sel.width * sel.height) fail('Invalid saved selection');
+      requireString(channel, 'name', 'savedSelection');
+      requireString(channel, 'id', 'savedSelection');
+      if (!channel.id || ids.has(channel.id as string)) fail('Invalid saved selection id');
+      ids.add(channel.id as string);
+    }
+  }
 
   return value as unknown as PaintDocument;
 }

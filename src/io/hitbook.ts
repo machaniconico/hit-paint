@@ -8,7 +8,7 @@ import {
   sha256Hex,
   type TiledLayerImage,
 } from '../core/tile-store';
-import type { Layer, PaintBook, PaintDocument } from '../types';
+import type { Layer, PaintBook, PaintDocument, Selection } from '../types';
 import { deserializePaintBook, isValidPageSize, validatePage } from './book';
 import { deserializeProject } from './project';
 import { crc32, decodeTilePng, deflateRaw, encodeTilePng, inflateExact, type TileLayout } from './hitbook-codecs';
@@ -48,6 +48,7 @@ export interface HitbookPageRecord {
   readonly activeLayerId: string | null;
   readonly layers: readonly HitbookLayerRecord[];
   readonly selectionTiles?: TiledLayerImage;
+  readonly savedSelections?: readonly { id: string; name: string; selectionTiles: TiledLayerImage }[];
 }
 
 export interface DamagedPageReport {
@@ -377,6 +378,12 @@ export function serializeHitbook(
     }
   }
 
+  function tileSelection({ mask, width, height }: Selection) {
+    const image = tileStore.ingestImage(mask, width, height, 1, L2_TILE_SIZE);
+    recordLayouts(image);
+    return image;
+  }
+
   for (const page of book.pages) {
     const layers: HitbookLayerRecord[] = page.layers.map((layer) => {
       const { pixels, mask, ...meta } = layer;
@@ -398,12 +405,12 @@ export function serializeHitbook(
       dpi: page.dpi,
       activeLayerId: page.activeLayerId,
       layers,
-      ...(page.selection
-        ? { selectionTiles: tileStore.ingestImage(page.selection.mask, page.selection.width, page.selection.height, 1, L2_TILE_SIZE) }
-        : {}),
+      ...(page.selection ? { selectionTiles: tileSelection(page.selection) } : {}),
+      savedSelections: page.savedSelections?.map(channel => ({
+        id: channel.id, name: channel.name, selectionTiles: tileSelection(channel),
+      })),
     };
 
-    recordLayouts(pageRecord.selectionTiles);
     pageEntries.push({
       name: `pages/${page.id}.json`,
       data: textEncoder.encode(JSON.stringify(pageRecord)),
@@ -562,16 +569,15 @@ export function deserializeHitbook(archive: Uint8Array): HitbookDeserializeResul
         layers.push({ ...meta, ...(pixels ? { pixels } : {}), ...(mask ? { mask } : {}) });
       }
 
-      let selection: PaintDocument['selection'] = null;
-      if (record.selectionTiles) {
-        const res = reassemble(record.selectionTiles, 1);
+      const readSelection = (image: TiledLayerImage) => {
+        const res = reassemble(image, 1);
         for (const h of res.missingHashes) missingForPage.add(h);
-        selection = {
-          mask: res.pixels,
-          width: record.selectionTiles.width,
-          height: record.selectionTiles.height,
-        };
-      }
+        return { mask: res.pixels, width: image.width, height: image.height };
+      };
+      const selection = record.selectionTiles ? readSelection(record.selectionTiles) : null;
+      const savedSelections = record.savedSelections?.map(({ id, name, selectionTiles }) => ({
+        id, name, ...readSelection(selectionTiles),
+      }));
 
       if (missingForPage.size > 0) {
         const bad = [...missingForPage];
@@ -593,6 +599,7 @@ export function deserializeHitbook(archive: Uint8Array): HitbookDeserializeResul
         layers,
         activeLayerId: record.activeLayerId,
         selection,
+        ...(savedSelections && { savedSelections }),
       };
       validatePage(page, 'v2', isExtendedAdjustment);
       pages.push(page);

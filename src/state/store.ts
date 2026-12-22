@@ -1,5 +1,6 @@
+import { createClipboardSlice } from './slices/clipboard-slice';
 import { createToolSlice } from './slices/tool-slice';
-import { createSelectionSlice } from './slices/selection-slice';
+import { createSelectionSlice, quickMask } from './slices/selection-slice';
 import { createLayerSlice, editableRasterLayer } from './slices/layer-slice';
 import { createAnimationSlice } from './slices/animation-slice';
 import { createFilterSlice } from './slices/filter-slice';
@@ -111,7 +112,14 @@ const createAppState = (
   { changeDocumentDimensions, removeAnimFrame }: ReturnType<typeof createGeometryHistory>,
 ): AppState => ({
   ...createToolSlice(set, get),
-  ...createSelectionSlice(set, get),
+  ...createSelectionSlice(set, get, frameOwner, prepareHistoryPublication, replaceOwnedLayer, layer => {
+    const owner = frameOwner(get());
+    if (owner) insertLayer(get, set, layer.name, layer, owner, {});
+  }),
+  ...createClipboardSlice(get, (label, layer, cut) => {
+    const owner = frameOwner(get());
+    if (owner) insertLayer(get, set, label, layer, owner, { cut });
+  }),
   ...createAnimationSlice(set, get, {
     initialLayers: initialDocument.layers,
     strokeBlocksEdits: (state) => strokeBlocksEdits(state as AppState),
@@ -138,6 +146,7 @@ const createAppState = (
   ...createHistorySlice(set, get, {
     focusedFrameId,
     strokeBlocksEdits,
+    replayDraft: (state, redo) => quickMask.replay(state, set, redo),
     getHistory: () => history,
     recordLayerEdit: (label, layerId, before) => recordLayerEdit(get, set, label, layerId, before),
   }),
@@ -155,7 +164,7 @@ const createAppState = (
   ...createStrokeActions(get, set, frameOwner, StoreStrokeEngine, paintLayerMaskDab, prepareHistoryPublication, recordLayerEdit, replaceOwnedLayer),
   paintActiveLayerMaskDab: (x, y) => paintLayerMaskDab(get, set, x, y),
   liquifyDab: (x, y, dx, dy) => paintLiquifyDab(get, set, x, y, dx, dy),
-  floodFillAt: (x, y) => floodFillRaster(get(), x, y, (layer, pixels) => {
+  floodFillAt: (x, y) => get().quickMaskMode ? quickMask.fill(get(), set, x, y) : floodFillRaster(get(), x, y, (layer, pixels) => {
     recordLayerEdit(get, set, '塗りつぶし', layer.id, layer, { pixels });
   }),
   effectBrushDab: (kind, x, y) => {
@@ -231,7 +240,7 @@ const createAppState = (
   },
 });
 
-export const useStore = create<AppState>((baseSet, get, api) => {
+export const useStore = Object.assign(create<AppState>((baseSet, get, api) => {
   const set = setActiveDocument(baseSet, get, {
     committedMaskState,
     inactiveTimelines,
@@ -241,6 +250,7 @@ export const useStore = create<AppState>((baseSet, get, api) => {
     set activeMaskStroke(stroke) { activeMaskStroke = stroke; },
     get maskSource() { return maskSource; },
     set maskSource(source) { maskSource = source; },
+    get draftHistory() { return quickMask; },
     incrementWorkspaceRevision,
     clearParkedSnapshot,
     clearActiveStrokes,
@@ -262,4 +272,65 @@ export const useStore = create<AppState>((baseSet, get, api) => {
     () => history, getActiveLiquifyStroke,
   );
   return createAppState(set, getCommittedState, pageLifecycle, geometryHistory);
+}), {
+  withRollback,
+  /** withRollback の開始時に呼ばれ、例外時(ロールバックの setState の後)に呼ぶ復元関数を返す hook を登録する。 */
+  onRollback: (hook: () => () => void) => {
+    rollbackHooks.add(hook);
+    return () => { rollbackHooks.delete(hook); };
+  },
 });
+
+const rollbackHooks = new Set<() => () => void>();
+const copyHistory = (h: PageHistory) => Object.entries(h).map(([k, v]) => [k, Array.isArray(v) ? v.slice() : k === 'maskOwners' ? { ...v } : v]);
+
+/**
+ * fn が例外を投げたら、doc・ブック(ページ構成・表示中のページ)・pageSession・タイムライン・全ページの履歴の実体
+ * (Undo/Redo の両スタック・clock 等。非表示ページの分も)・Undo/Redo の可否と、onRollback の登録先(タイムラプス等)を
+ * 開始前へ戻して投げ直す。fn の中でページが切り替わっても整合的に戻す。
+ * AppState のキーやモジュールの export を増やさないよう useStore.withRollback として公開する。
+ */
+function withRollback<T>(fn: () => T): T {
+  const h = history;
+  const { doc, project, pageSession, timeline, onionSkinEnabled, canUndo, canRedo, historyNotice, lastSelection } = useStore.getState();
+  const pages = [...inactiveTimelines];
+  // past/future は push/splice で書き換わるので写す。PageHistory の maskOwners も同様。
+  const saved = [h, ...pages.map(([, page]) => page.history)].map((p) => [p, Object.fromEntries(copyHistory(p)) as PageHistory] as const);
+  // 画素・マスクは配列ごと書き換わるので中身を写す(同じ配列は 1 回だけ)。
+  const px = new Map<Uint8ClampedArray, Uint8ClampedArray>();
+  for (const l of [doc, ...project.pages, ...timeline.frames, ...pages.flatMap(([, p]) => p.timeline.frames)].flatMap((d) => d.layers)) {
+    for (const a of [l.pixels, l.mask]) if (a && !px.has(a)) px.set(a, a.slice());
+  }
+  const restores = [...rollbackHooks].map((hook) => hook());
+  // 履歴がフレームを忘れた分(リサイズの範囲外画素等)も戻せるよう記録する。入れ子では外側と共有する。
+  const outer = History.journal;
+  const journal = History.journal = outer ?? [];
+  const mark = journal.length;
+  try {
+    return fn();
+  } catch (error) {
+    // 通知や restores 中に購読者が書き換えても残らないよう、通知の前後で戻す。
+    const undo = () => {
+      // 保存した配列を渡すと購読者の push が保存側に残るので、毎回写して渡す。
+      for (const [p, copy] of saved) Object.assign(p, Object.fromEntries(copyHistory(copy)));
+      history = h;
+      inactiveTimelines.clear();
+      for (const [id, page] of pages) inactiveTimelines.set(id, page);
+      for (const [a, copy] of px) a.set(copy);
+      for (const f of journal.splice(mark).reverse()) f();
+    };
+    undo();
+    // rev は戻さず進める。戻すと途中で使った値を後の編集が再利用し、rev で記録を間引くタイムラプス等が
+    // 別内容を同じ版とみなす。structureRev は set が差分から進める(戻せない)。どちらも再描画の合図になる。
+    // 購読者の例外で残りの復元を飛ばさず、元の例外を投げ直す。
+    for (const f of [() => useStore.setState({
+      doc, project, pageSession, timeline, onionSkinEnabled, canUndo, canRedo, historyNotice, lastSelection, rev: useStore.getState().rev + 1,
+    }), ...restores]) try { f(); } catch { /* 元の例外を優先 */ }
+    undo();
+    // 購読者が足したレイヤー等も、再通知せずストア状態ごと開始前へ戻す。
+    Object.assign(useStore.getState(), { doc, project, pageSession, timeline, onionSkinEnabled, canUndo, canRedo, historyNotice, lastSelection });
+    throw error;
+  } finally {
+    History.journal = outer;
+  }
+}

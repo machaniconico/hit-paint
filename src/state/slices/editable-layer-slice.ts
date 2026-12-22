@@ -96,31 +96,24 @@ export function outlineVectorData(
   return updateVectorLayerData(data, { subpaths });
 }
 
+/** 全 subpath の path を f で写した新しい VectorLayerData を返す(不変)。 */
+function mapVectorPaths(data: VectorLayerData, f: (path: VectorPath) => VectorPath): VectorLayerData {
+  return updateVectorLayerData(data, { subpaths: data.subpaths.map((sub) => ({ ...sub, path: f(sub.path) })) });
+}
+
 /** 全 subpath に行列を適用した新しい VectorLayerData を返す(不変)。US-4503 applyMatrixToPath へ委譲。 */
 export function transformVectorData(data: VectorLayerData, mat: Mat2x3): VectorLayerData {
-  const subpaths = data.subpaths.map((sub) => ({
-    ...sub,
-    path: applyMatrixToPath(sub.path, mat),
-  }));
-  return updateVectorLayerData(data, { subpaths });
+  return mapVectorPaths(data, (path) => applyMatrixToPath(path, mat));
 }
 
 /** 全 subpath を中心(既定=各パス重心)周りで回転した VectorLayerData。US-4503 rotatePath へ委譲。 */
 export function rotateVectorData(data: VectorLayerData, angle: number, cx?: number, cy?: number): VectorLayerData {
-  const subpaths = data.subpaths.map((sub) => ({
-    ...sub,
-    path: rotatePath(sub.path, angle, cx, cy),
-  }));
-  return updateVectorLayerData(data, { subpaths });
+  return mapVectorPaths(data, (path) => rotatePath(path, angle, cx, cy));
 }
 
 /** 全 subpath を中心周りでスキューした VectorLayerData。US-4503 skewPath へ委譲。 */
 export function skewVectorData(data: VectorLayerData, kx: number, ky: number, cx?: number, cy?: number): VectorLayerData {
-  const subpaths = data.subpaths.map((sub) => ({
-    ...sub,
-    path: skewPath(sub.path, kx, ky, cx, cy),
-  }));
-  return updateVectorLayerData(data, { subpaths });
+  return mapVectorPaths(data, (path) => skewPath(path, kx, ky, cx, cy));
 }
 
 /** 全 subpath を軸に対し鏡映した VectorLayerData。US-4503 mirrorPath へ委譲。 */
@@ -129,11 +122,7 @@ export function mirrorVectorData(
   axis: 'x' | 'y',
   pivot?: { x: number; y: number },
 ): VectorLayerData {
-  const subpaths = data.subpaths.map((sub) => ({
-    ...sub,
-    path: mirrorPath(sub.path, axis, pivot),
-  }));
-  return updateVectorLayerData(data, { subpaths });
+  return mapVectorPaths(data, (path) => mirrorPath(path, axis, pivot));
 }
 
 function shapeOrVectorDataEquals(a: ShapeData | VectorLayerData, b: ShapeData | VectorLayerData): boolean {

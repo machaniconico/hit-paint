@@ -35,6 +35,10 @@ export interface PathPoint {
   outY?: number;
   inX?: number;
   inY?: number;
+  /** Optional per-control-point pen pressure (0..1) for CSP-style pressure vector strokes. */
+  pressure?: number;
+  /** Optional per-control-point opacity multiplier (0..1). */
+  opacity?: number;
 }
 
 export interface VectorPath {
@@ -78,7 +82,14 @@ export interface ShapeData {
   style: ShapeStyle;
 }
 
+export type VectorLineCap = 'butt' | 'round' | 'square';
+export type VectorLineJoin = 'miter' | 'round' | 'bevel';
+export type VectorBrushTip = 'round' | 'flat' | 'calligraphy' | 'chalk' | 'ink';
+
 export interface VectorStroke {
+  lineCap?: VectorLineCap;
+  lineJoin?: VectorLineJoin;
+  brushTip?: VectorBrushTip;
   color: RGBA;
   width: number;
   dash?: number[];
@@ -297,6 +308,32 @@ export interface Selection {
   height: number;
 }
 
+export type MarqueeStyle = 'normal' | 'fixed-ratio' | 'fixed-size';
+
+export interface SelectionToolOptions {
+  mode: 'replace' | 'add' | 'subtract' | 'intersect';
+  feather: number;
+  antiAlias: boolean;
+  marqueeStyle: MarqueeStyle;
+  fixedWidth: number;
+  fixedHeight: number;
+  ratioWidth: number;
+  ratioHeight: number;
+  wandTolerance: number;
+  wandContiguous: boolean;
+  wandSampleAllLayers: boolean;
+  quickSize: number;
+  magneticWidth: number;
+  magneticContrast: number;
+  magneticInterval: number;
+  wandSampleSize: 1 | 3 | 5;
+}
+
+export interface SavedSelection extends Selection {
+  id: string;
+  name: string;
+}
+
 export interface PaintDocument {
   id: string;
   name: string;
@@ -308,6 +345,7 @@ export interface PaintDocument {
   layers: Layer[];
   activeLayerId: LayerId | null;
   selection: Selection | null;
+  savedSelections?: SavedSelection[];
 }
 
 export interface PaintBook {
@@ -477,6 +515,7 @@ export type ToolId =
   | 'select-rect'
   | 'select-ellipse'
   | 'select-lasso'
+  | 'select-polygon' | 'select-magnetic' | 'quick-select' | 'select-row' | 'select-col'
   | 'magic-wand'
   | 'move'
   | 'transform'

@@ -29,6 +29,7 @@ export interface HistorySlice<Snapshot extends HistoryEditSnapshot = HistoryEdit
 }
 
 type HistoryState = HistorySlice & {
+  quickMaskMode: boolean;
   timeline: Timeline;
   rev: number;
 };
@@ -40,6 +41,7 @@ type HistorySet = (
 export interface HistorySliceDeps<State extends HistoryState> {
   focusedFrameId: (timeline: Timeline) => string | undefined;
   strokeBlocksEdits: (state: State) => boolean;
+  replayDraft: (state: State, redo: boolean) => void;
   getHistory: () => History;
   recordLayerEdit: (
     label: string,
@@ -59,6 +61,7 @@ export const createHistorySlice = <State extends HistoryState>(
 
   undo: () => {
     const state = get();
+    if (state.quickMaskMode) return deps.replayDraft(state, false);
     const frameId = deps.focusedFrameId(state.timeline);
     if (!deps.strokeBlocksEdits(state) && frameId !== undefined) {
       const result = deps.getHistory().undo(frameId);
@@ -66,7 +69,9 @@ export const createHistorySlice = <State extends HistoryState>(
     }
   },
   redo: () => {
-    if (!deps.strokeBlocksEdits(get())) {
+    const state = get();
+    if (state.quickMaskMode) return deps.replayDraft(state, true);
+    if (!deps.strokeBlocksEdits(state)) {
       const result = deps.getHistory().redo();
       if (typeof result === 'string') return result;
     }

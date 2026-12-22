@@ -43,6 +43,7 @@ import type {
 } from '../vector/vector-layer';
 import { BLEND_MODES } from '../types';
 
+import { validStrokeStyle } from './book';
 import { getSQL } from './sqlite';
 
 // ---------------------------------------------------------------------------
@@ -364,7 +365,12 @@ function parseVectorPath(value: unknown): VectorPath | null {
     if (!point || typeof point !== 'object' || Array.isArray(point)) return null;
     const { x, y } = point as { x?: unknown; y?: unknown };
     if (!isFiniteNumber(x) || !isFiniteNumber(y)) return null;
-    return { x, y };
+    const parsed: VectorPath['points'][number] = { x, y };
+    for (const key of ['inX', 'inY', 'outX', 'outY', 'pressure', 'opacity'] as const) {
+      const attr = (point as Record<string, unknown>)[key];
+      if (isFiniteNumber(attr)) parsed[key] = attr;
+    }
+    return parsed;
   });
   if (parsedPoints.some((point) => point === null)) return null;
   return { closed, points: parsedPoints as { x: number; y: number }[] };
@@ -391,7 +397,12 @@ function parseVectorStroke(value: unknown): VectorStroke | null {
   };
   const parsedColor = parseTextColor(color);
   if (!parsedColor || !isFiniteNumber(width)) return null;
+  if (!validStrokeStyle(value as Record<string, unknown>)) return null;
   const stroke: VectorStroke = { color: parsedColor, width };
+  const { lineCap, lineJoin, brushTip } = value as VectorStroke;
+  if (lineCap) stroke.lineCap = lineCap;
+  if (lineJoin) stroke.lineJoin = lineJoin;
+  if (brushTip) stroke.brushTip = brushTip;
   if (dash !== undefined) {
     const parsedDash = parseNumberArray(dash);
     if (!parsedDash) return null;

@@ -1,5 +1,5 @@
+import type { ClipboardSlice, SelectionSlice } from './selection-contract';
 import type { ToolSlice } from './slices/tool-slice';
-import type { SelectionSlice } from './slices/selection-slice';
 import type { AnimationSlice } from './slices/animation-slice';
 import type { LayerSlice } from './slices/layer-slice';
 import type { FilterSlice } from './slices/filter-slice';
@@ -23,12 +23,12 @@ export interface LayerEditDataSnapshot {
   vectorData?: VectorLayerData;
 }
 
-export interface AppState extends ToolSlice, SelectionSlice, AnimationSlice, LayerSlice, FilterSlice, RasterSlice, EditableLayerSlice, DocumentSlice, BookSlice, HistorySlice<LayerEditDataSnapshot> {
+export interface AppState extends ToolSlice, SelectionSlice, ClipboardSlice, AnimationSlice, LayerSlice, FilterSlice, RasterSlice, EditableLayerSlice, DocumentSlice, BookSlice, HistorySlice<LayerEditDataSnapshot> {
   pageSession: number;
   /** bump to force canvas redraw after in-place pixel mutation */
   rev: number;
   /**
-   * プレビュー専用の更新カウンタ。ライブストロークの coverage 更新のように
+   * プレビュー専用の更新カウンタ。ライブストロークの coverage や quickMaskBuffer の更新のように
    * committed なレイヤー画素を変えない変更だけを通知する。Canvas はこれを購読して
    * オーバーレイだけを再描画し、committed な合成(compositeAuto)は再実行しない。
    */

@@ -1,0 +1,140 @@
+/* 切り離せるパレット。色と影はトークンのみ、影はぼかし 0(NF-02)。 */
+
+/* ---- ドック中のヘッダ ---- */
+.palette-header, .floating-palette-header {
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+  cursor: grab; touch-action: none; user-select: none;
+}
+.palette-header:active, .floating-palette-header:active { cursor: grabbing; }
+.palette-header > .ui-icon, .floating-palette-header > .ui-icon { flex: none; color: var(--studio-muted); }
+.palette-header h3, .floating-palette-header h3 {
+  flex: 1 1 auto; min-width: 0; margin: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.panel > .palette-header { margin-bottom: 8px; }
+.panel.layers-dock > .palette-header { margin-bottom: 0; }
+.palette-dock-btn {
+  flex: none; display: grid; place-items: center; width: 24px; height: 24px; padding: 0; cursor: pointer;
+  background: transparent; color: var(--studio-muted); border: 1px solid transparent; border-radius: 4px;
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+.palette-dock-btn:hover { background: var(--studio-panel-2); color: var(--studio-text); }
+.palette-dock-btn:focus-visible { outline: 2px solid var(--studio-accent); outline-offset: -2px; }
+
+/* ツールレール(52px)と浮動ツールボックス(100px)は狭いので、見出しは読み上げ専用にする。 */
+.toolbar > .palette-header { flex: 0 0 auto; justify-content: center; gap: 2px; width: 100%; }
+.toolbar > .palette-header h3, .floating-palette[data-palette-id="toolbar"] .floating-palette-header h3 {
+  position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
+}
+.floating-palette[data-palette-id="toolbar"] .floating-palette-header { justify-content: space-between; }
+
+/* ---- 浮動レイヤー ---- */
+.floating-palette-layer { position: fixed; inset: 0; z-index: 45; pointer-events: none; }
+.floating-palette {
+  position: absolute; display: flex; flex-direction: column; overflow: hidden; pointer-events: auto;
+  max-width: calc(100vw - 16px); max-height: calc(100vh - 96px);
+  background: var(--studio-surface); color: var(--studio-text);
+  border: 1px solid var(--studio-border); border-radius: 6px;
+  box-shadow: 4px 4px 0 var(--studio-bg);
+  animation: floating-palette-in 120ms ease-out;
+  transition: border-color 120ms ease-out;
+}
+@keyframes floating-palette-in { from { opacity: 0; transform: scale(0.98); } }
+.floating-palette:focus-within { border-color: var(--studio-accent); }
+.floating-palette[data-dock-snap] {
+  border-color: var(--studio-accent);
+  box-shadow: 0 0 0 2px var(--studio-accent);
+}
+.floating-palette-header {
+  flex: none; padding: 4px 4px 4px 8px; font-size: 13px;
+  background: var(--studio-panel-2); border-bottom: 1px solid var(--studio-border);
+}
+.floating-palette-header h3 { font-size: 13px; }
+.floating-palette-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.floating-palette-body > .panel { border-bottom: 0; }
+.floating-palette-body > .layers-dock {
+  flex: 1 1 auto; min-height: 100%; max-height: none; overflow: visible; border-width: 0; padding: 8px 6px;
+}
+.floating-palette-body > .layers-dock ul { flex: none; max-height: 40vh; }
+/* 高さを指定した(指定中の)枠では、レイヤー一覧が余りを受け持つ。 */
+.floating-palette[data-palette-id="layers"] .floating-palette-body { display: flex; flex-direction: column; }
+.floating-palette[data-sized] .floating-palette-body > .layers-dock ul { flex: 1 0 96px; max-height: none; }
+
+/* ---- ドックへの挿入 ---- */
+[data-drop-indicator="before"] { box-shadow: inset 0 3px 0 var(--studio-accent); }
+[data-drop-indicator="after"] { box-shadow: inset 0 -3px 0 var(--studio-accent); }
+[data-drop-dock] { box-shadow: inset 0 0 0 2px var(--studio-accent); }
+/* 重ね表示の列は自分の影を持つので、詳細度を上げて上書きする。 */
+.studio-shell .leftpanel[data-left-overlay][data-drop-dock] { box-shadow: inset 0 0 0 2px var(--studio-accent); }
+.floating-palette[data-docking] { opacity: 0.6; }
+
+/* 右の列へ移したパレットは列の高さを分け合い、それぞれがスクロールする。 */
+.rightpanel > [data-dock-id]:not(.layers-dock) { flex: 0 1 auto; min-height: 112px; overflow-y: auto; }
+.rightpanel:has(> [data-dock-id]:not(.layers-dock)) { overflow-y: auto; }
+.rightpanel:has(> [data-dock-id]:not(.layers-dock)) > .inspector-scroll { min-height: 96px; }
+.rightpanel:has(> [data-dock-id]:not(.layers-dock)) > .layers-dock { flex: 1 0 270px; }
+/* 左の列のレイヤーは中身の高さにし、一覧が長ければその中でスクロールする。 */
+.leftpanel > .layers-dock { flex: 0 0 auto; max-height: 70vh; }
+.leftpanel > .layers-dock ul { max-height: 40vh; }
+
+/* ---- 大きさの変更 ---- */
+.floating-resize-handle {
+  position: absolute; touch-action: none; user-select: none; z-index: 2;
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+.floating-resize-e { right: -2px; top: 28px; bottom: 14px; width: 8px; cursor: ew-resize; }
+.floating-resize-s { left: 8px; right: 14px; bottom: -2px; height: 8px; cursor: ns-resize; }
+.floating-resize-e:hover, .floating-resize-s:hover {
+  background: color-mix(in srgb, var(--studio-accent) 40%, transparent);
+}
+.floating-resize-se {
+  right: 0; bottom: 0; width: 16px; height: 16px; cursor: nwse-resize; color: var(--studio-muted);
+  display: grid; place-items: end;
+}
+.floating-resize-se > svg { pointer-events: none; }
+.floating-resize-se:hover, .floating-resize-se:focus-visible,
+.floating-palette[data-resizing] .floating-resize-se { color: var(--studio-accent); }
+.floating-resize-se:focus-visible { outline: 2px solid var(--studio-accent); outline-offset: -2px; }
+.floating-palette[data-resizing] { border-color: var(--studio-accent); }
+
+/* 浮動ツールボックス: ドック側の幅指定(data-toolbar-resized / wide)より詳細度を上げ、枠の幅で列数を決める。
+   64px で 1 列、既定の 100px で 2 列、160px 以上で 3 列以上。 */
+.floating-palette[data-palette-id="toolbar"] .floating-palette-body { scrollbar-width: thin; }
+.studio-shell .floating-palette[data-palette-id="toolbar"] .toolbar {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(38px, 1fr)); justify-items: center; align-content: start;
+  gap: 2px; width: 100%; padding: 6px 2px; overflow: visible; border: 0;
+}
+.studio-shell .floating-palette[data-palette-id="toolbar"] .toolbar .tool-sep { grid-column: 1 / -1; width: 100%; }
+.studio-shell .floating-palette[data-palette-id="toolbar"] .toolbar .toolbar-swatches {
+  grid-column: 1 / -1; position: static;
+}
+
+/* レールが浮いている間は、重ね表示のツール設定を端へ寄せる。 */
+.studio-shell .app[data-toolbar-floating] .leftpanel[data-left-overlay] { left: 0; max-width: 100vw; }
+.studio-shell[data-handed="left"] .app[data-toolbar-floating] .leftpanel[data-left-overlay] {
+  left: auto; right: 0; max-width: 100%;
+}
+
+/* 開いたメニューは浮動パレットより手前に出す。 */
+.studio-shell:has(.floating-palette) .menubar:has(.menu-popover[open]) { z-index: 46; }
+
+/* 760px 以下の重ね表示 EX ドックはモーダルなので、浮動パレットは隠す。 */
+@media (max-width: 760px) {
+  .studio-shell[data-ex-open] .floating-palette-layer { visibility: hidden; }
+}
+@media (pointer: coarse) {
+  .palette-dock-btn { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
+  .toolbar > .palette-header > .ui-icon { display: none; }
+  .floating-resize-se { width: 28px; height: 28px; }
+  /* 末尾の操作が角のつまみに隠れないようにする。 */
+  .floating-palette-body { padding-bottom: 12px; }
+  /* 指向けの 44px ボタン: 列は 44px 以上を保ち、64px 幅の見出しは掴む所を残して 2 段にする。 */
+  .studio-shell .floating-palette[data-palette-id="toolbar"] .toolbar {
+    grid-template-columns: repeat(auto-fill, minmax(44px, 1fr));
+  }
+  .floating-palette[data-palette-id="toolbar"] .floating-palette-header {
+    flex-wrap: wrap; justify-content: space-around; padding-left: 4px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .floating-palette, .palette-dock-btn, .floating-resize-handle { transition: none; animation: none; }
+}

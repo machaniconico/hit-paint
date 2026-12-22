@@ -1,5 +1,6 @@
 /* Phase 6: Dark Graphite Studio Design Tokens (WCAG AA >= 4.5:1, tabular-nums) */
 :root {
+  color-scheme: dark;
   --studio-bg: #181a1f;
   --studio-surface: #20232a;
   --studio-panel: #252932;
@@ -8,9 +9,13 @@
   --studio-text: #e8ecf2;
   --studio-muted: #a3adbf;
   --studio-accent: #4c9eff;
-  --studio-accent-strong: #2f80ed;
+  --studio-accent-strong: #2563c9;
+  --studio-on-accent: #ffffff;
   --studio-danger: #f06565;
   --studio-success: #45c486;
+  --studio-warn: #e0b04a;
+  --studio-active-bg: #263040;
+  --studio-control-border: #808a9c;
 
   /* Map legacy CSS variables onto Dark Graphite Studio tokens */
   --bg: var(--studio-bg);
@@ -37,6 +42,29 @@
   overflow: hidden;
 }
 
+/* 閉じるボタンは重ね表示時(ヘッダのトグルが隠れる狭幅)だけ出す。タッチ用に 44x44px。 */
+.ex-dock-close {
+  display: none;
+  align-self: flex-end;
+  flex: none;
+  width: 44px; height: 44px;
+  background: var(--studio-panel-2);
+  color: var(--studio-text);
+  border: 1px solid var(--studio-border);
+  border-radius: 4px;
+  font-size: 22px; line-height: 1;
+  cursor: pointer;
+}
+
+/* 狭い窓ではドックをフローから外して重ね表示にし、.stage が潰れないようにする。 */
+@media (max-width: 760px) {
+  .ex-dock-close { display: block; }
+  .ex-dock {
+    position: fixed; top: 0; right: 0; bottom: 0; z-index: 40;
+    width: min(268px, 85vw); min-width: 0;
+  }
+}
+
 .ex-dock-tabs {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
@@ -52,6 +80,7 @@
   border: 1px solid transparent;
   border-radius: 4px;
   padding: 4px 2px;
+  min-height: 24px;
   font-size: 11px;
   cursor: pointer;
   white-space: nowrap;
@@ -62,7 +91,7 @@
 .ex-dock-tab[aria-selected="true"] {
   color: var(--studio-text);
   border-color: var(--studio-accent);
-  background: #27374d;
+  background: var(--studio-active-bg);
 }
 
 .ex-dock-body {
@@ -105,6 +134,7 @@
   border: 1px solid var(--studio-border);
   border-radius: 4px;
   padding: 4px 8px;
+  min-height: 24px;
   font-size: 11px;
   cursor: pointer;
 }
@@ -116,11 +146,71 @@
 .ex-btn.primary {
   background: var(--studio-accent-strong);
   border-color: var(--studio-accent);
-  color: #ffffff;
+  color: var(--studio-on-accent);
+}
+
+.ex-btn[aria-pressed="true"] {
+  background: var(--studio-active-bg);
+  border-color: var(--studio-accent);
+}
+
+/* 3D 人形の体型プレビューと 2D 体型パッド(細身↔ふくよか × 華奢↔筋肉質) */
+.ex-physique-preview {
+  align-self: center;
+  background: var(--studio-bg);
+  border: 1px solid var(--studio-border);
+}
+.ex-physique {
+  display: grid;
+  grid-template-columns: auto 132px auto;
+  grid-template-areas: '. top .' 'left pad right' '. bottom .' 'readout readout readout';
+  justify-content: center;
+  justify-items: center;
+  align-items: center;
+  gap: 4px 6px;
+}
+.ex-physique-top { grid-area: top; }
+.ex-physique-left { grid-area: left; }
+.ex-physique-right { grid-area: right; }
+.ex-physique-bottom { grid-area: bottom; }
+.ex-physique-readout { grid-area: readout; }
+.ex-physique-pad {
+  grid-area: pad;
+  position: relative;
+  width: 132px;
+  height: 132px;
+  background: var(--studio-bg);
+  border: 1px solid var(--studio-control-border);
+  border-radius: 4px;
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+}
+.ex-physique-pad:focus-visible { outline: 2px solid var(--studio-accent); outline-offset: 2px; }
+.ex-physique-dot {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--studio-accent);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
 }
 
 .ex-status {
   font-size: 11px;
   color: var(--studio-muted);
   font-variant-numeric: tabular-nums;
+}
+
+/* 混色パレット・履歴色のボタンは 24px 以上(タッチは 44px)を確保する。インラインの width / height より min-* が優先される。 */
+.ex-mix-grid {
+  display: grid;
+  grid-template-columns: repeat(9, minmax(24px, 1fr));
+  gap: 2px;
+}
+.ex-color-cell { min-width: 24px; min-height: 24px; }
+@media (pointer: coarse) {
+  .ex-mix-grid { grid-template-columns: repeat(auto-fill, minmax(44px, 1fr)); }
+  .ex-color-cell { min-width: 44px; min-height: 44px; }
 }

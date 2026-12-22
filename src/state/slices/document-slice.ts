@@ -4,7 +4,7 @@ import { documentToSvg } from '../../io/svg';
 import { serializeProject } from '../../io/project';
 import { isValidPageSize } from '../../io/book';
 import type { ResizeCanvasOptions } from '../../core/doc-ops';
-import { selectionBounds } from './selection-slice';
+import { selectionBounds } from '../selectors/overlay';
 
 export interface DocumentSlice {
   doc: PaintDocument;

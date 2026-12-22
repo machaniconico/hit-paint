@@ -246,7 +246,11 @@ describe('P1-REV-A NEW: selectionRev/structureRev derivation (expected red on 73
       ['setSelection(direct mask)', () => st().setSelection({ mask: fullMask(8, 8), width: 8, height: 8 })],
       ['magicWandSelectAt', () => st().magicWandSelectAt(0, 0, 0, true)],
       ['selectAllArea', () => st().selectAllArea()],
-      ['invertSelectionArea', () => st().invertSelectionArea()],
+      ['invertSelectionArea', () => {
+        st().invertSelectionArea();
+        expect(st().doc.selection).toBeNull();
+      }],
+      ['reselect', () => st().reselect()],
       ['growSelectionBy', () => st().growSelectionBy(1)],
       ['shrinkSelectionBy', () => st().shrinkSelectionBy(1)],
       ['featherSelectionBy', () => st().featherSelectionBy(1)],

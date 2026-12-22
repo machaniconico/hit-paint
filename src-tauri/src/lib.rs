@@ -328,6 +328,111 @@ fn encode_video_native(
     Ok(output_path)
 }
 
+const FONT_EXTENSIONS: &[&str] = &["ttf", "otf", "ttc", "woff2"];
+
+/// フォント列挙の最大収集件数（無制限走査・巨大応答による DoS 防止）。
+pub const MAX_FONT_RESULTS: usize = 4096;
+
+/// Recursively collect unique font family stems from a directory (bounded depth / count).
+/// シンボリックリンクは辿らない（探索ルート外への脱出と循環を防ぐ）。
+pub fn collect_fonts_in_dir(dir: &Path, max_depth: usize, out: &mut Vec<String>) {
+    collect_fonts_in_dir_limited(dir, max_depth, MAX_FONT_RESULTS, out);
+}
+
+/// `collect_fonts_in_dir` の件数上限指定版。`out.len()` が `max_results` に達したら打ち切る。
+pub fn collect_fonts_in_dir_limited(
+    dir: &Path,
+    max_depth: usize,
+    max_results: usize,
+    out: &mut Vec<String>,
+) {
+    if max_depth == 0 || out.len() >= max_results {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= max_results {
+            return;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        // file_type() は symlink 先を辿らない。リンクは常に除外する。
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_fonts_in_dir_limited(&path, max_depth - 1, max_results, out);
+        } else if file_type.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if FONT_EXTENSIONS.contains(&ext.as_str()) {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    let clean = stem.replace(['_', '-'], " ");
+                    if !clean.is_empty() {
+                        out.push(clean);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Enumerate installed OS system fonts across Linux / macOS / Windows standard font dirs.
+pub fn list_system_fonts() -> Vec<String> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(windir) = std::env::var("WINDIR") {
+            dirs.push(PathBuf::from(windir).join("Fonts"));
+        }
+        // ユーザー単位でインストールされたフォント
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(local).join("Microsoft").join("Windows").join("Fonts"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from("/System/Library/Fonts"));
+        dirs.push(PathBuf::from("/Library/Fonts"));
+        if let Ok(home) = std::env::var("HOME") {
+            dirs.push(PathBuf::from(home).join("Library/Fonts"));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        dirs.push(PathBuf::from("/usr/share/fonts"));
+        dirs.push(PathBuf::from("/usr/local/share/fonts"));
+        if let Ok(home) = std::env::var("HOME") {
+            dirs.push(PathBuf::from(&home).join(".local/share/fonts"));
+            dirs.push(PathBuf::from(&home).join(".fonts"));
+        }
+    }
+
+    let mut fonts = Vec::new();
+    for d in dirs {
+        if fonts.len() >= MAX_FONT_RESULTS {
+            break;
+        }
+        collect_fonts_in_dir(&d, 4, &mut fonts);
+    }
+    fonts.sort();
+    fonts.dedup();
+    fonts.truncate(MAX_FONT_RESULTS);
+    fonts
+}
+
+#[tauri::command]
+fn list_system_fonts_cmd() -> Vec<String> {
+    list_system_fonts()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -341,6 +446,7 @@ pub fn run() {
             export_timelapse_folder,
             check_ffmpeg_available,
             encode_video_native,
+            list_system_fonts_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running HIT Paint EX desktop application");
@@ -423,5 +529,65 @@ mod tests {
         let mov = build_ffmpeg_args("frame_%04d.png", None, "out.mov", 24, 1, "mov");
         assert!(mov.contains(&"prores_ks".to_string()));
         assert!(!mov.contains(&"aac".to_string()));
+    }
+
+    #[test]
+    fn collects_only_font_files_recursively() {
+        let dir = std::env::temp_dir().join(format!("hitpaint-rust-fonts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sub = dir.join("jp");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("NotoSansJP-Regular.otf"), b"OTTO").unwrap();
+        fs::write(dir.join("DejaVu_Sans.ttf"), b"\x00\x01\x00\x00").unwrap();
+        fs::write(dir.join("readme.md"), b"ignored").unwrap();
+
+        let mut fonts = Vec::new();
+        collect_fonts_in_dir(&dir, 3, &mut fonts);
+        fonts.sort();
+        assert_eq!(fonts, vec!["DejaVu Sans".to_string(), "NotoSansJP Regular".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_symlinks_and_does_not_escape_root() {
+        let base = std::env::temp_dir().join(format!("hitpaint-rust-fonts-sym-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let outside = base.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("Secret.ttf"), b"x").unwrap();
+        fs::write(root.join("Real.ttf"), b"x").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+        std::os::unix::fs::symlink(outside.join("Secret.ttf"), root.join("Linked.ttf")).unwrap();
+
+        let mut fonts = Vec::new();
+        collect_fonts_in_dir(&root, 4, &mut fonts);
+        assert_eq!(fonts, vec!["Real".to_string()]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stops_collecting_at_result_limit() {
+        let dir = std::env::temp_dir().join(format!("hitpaint-rust-fonts-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        for i in 0..10 {
+            fs::write(dir.join(format!("F{i}.ttf")), b"x").unwrap();
+            fs::write(dir.join("sub").join(format!("G{i}.otf")), b"x").unwrap();
+        }
+        let mut fonts = Vec::new();
+        collect_fonts_in_dir_limited(&dir, 4, 5, &mut fonts);
+        assert_eq!(fonts.len(), 5);
+
+        let mut all = Vec::new();
+        collect_fonts_in_dir_limited(&dir, 4, MAX_FONT_RESULTS, &mut all);
+        assert_eq!(all.len(), 20);
+        assert!(MAX_FONT_RESULTS >= 1024);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

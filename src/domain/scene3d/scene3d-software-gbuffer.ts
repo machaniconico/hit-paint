@@ -34,6 +34,8 @@ export interface BoneGizmo2D {
 export interface MannequinRenderOptions {
   readonly morph?: BodyMorphParams;
   readonly groundShadow?: boolean;
+  /** 部位ごとの半径 (m)。指定時は胸・鎖骨・腰の補助カプセルも描き、体型をシルエットに出す。 */
+  readonly radiusFor?: (partId: string) => number;
 }
 
 export interface WorldBoneSegment {
@@ -86,6 +88,38 @@ export function computeMannequinWorldBones(
   return segments;
 }
 
+/** 骨の半径を差し替え、胸・鎖骨・腰を足す。補助部位は親の objectId を共有し、余分な境界線を出さない。 */
+function shapeBody(bones: WorldBoneSegment[], radiusFor: (partId: string) => number): WorldBoneSegment[] {
+  const out = bones.map((s) => ({ ...s, radiusM: radiusFor(s.id) }));
+  const byId = new Map(out.map((s) => [s.id, s]));
+  // 頭は軸を半径ぶんまで詰めて丸くする。頭頂は動かさず、下側(胴に隠れる側)を削る。
+  const head = byId.get('head');
+  if (head) {
+    const axis = vec3Sub(head.end, head.start);
+    const len = Math.hypot(axis.x, axis.y, axis.z);
+    if (len > head.radiusM) {
+      out[out.indexOf(head)] = { ...head, start: vec3Sub(head.end, vec3Scale(axis, head.radiusM / len)) };
+    }
+  }
+  const link = (id: string, parent: WorldBoneSegment, start: Vec3, end: Vec3) => {
+    out.push({ id, objectId: parent.objectId, start, end, radiusM: radiusFor(id) });
+  };
+  const spine = byId.get('spine');
+  if (spine) {
+    const along = (t: number) => vec3Add(spine.start, vec3Scale(vec3Sub(spine.end, spine.start), t));
+    link('chest', spine, along(0.58), along(0.8));
+    for (const [id, armId] of [['collarL', 'upperArmL'], ['collarR', 'upperArmR']]) {
+      const arm = byId.get(armId);
+      if (arm) link(id, spine, along(0.86), arm.start);
+    }
+  }
+  const pelvis = byId.get('pelvis');
+  const thighL = byId.get('thighL');
+  const thighR = byId.get('thighR');
+  if (pelvis && thighL && thighR) link('hips', pelvis, thighL.start, thighR.start);
+  return out;
+}
+
 /** Project mannequin bone joints into 2D screen coordinates for interactive gizmo overlay. */
 export function projectMannequinGizmos(
   scene: MannequinScene,
@@ -110,9 +144,13 @@ export function projectMannequinGizmos(
   });
 }
 
+/** G-Buffer の最大画素数(8192×8192)。 */
+const MAX_GBUFFER_PIXELS = 67_108_864;
+
 /**
  * Render `scene` into an LT-ready G-Buffer (Depth + Normal + ObjectID + Shaded Luminance).
  * Pure TypeScript, zero WebGL / Three.js dependency, deterministic across all platforms.
+ * Invalid or oversized dimensions yield an empty (0×0) G-Buffer.
  */
 export function renderMannequinToGBuffer(
   scene: MannequinScene,
@@ -120,12 +158,20 @@ export function renderMannequinToGBuffer(
   height: number,
   opts?: MannequinRenderOptions,
 ): LtGBuffer {
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0
+    || width * height > MAX_GBUFFER_PIXELS) {
+    return {
+      width: 0, height: 0, depth: new Float32Array(0), normal: new Float32Array(0),
+      objectId: new Uint32Array(0), luminance: new Float32Array(0),
+    };
+  }
   const depth = new Float32Array(width * height).fill(Infinity);
   const normal = new Float32Array(width * height * 3);
   const objectId = new Uint32Array(width * height);
   const luminance = new Float32Array(width * height).fill(1.0);
 
-  const segments = computeMannequinWorldBones(scene, opts?.morph);
+  const bones = computeMannequinWorldBones(scene, opts?.morph);
+  const segments = opts?.radiusFor ? shapeBody(bones, opts.radiusFor) : bones;
   const camPos = scene.camera.position;
   const focal = (height * 0.5) / Math.tan(((scene.camera.fovYDeg * Math.PI) / 180) * 0.5);
   const light = vec3Norm(scene.lightDir);

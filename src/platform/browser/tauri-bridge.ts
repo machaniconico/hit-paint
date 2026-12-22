@@ -95,3 +95,9 @@ export async function encodeVideoNative(params: {
     format: params.format,
   });
 }
+
+export async function listNativeSystemFonts(): Promise<string[] | null> {
+  const tauri = getTauriInternals();
+  if (!tauri) return null;
+  return tauri.invoke<string[]>('list_system_fonts_cmd');
+}

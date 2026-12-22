@@ -1,0 +1,91 @@
+/* UI-02 トースト / UI-05 スリムなページバー。色は tokens.css のトークンのみ。 */
+.page-bar-loading, .workspace-strip { flex: 0 0 36px; }
+.workspace-strip {
+  display: flex; align-items: center; min-width: 0; background: var(--studio-panel);
+  box-shadow: inset 0 -1px var(--studio-border);
+}
+.workspace-strip .page-bar { flex: 1 0 min(240px, 35%); min-width: 0; border-bottom: 0; }
+.workspace-strip:has(.selection-bar) .page-book-name { display: none; }
+@media (max-width: 640px) {
+  .workspace-strip .page-bar { flex-basis: 45%; overflow-x: auto; scrollbar-width: none; }
+  .workspace-strip .page-tabs { min-width: 42px; }
+}
+.page-bar {
+  display: flex; align-items: center; gap: 8px; padding: 1px 12px;
+  background: var(--studio-panel); border-bottom: 1px solid var(--studio-border);
+}
+.page-book-name {
+  max-width: 10rem; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; font-size: 13px; font-weight: 600;
+}
+.page-tabs {
+  flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 4px;
+  list-style: none; margin: 0; padding: 1px; overflow-x: auto; scrollbar-width: none;
+}
+/* 非オーバーレイ型スクロールバーでもバー高が 30px を超えないよう隠す(AC-09)。 */
+.page-tabs::-webkit-scrollbar { display: none; }
+.page-tabs li { flex: 0 0 auto; }
+.page-actions { display: flex; flex: 0 0 auto; gap: 4px; }
+.page-bar button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 24px;
+  background: var(--studio-panel-2); color: var(--studio-text); border: 1px solid var(--studio-border);
+  border-radius: 4px; padding: 0 8px; cursor: pointer; font-size: 12px; white-space: nowrap;
+}
+.page-actions button { min-width: 28px; padding: 0 6px; }
+.page-tabs button { max-width: 11rem; }
+.page-number { color: var(--studio-accent); font-variant-numeric: tabular-nums; }
+.page-name { overflow: hidden; text-overflow: ellipsis; }
+.page-bar button[aria-current="page"] { border-color: var(--studio-accent); background: var(--studio-active-bg); }
+.page-bar button:not(:disabled):hover { border-color: var(--studio-accent); }
+.page-bar button:disabled { opacity: 0.45; cursor: default; }
+.page-bar button:focus-visible { outline: 2px solid var(--studio-accent); outline-offset: 1px; }
+.page-bar button[data-armed="true"] {
+  background: var(--studio-danger); color: var(--studio-bg); border-color: var(--studio-danger); font-weight: 600;
+}
+.page-bar button[data-armed="true"]:focus-visible { outline-color: var(--studio-text); }
+
+@media (max-width: 740px) {
+  /* 「削除？」で幅が増えても 1 行・Y 固定のまま保つ(AC-09/AC-10)。 */
+  .page-bar { flex-wrap: nowrap; gap: 4px; padding: 1px 6px; }
+  .page-book-name { max-width: 4.5rem; }
+  .page-tabs { flex: 1 1 0; min-width: 0; }
+  .page-actions { flex: 0 0 auto; flex-wrap: nowrap; }
+}
+@media (max-width: 420px) { .page-book-name { display: none; } }
+@media (pointer: coarse) {
+  .page-bar-loading, .workspace-strip { flex-basis: 49px; }
+  .page-bar button { min-width: 44px; min-height: 44px; }
+}
+
+.studio-toasts {
+  position: fixed; right: 12px; bottom: 34px; z-index: 60;
+  display: flex; flex-direction: column; gap: 6px;
+  width: min(360px, calc(100vw - 24px)); pointer-events: none;
+}
+/* タッチでは 44px 高のステータスバーに重ならないよう持ち上げる。 */
+@media (pointer: coarse) {
+  .studio-toasts { bottom: 52px; }
+}
+.studio-toast {
+  display: flex; align-items: flex-start; gap: 8px; pointer-events: auto;
+  padding: 8px 8px 8px 10px; border-radius: 6px;
+  background: var(--studio-panel); color: var(--studio-text);
+  border: 1px solid var(--studio-border); border-left: 4px solid var(--studio-accent);
+  font-size: 13px; line-height: 1.5;
+}
+.studio-toast[data-tone="warn"] { border-left-color: var(--studio-warn); }
+.studio-toast[data-tone="error"] { border-left-color: var(--studio-danger); }
+.studio-toast-text {
+  flex: 1 1 auto; min-width: 0; white-space: pre-line; overflow-wrap: anywhere;
+  max-height: 9em; overflow-y: auto;
+}
+.studio-toast button {
+  flex: 0 0 auto; min-width: 24px; min-height: 24px; padding: 0;
+  background: transparent; color: var(--studio-muted); border: 1px solid transparent;
+  border-radius: 4px; cursor: pointer; font-size: 16px; line-height: 1;
+}
+.studio-toast button:hover { color: var(--studio-text); border-color: var(--studio-border); }
+.studio-toast button:focus-visible { outline: 2px solid var(--studio-accent); outline-offset: 1px; }
+@media (pointer: coarse) {
+  .studio-toast button { min-width: 44px; min-height: 44px; }
+}

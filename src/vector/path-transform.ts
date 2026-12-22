@@ -83,27 +83,15 @@ export function applyMatrixToPath(path: VectorPath, mat: Mat2x3): VectorPath {
   return {
     closed: path.closed,
     points: path.points.map((point) => {
-      const moved = applyMatToPoint(mat, point.x, point.y);
-      const result: PathPoint = { x: moved.x, y: moved.y };
-
-      if (point.outX !== undefined && point.outY !== undefined) {
-        const out = applyMatToPoint(mat, point.outX, point.outY);
-        result.outX = out.x;
-        result.outY = out.y;
-      } else {
-        if (point.outX !== undefined) result.outX = point.outX;
-        if (point.outY !== undefined) result.outY = point.outY;
+      // 筆圧・不透明度や片方だけの座標はそのまま保持する。
+      const result = { ...point, ...applyMatToPoint(mat, point.x, point.y) };
+      for (const side of ['in', 'out'] as const) {
+        const x = point[`${side}X`], y = point[`${side}Y`];
+        if (x === undefined || y === undefined) continue;
+        const moved = applyMatToPoint(mat, x, y);
+        result[`${side}X`] = moved.x;
+        result[`${side}Y`] = moved.y;
       }
-
-      if (point.inX !== undefined && point.inY !== undefined) {
-        const inp = applyMatToPoint(mat, point.inX, point.inY);
-        result.inX = inp.x;
-        result.inY = inp.y;
-      } else {
-        if (point.inX !== undefined) result.inX = point.inX;
-        if (point.inY !== undefined) result.inY = point.inY;
-      }
-
       return result;
     }),
   };
@@ -128,7 +116,7 @@ function pathCentroid(path: VectorPath): { x: number; y: number } {
  * 中心 (cx, cy) 周りで core 変換を適用する行列を合成する。
  * translation(c) ∘ core ∘ translation(-c) の順(中心を原点へ寄せ→core→戻す)。
  */
-function aroundPivot(core: Mat2x3, cx: number, cy: number): Mat2x3 {
+export function aroundPivot(core: Mat2x3, cx: number, cy: number): Mat2x3 {
   return multiplyMat(translationMat(cx, cy), multiplyMat(core, translationMat(-cx, -cy)));
 }
 

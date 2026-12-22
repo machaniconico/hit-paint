@@ -1,45 +1,17 @@
-import { useEffect, useRef, useCallback, useMemo, useReducer } from 'react';
-import { useStore, getActiveStrokeForPreview, selectionCombineMode } from '../state/store';
+import { selectionBounds } from '../state/selectors/overlay';
+import { useSelectionSession } from './use-selection-session';
+import { useEffect, useRef, useCallback, useReducer } from 'react';
+import { useStore, getActiveStrokeForPreview } from '../state/store';
 import { compositeAuto } from '../core/gpu-compositor';
-import { lassoSelection, type SelectionCombineMode } from '../tools/selection';
-import type { PointerSample, Selection } from '../types';
-
-/** screen px -> document px, inverting pan/rotate/zoom (applied in that order). */
-function screenToDoc(
-  sx: number, sy: number,
-  vp: { panX: number; panY: number; zoom: number; rotation: number },
-) {
-  const x = sx - vp.panX;
-  const y = sy - vp.panY;
-  const cos = Math.cos(-vp.rotation);
-  const sin = Math.sin(-vp.rotation);
-  const rx = x * cos - y * sin;
-  const ry = x * sin + y * cos;
-  return { x: rx / vp.zoom, y: ry / vp.zoom };
-}
-
-/** Bounding box of the selected region (for a lightweight marquee overlay). */
-function selectionBounds(sel: Selection | null) {
-  if (!sel) return null;
-  const { mask, width, height } = sel;
-  let minX = width, minY = height, maxX = -1, maxY = -1;
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      if (mask[y * width + x] > 0) {
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-      }
-    }
-  }
-  if (maxX < 0) return null;
-  return { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 };
-}
+import { featherSelection, lassoSelection, translateSelection, type SelectionCombineMode } from '../tools/selection-core';
+import { polygonMask } from '../tools/marquee';
+import { gestureMode, marqueeDrag, movesBoundary, useDragSpace } from './selection-gesture-helpers';
+import type { PointerSample } from '../types';
+import { screenToDoc } from './screen-to-doc';
 
 type Gesture =
-  | { type: 'move'; startX: number; startY: number; lastX: number; lastY: number }
-  | { type: 'rect'; startX: number; startY: number; lastX: number; lastY: number; mode: SelectionCombineMode }
+  | { type: 'move' | 'boundary'; startX: number; startY: number; lastX: number; lastY: number }
+  | { type: 'rect'; marquee: ReturnType<typeof marqueeDrag>; startX: number; startY: number; lastX: number; lastY: number; mode: SelectionCombineMode }
   | { type: 'shape'; startX: number; startY: number; lastX: number; lastY: number }
   | { type: 'lasso'; points: { x: number; y: number }[]; mode: SelectionCombineMode };
 
@@ -59,7 +31,14 @@ export function registerCanvasRulerBridge(bridge: CanvasRulerBridge | null): voi
 export function Canvas() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
+  const strokeOverlayRef = useRef<HTMLCanvasElement | null>(null);
+  const overlayModRef = useRef<typeof import('./canvas-overlays') | null>(null);
+  const gpuPresenterRef = useRef<import('./canvas-overlays').ZeroReadbackViewportPresenter | null>(null);
+  const gpuReadyRef = useRef(false);
+  const hoverPtRef = useRef<{ x: number; y: number } | null>(null);
+  const antsPhaseRef = useRef(0);
   const doc = useStore((s) => s.doc);
+  const showOverlay = useStore(s => s.showSelectionOverlay);
   const viewport = useStore((s) => s.viewport);
   const rev = useStore((s) => s.rev);
   const previewRev = useStore((s) => s.previewRev);
@@ -80,12 +59,37 @@ export function Canvas() {
   const panState = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
   const strokeAnchor = useRef<{ x: number; y: number } | null>(null);
   const gesture = useRef<Gesture | null>(null);
+  const space = useDragSpace(() => gesture.current?.type === 'rect');
   const [gestureRev, forceDraw] = useReducer((n: number) => n + 1, 0);
 
-  const marquee = useMemo(() => selectionBounds(doc.selection), [doc.selection]);
+  const advanced = useSelectionSession(tool, forceDraw);
+  const quickMask = useStore(s => s.quickMaskBuffer);
+  const selectionTool = tool.startsWith('select-') || tool === 'magic-wand' || tool === 'quick-select';
+
+  useEffect(() => {
+    let alive = true;
+    void import('./canvas-overlays').then((mod) => {
+      if (!alive) return;
+      gpuPresenterRef.current = mod.createBrowserZeroReadbackPresenter();
+      overlayModRef.current = mod;
+      forceDraw();
+    }).catch(() => {}); // 読込失敗時は overlayModRef が null のまま = crosshair 維持
+    return () => {
+      alive = false;
+      gpuPresenterRef.current?.dispose();
+      gpuPresenterRef.current = null;
+      gpuReadyRef.current = false;
+    };
+  }, []);
 
   // Recomposite only when actual compositor inputs change (not on selection-only doc updates).
   useEffect(() => {
+    const presenter = gpuPresenterRef.current;
+    if (presenter && presenter.setDocument(doc, doc.activeLayerId)) {
+      gpuReadyRef.current = true;
+      return;
+    }
+    gpuReadyRef.current = false;
     if (!offscreenRef.current) offscreenRef.current = document.createElement('canvas');
     const off = offscreenRef.current;
     off.width = doc.width;
@@ -93,12 +97,13 @@ export function Canvas() {
     const octx = off.getContext('2d')!;
     octx.putImageData(compositeAuto(doc), 0, 0);
     // The display effect runs after recomposition on doc/rev changes.
-  }, [doc.id, doc.width, doc.height, doc.layers, rev]);
+  }, [doc.id, doc.width, doc.height, doc.layers, doc.activeLayerId, rev]);
 
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
     const off = offscreenRef.current;
-    if (!canvas || !off) return;
+    const presenter = gpuReadyRef.current ? gpuPresenterRef.current : null;
+    if (!canvas || (!off && !presenter)) return;
     const ctx = canvas.getContext('2d')!;
     ctx.save();
     ctx.fillStyle = '#2b2b2b';
@@ -109,9 +114,17 @@ export function Canvas() {
     ctx.imageSmoothingEnabled = viewport.zoom < 1;
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, doc.width, doc.height);
-    ctx.drawImage(off, 0, 0);
+    if (presenter) {
+      ctx.save();
+      ctx.translate(0, doc.height);
+      ctx.scale(1, -1);
+      ctx.drawImage(presenter.canvas, 0, 0);
+      ctx.restore();
+    } else if (off) {
+      ctx.drawImage(off, 0, 0);
+    }
 
-    // live stroke overlay
+    // live stroke overlay (reuses cached canvas to avoid per-frame DOM allocations)
     const st = getActiveStrokeForPreview();
     const bounds = st?.engine.getBounds() ?? null;
     if (st && bounds) {
@@ -146,8 +159,10 @@ export function Canvas() {
             overlay[offset + 3] = a * alpha;
           }
         }
-        const tmp = document.createElement('canvas');
-        tmp.width = w; tmp.height = h;
+        if (!strokeOverlayRef.current) strokeOverlayRef.current = document.createElement('canvas');
+        const tmp = strokeOverlayRef.current;
+        if (tmp.width !== w) tmp.width = w;
+        if (tmp.height !== h) tmp.height = h;
         tmp.getContext('2d')!.putImageData(new ImageData(overlay, w, h), 0, 0);
         ctx.globalCompositeOperation = erase ? 'destination-out' : 'source-over';
         ctx.drawImage(tmp, x0, y0);
@@ -155,20 +170,29 @@ export function Canvas() {
       }
     }
 
-    // selection marquee (dashed bounding box)
-    if (marquee) {
-      ctx.lineWidth = 1 / viewport.zoom;
-      ctx.setLineDash([4 / viewport.zoom, 4 / viewport.zoom]);
-      ctx.strokeStyle = '#ffffff';
-      ctx.strokeRect(marquee.x, marquee.y, marquee.w, marquee.h);
-      ctx.strokeStyle = '#000000';
-      ctx.lineDashOffset = 4 / viewport.zoom;
-      ctx.strokeRect(marquee.x, marquee.y, marquee.w, marquee.h);
-      ctx.setLineDash([]);
+    // selection marching ants (real contour when overlay module loaded, lightweight rect fallback pre-load)
+    const g = gesture.current;
+    const session = advanced.session.current;
+    if (quickMask) {
+      overlayModRef.current?.drawQuickMask(ctx, quickMask, doc.width, doc.height, useStore.getState().previewRev);
+    } else if (showOverlay && doc.selection) {
+      ctx.save();
+      if (g?.type === 'boundary') ctx.translate(Math.round(g.lastX - g.startX), Math.round(g.lastY - g.startY));
+      if (overlayModRef.current) {
+        overlayModRef.current.drawMarchingAnts(ctx, doc.selection, viewport.zoom, antsPhaseRef.current);
+      } else {
+        const bounds = selectionBounds(doc.selection);
+        ctx.strokeStyle = '#4a9eff';
+        if (bounds) ctx.strokeRect(bounds.x, bounds.y, bounds.w, bounds.h);
+      }
+      ctx.restore();
     }
 
+    session?.draw(ctx, viewport.zoom);
+    if (session?.brush) {
+      overlayModRef.current?.drawMarchingAnts(ctx, { width: doc.width, height: doc.height, mask: session.brush.mask }, viewport.zoom);
+    }
     // in-progress gesture preview
-    const g = gesture.current;
     if (g && (g.type === 'rect' || g.type === 'shape')) {
       const x = Math.min(g.startX, g.lastX), y = Math.min(g.startY, g.lastY);
       ctx.lineWidth = 1 / viewport.zoom;
@@ -197,8 +221,15 @@ export function Canvas() {
     }
     activeRulerBridge?.drawOverlay?.(ctx, doc.width, doc.height, viewport.zoom);
 
+    if (hoverPtRef.current && overlayModRef.current) {
+      const b = useStore.getState().brush;
+      if (tool === 'quick-select') {
+        overlayModRef.current.drawBrushCursor(ctx, hoverPtRef.current, useStore.getState().selectionOptions.quickSize, viewport.zoom, 'brush');
+      } else overlayModRef.current.drawBrushCursor(ctx, hoverPtRef.current, b.size, viewport.zoom, tool, b.tipAngle ?? 0);
+    }
+
     ctx.restore();
-  }, [doc, viewport, marquee]);
+  }, [doc, viewport, tool, showOverlay, quickMask]);
 
   // Live coverage updates bump previewRev only; redraw the overlay without
   // re-compositing the committed document (that effect depends on doc/rev).
@@ -218,7 +249,13 @@ export function Canvas() {
     };
     resize();
     window.addEventListener('resize', resize);
-    return () => window.removeEventListener('resize', resize);
+    // EX ドックの開閉などウィンドウ resize を伴わない寸法変化にも追従する。
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(resize);
+    observer?.observe(canvas.parentElement!);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', resize);
+    };
   }, [draw]);
 
   const docPoint = (e: { clientX: number; clientY: number }) => {
@@ -242,27 +279,37 @@ export function Canvas() {
   };
 
   const onPointerDown = (e: React.PointerEvent) => {
-    canvasRef.current!.setPointerCapture(e.pointerId);
+    try { canvasRef.current!.setPointerCapture(e.pointerId); } catch { /* NotFoundError: 描画は継続 */ }
     const middle = e.button === 1;
-    const selectionTool = tool === 'select-rect' || tool === 'select-lasso'
-      || tool === 'select-ellipse' || tool === 'magic-wand';
+
     if (tool === 'pan' || middle || (e.shiftKey && !selectionTool)) {
       panState.current = { x: e.clientX, y: e.clientY, panX: viewport.panX, panY: viewport.panY };
       return;
     }
     const s = sampleFrom(e, true);
     if (activeRulerBridge?.onHandle?.('down', s.x, s.y)) return;
-    const mode = selectionCombineMode(e);
+    if (selectionTool && e.button !== 0) return;
+    const options = useStore.getState().selectionOptions;
+    const mode = gestureMode(e, options);
+    if (advanced.enabled) {
+      const { pointerId, shiftKey } = e;
+      advanced.send(session => session.down(s, pointerId, mode, shiftKey));
+      return;
+    }
+    if (!quickMask && selectionTool && tool !== 'magic-wand' && movesBoundary(e, s, doc.selection, options)) {
+      gesture.current = { type: 'boundary', startX: s.x, startY: s.y, lastX: s.x, lastY: s.y };
+      return;
+    }
     switch (tool) {
       case 'eyedropper': pickColorAt(s.x, s.y); break;
-      case 'fill': if (!activeRulerBridge?.onFillAt?.(s.x, s.y)) floodFillAt(s.x, s.y); break;
-      case 'eraser': if (activeRulerBridge?.onVectorEraser?.(s.x, s.y)) break; beginStroke(s); break;
+      case 'fill': if (quickMask || !activeRulerBridge?.onFillAt?.(s.x, s.y)) floodFillAt(s.x, s.y); break;
+      case 'eraser': if (!quickMask && activeRulerBridge?.onVectorEraser?.(s.x, s.y)) break; beginStroke(s); break;
       case 'brush':
       case 'liquify': beginStroke(s); break;
       case 'move':
       case 'transform': gesture.current = { type: 'move', startX: s.x, startY: s.y, lastX: s.x, lastY: s.y }; break;
       case 'select-rect':
-        gesture.current = { type: 'rect', startX: s.x, startY: s.y, lastX: s.x, lastY: s.y, mode };
+        gesture.current = { type: 'rect', marquee: marqueeDrag(s, e, options), startX: s.x, startY: s.y, lastX: s.x, lastY: s.y, mode };
         break;
       case 'shape': gesture.current = { type: 'shape', startX: s.x, startY: s.y, lastX: s.x, lastY: s.y }; break;
       case 'select-lasso':
@@ -272,25 +319,33 @@ export function Canvas() {
   };
 
   const onPointerMove = (e: React.PointerEvent) => {
+    const hoverPt = docPoint(e);
+    hoverPtRef.current = hoverPt;
     if (panState.current) {
       const dx = e.clientX - panState.current.x;
       const dy = e.clientY - panState.current.y;
       setViewport({ panX: panState.current.panX + dx, panY: panState.current.panY + dy });
       return;
     }
+    if (advanced.enabled) {
+      if (tool !== 'select-row' && tool !== 'select-col') advanced.send(s => s.move(hoverPt, e.pointerId, e.shiftKey));
+      return;
+    }
     if (activeRulerBridge?.onHandle) {
-      const p = docPoint(e);
-      if (activeRulerBridge.onHandle('move', p.x, p.y)) return;
+      if (activeRulerBridge.onHandle('move', hoverPt.x, hoverPt.y)) return;
     }
     const g = gesture.current;
     if (g) {
-      const p = docPoint(e);
-      if (g.type === 'lasso') g.points.push(p);
-      else { g.lastX = p.x; g.lastY = p.y; }
+      if (g.type === 'lasso') g.points.push(hoverPt);
+      else if (g.type === 'rect') Object.assign(g, g.marquee(hoverPt, e, space.current));
+      else { g.lastX = hoverPt.x; g.lastY = hoverPt.y; }
       forceDraw();
       return;
     }
-    if (!isStroking) return;
+    if (!isStroking) {
+      if (tool === 'brush' || tool === 'eraser' || tool === 'liquify') forceDraw();
+      return;
+    }
     const evts = (e.nativeEvent as any).getCoalescedEvents?.() ?? [e.nativeEvent];
     const rect = canvasRef.current!.getBoundingClientRect();
     for (const ne of evts) {
@@ -304,7 +359,11 @@ export function Canvas() {
     const g = gesture.current;
     gesture.current = null;
     if (!g) return;
-    if (g.type === 'move') {
+    if (g.type === 'boundary') {
+      // Each completed drag is independent of keyboard nudge sequences.
+      const dx = Math.round(g.lastX - g.startX), dy = Math.round(g.lastY - g.startY);
+      if (doc.selection && (dx || dy)) setSelection(translateSelection(doc.selection, dx, dy));
+    } else if (g.type === 'move') {
       moveActiveLayer(g.lastX - g.startX, g.lastY - g.startY);
     } else if (g.type === 'rect') {
       const w = Math.abs(g.lastX - g.startX), h = Math.abs(g.lastY - g.startY);
@@ -312,8 +371,9 @@ export function Canvas() {
       else {
         const minX = Math.floor(Math.min(g.startX, g.lastX));
         const minY = Math.floor(Math.min(g.startY, g.lastY));
-        const maxX = Math.ceil(Math.max(g.startX, g.lastX));
-        const maxY = Math.ceil(Math.max(g.startY, g.lastY));
+        const fixed = useStore.getState().selectionOptions.marqueeStyle === 'fixed-size';
+        const maxX = fixed ? minX + Math.round(w) : Math.ceil(Math.max(g.startX, g.lastX));
+        const maxY = fixed ? minY + Math.round(h) : Math.ceil(Math.max(g.startY, g.lastY));
         selectRect({ x: minX, y: minY, w: maxX - minX, h: maxY - minY }, g.mode);
       }
     } else if (g.type === 'shape') {
@@ -321,8 +381,15 @@ export function Canvas() {
       const width = Math.abs(g.lastX - g.startX), height = Math.abs(g.lastY - g.startY);
       if (width >= 1 && height >= 1) addShapeLayer({ x, y, width, height });
     } else if (g.type === 'lasso') {
-      if (g.points.length >= 3) setSelection(lassoSelection(doc.width, doc.height, g.points), g.mode);
-      else setSelection(null, g.mode);
+      const { width, height } = doc;
+      const options = useStore.getState().selectionOptions;
+      if (g.points.length < 3) setSelection(null, g.mode);
+      else if (options.antiAlias) {
+        setSelection({ width, height, mask: polygonMask(width, height, g.points, options) }, g.mode);
+      } else {
+        const sel = lassoSelection(width, height, g.points);
+        setSelection(options.feather ? featherSelection(sel, options.feather) : sel, g.mode);
+      }
     }
     forceDraw();
   };
@@ -330,12 +397,22 @@ export function Canvas() {
   const onPointerUp = (e: React.PointerEvent) => {
     if (activeRulerBridge?.onHandle?.('up', 0, 0)) return;
     if (panState.current) { panState.current = null; return; }
-    if (gesture.current) { finishGesture(); }
+    if (advanced.enabled) {
+      const point = docPoint(e);
+      advanced.send(s => s.up(point, e.pointerId));
+      return;
+    }
+    const g = gesture.current;
+    if (g?.type === 'rect') Object.assign(g, g.marquee(docPoint(e), e, space.current));
+    if (g?.type === 'boundary') { const p = docPoint(e); g.lastX = p.x; g.lastY = p.y; }
+    if (g) { finishGesture(); }
     else if (isStroking) endStroke();
     try { canvasRef.current!.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
   };
 
   const onPointerCancel = (e: React.PointerEvent) => {
+    if (advanced.enabled) advanced.send(s => s.cancel());
+    if (quickMask && isStroking) endStroke();
     if (!panState.current && !gesture.current) return;
     panState.current = null;
     gesture.current = null;
@@ -349,17 +426,26 @@ export function Canvas() {
     setViewport({ zoom: z });
   };
 
+  const onPointerLeave = (e: React.PointerEvent) => {
+    hoverPtRef.current = null;
+    onPointerUp(e);
+    forceDraw();
+  };
+
+  const brushCursor = tool === 'brush' || tool === 'eraser' || tool === 'liquify';
+
   return (
     <div className="canvas-area">
       <canvas
         ref={canvasRef}
         className="paint-canvas"
-        style={{ touchAction: 'none', cursor: tool === 'pan' ? 'grab' : 'crosshair' }}
+        style={{ touchAction: 'none', cursor: tool === 'pan' ? 'grab' : brushCursor && overlayModRef.current ? 'none' : 'crosshair' }}
+        onDoubleClick={() => advanced.send(s => s.key('Enter'))}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerCancel}
-        onPointerLeave={onPointerUp}
+        onPointerLeave={onPointerLeave}
         onWheel={onWheel}
       />
     </div>

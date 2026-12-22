@@ -1,3 +1,4 @@
+import { quickMask } from './slices/selection-slice';
 import type { LayerId, RGBA } from '../types';
 import { activeLayer, findLayer } from '../core/document';
 import { pixelDiffCommand } from '../core/history';
@@ -167,6 +168,10 @@ export function createStrokeLifecycle(
       beginStroke: (s) => {
         const state = get();
         const { doc, brush, tool, primary, maskEditMode, symmetry, dynamics } = state;
+        if (state.quickMaskMode && tool === 'liquify') return;
+        if (state.quickMaskMode && (tool === 'brush' || tool === 'eraser')) {
+          return quickMask.paint(state, set, s, true);
+        }
         const owner = frameOwner(state);
         const layer = activeLayer(doc);
         if (!owner || !layer?.pixels || layer.locked || !layer.visible || (maskEditMode && layer.kind !== 'raster')) {
@@ -210,6 +215,7 @@ export function createStrokeLifecycle(
         set({ isStroking: true, previewRev: get().previewRev + 1 }, undefined, { mask: null });
       },
       extendStroke: (s) => {
+        if (get().quickMaskMode && get().isStroking && !activeLiquifyStroke) return quickMask.paint(get(), set, s);
         if (getActiveMaskStroke() === false) return 'ignored:staleGesture';
         if (!activeStrokeMatches(get())) return;
         if (getActiveMaskStroke()) {
@@ -230,6 +236,7 @@ export function createStrokeLifecycle(
       },
       endStroke: () => {
         const state = get();
+        if (state.quickMaskMode && state.isStroking && !activeLiquifyStroke) return quickMask.finish(state, set);
         if (getActiveMaskStroke() === false || !activeStrokeMatches(state)) return 'ignored:staleGesture';
         const { doc, rev } = state;
         const closeStroke = (nextRev = rev) => setWithStrokeRecovery(set, { isStroking: false, rev: nextRev });

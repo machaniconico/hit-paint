@@ -20,10 +20,11 @@ interface OutsideLayer {
 
 interface OutsideCanvas {
   frames: Map<string, Map<LayerId, OutsideLayer>>;
-  selection?: { identity: symbol; bands: BandBytes };
+  selections?: Map<symbol, BandBytes>;
 }
 
-// Consecutive resizes inherit the identity of the selection they remap.
+// Resizes preserve mask identity. Replacing a saved channel starts a new identity
+// even when the channel ID stays the same.
 const selectionIdentities = new WeakMap<Selection, symbol>();
 
 interface ResizeEntry {
@@ -202,22 +203,22 @@ export function applyResizeEntry(
     return { ...frame, layers };
   });
 
-  let selection: Selection | null = null;
-  if (doc.selection) {
-    const identity = selectionIdentities.get(doc.selection) ?? Symbol();
-    const bands = captureOutside(doc.selection.mask, source, 1, sourceRects);
-    if (bands) captured.selection = { identity, bands };
-    const previous = saved.selection?.identity === identity ? saved.selection.bands : undefined;
-    selection = { ...target, mask: move(doc.selection.mask, 1, previous) };
-    selectionIdentities.set(selection, identity);
-  }
+  const moveSelection = <T extends Selection>(selection: T): T => {
+    const identity = selectionIdentities.get(selection) ?? Symbol();
+    const bands = captureOutside(selection.mask, source, 1, sourceRects);
+    if (bands) (captured.selections ??= new Map()).set(identity, bands);
+    const moved = { ...selection, ...target, mask: move(selection.mask, 1, saved.selections?.get(identity)) };
+    selectionIdentities.set(moved, identity);
+    return moved;
+  };
 
   return {
     doc: {
       ...doc,
       ...target,
       layers: frames[currentIndex].layers,
-      selection,
+      selection: doc.selection && moveSelection(doc.selection),
+      savedSelections: doc.savedSelections?.map(moveSelection),
     },
     timeline: { ...timeline, frames, currentIndex },
     // Once applied, only the side that just became hidden needs storage.

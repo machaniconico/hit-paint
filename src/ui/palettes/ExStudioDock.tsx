@@ -13,6 +13,8 @@
 import { isTauriDesktop } from '../../platform/browser/tauri-bridge';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useStore } from '../../state/store';
+import { notifyStudio } from '../studio-notify';
+import { blendLabel } from '../blend-mode-labels';
 import { BLEND_MODES, type BlendMode, type RGBA } from '../../types';
 import type { ScreentoneShape } from '../../domain/manga/screentone';
 import type { PanelTemplateId, RectPanel } from '../../domain/manga/panel-auto-layout';
@@ -27,6 +29,24 @@ import { registerCanvasRulerBridge } from '../Canvas';
 import { downloadBlob } from '../../io/files';
 import { loadHitbookAtomic, prepareHitbookSave, savePreparedHitbookAtomic } from '../../io/opfs-storage';
 import { openBrowserHitbookStorage, type BrowserSavedHitbook } from '../../platform/browser/opfs-hitbook';
+import { SubToolPalette } from './SubToolPalette';
+import { MannequinBodyPicker, MannequinPhysiqueSliders } from './MannequinPhysiqueControls';
+import {
+  applyPhysiqueToMannequin,
+  createDefaultMannequin,
+  MANNEQUIN_GENDER_PRESETS,
+  mannequinBoneRadius,
+  poseMannequin,
+  type MannequinPhysique,
+} from '../../domain/scene3d/mannequin';
+import { undoRedoWithOrder } from '../layer-groups';
+import {
+  WORKSPACE_PRESETS,
+  loadWorkspaceLayout,
+  saveWorkspaceLayout,
+  type DockTabId,
+  type WorkspacePresetId,
+} from '../workspace-layout';
 
 let lastRevision = 0;
 
@@ -132,19 +152,7 @@ function HitbookBrowserControls({ announce }: { announce(message: string): void 
   );
 }
 
-export type ExPaletteId =
-  | 'tool'
-  | 'subtool'
-  | 'property'
-  | 'layers'
-  | 'layer-prop'
-  | 'color'
-  | 'subview'
-  | 'navigator'
-  | 'timeline'
-  | 'pages'
-  | 'quick'
-  | 'command';
+export type ExPaletteId = DockTabId;
 
 export const EX_PALETTES: readonly { id: ExPaletteId; label: string }[] = [
   { id: 'tool', label: 'ツール' },
@@ -161,9 +169,38 @@ export const EX_PALETTES: readonly { id: ExPaletteId; label: string }[] = [
   { id: 'command', label: 'コマンド' },
 ];
 
-export function ExStudioDock() {
-  const [activeTab, setActiveTab] = useState<ExPaletteId>('property');
+/** 動的 import や非同期ハンドラの失敗を未処理拒否にせず通知する。 */
+function reportImportError(err: unknown): void {
+  notifyStudio('処理に失敗しました: ' + (err instanceof Error ? err.message : String(err)), 'error');
+}
+
+/** イベントバインド位置専用: 失敗を通知へ流す。内部から await する経路は元の関数を使い失敗を伝播させる。 */
+function reportRejection(task: Promise<unknown>): void {
+  task.catch(reportImportError);
+}
+
+export function ExStudioDock({ onClose }: { onClose?: () => void }) {
+  // 保存済みレイアウトから初期プリセット/タブを復元(不正値は loadWorkspaceLayout が既定へ回復)
+  const [workspacePreset, setWorkspacePreset] = useState<WorkspacePresetId>(() => loadWorkspaceLayout().presetId);
+  const [activeTab, setActiveTab] = useState<ExPaletteId>(() => loadWorkspaceLayout().activeDockTab);
   const [flippedX, setFlippedX] = useState(false);
+  const closeRef = useRef<HTMLButtonElement>(null);
+
+  // 重ね表示(閉じるボタンが見える幅)で開いたら、閉じるボタンへフォーカスする
+  useEffect(() => {
+    if (typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 760px)').matches) closeRef.current?.focus();
+  }, []);
+
+  const handleSelectWorkspace = (preset: WorkspacePresetId) => {
+    setWorkspacePreset(preset);
+    const layout = WORKSPACE_PRESETS[preset];
+    setActiveTab(layout.activeDockTab);
+  };
+
+  // プリセット/タブの変更を保存(再起動後に同じタブで復元する)
+  useEffect(() => {
+    saveWorkspaceLayout({ ...loadWorkspaceLayout(), presetId: workspacePreset, activeDockTab: activeTab });
+  }, [workspacePreset, activeTab]);
 
   // Smart Fill & Vector Eraser
   const [smartFillOn, setSmartFillOn] = useState(true);
@@ -212,8 +249,7 @@ export function ExStudioDock() {
   const preview3dDragRef = useRef<{ x: number; y: number; yaw: number; pitch: number } | null>(null);
   const loadedMeshRef = useRef<Mesh3D | null>(null);
   const [loadedMeshName, setLoadedMeshName] = useState<string>('Cube Prop');
-  const [bodyHeadScale, setBodyHeadScale] = useState(1.0);
-  const [bodyShoulderW, setBodyShoulderW] = useState(1.0);
+  const [physique, setPhysique] = useState<MannequinPhysique>(MANNEQUIN_GENDER_PRESETS.male);
   const [groundShadowOn, setGroundShadowOn] = useState(true);
   const [liquifyMode, setLiquifyMode] = useState<'push' | 'bloat' | 'pinch' | 'twirl-cw' | 'twirl-ccw' | 'reconstruct'>('push');
   const [mangaFont, setMangaFont] = useState('Hiragino Kaku Gothic ProN');
@@ -258,18 +294,16 @@ export function ExStudioDock() {
   const commitEdit = useStore((s) => s.commitEdit);
   const addAnimFrame = useStore((s) => s.addAnimFrame);
   const gotoAnimFrame = useStore((s) => s.gotoAnimFrame);
-  const undo = useStore((s) => s.undo);
-  const redo = useStore((s) => s.redo);
 
   const activeLayer = doc.layers.find((l) => l.id === doc.activeLayerId) ?? null;
 
   // Detect Rust / Tauri v2 desktop runtime & register lazy extended adjustments
   useEffect(() => {
-    void import('../../core/adjustments-ex');
+    void import('../../core/adjustments-ex').catch(reportImportError);
     void import('../../platform/browser/tauri-bridge').then(async ({ getDesktopAppInfo }) => {
       const info = await getDesktopAppInfo();
       if (info) setDesktopRuntime(`${info.runtime} (${info.os}/${info.arch})`);
-    });
+    }).catch(reportImportError);
   }, []);
 
   // Record primary color into Color History
@@ -302,7 +336,7 @@ export function ExStudioDock() {
       const img = ctx.createImageData(140, 140);
       img.data.set(shadedRgba);
       ctx.putImageData(img, 0, 0);
-    });
+    }).catch(reportImportError);
     return () => { cancelled = true; };
   }, [activeTab, objYawDeg, objPitchDeg, camDistM, loadedMeshName]);
 
@@ -316,26 +350,16 @@ export function ExStudioDock() {
     let unsub: (() => void) | undefined;
     void Promise.all([
       import('../../domain/workflow/timelapse'),
-      import('../../core/compositor'),
-    ]).then(([{ TimelapseRecorder }, { composite }]) => {
+      import('../timelapse-capture'),
+    ]).then(([{ TimelapseRecorder }, { startTimelapseCapture }]) => {
       if (cancelled) return;
       if (!timelapseRef.current) {
         timelapseRef.current = new TimelapseRecorder(640, 300);
       }
       const rec = timelapseRef.current;
       rec.setEnabled(true);
-      let lastRev = -1;
-      const captureState = (s: ReturnType<typeof useStore.getState>) => {
-        if (s.rev === lastRev) return;
-        lastRev = s.rev;
-        const frame = composite(s.doc);
-        if (rec.capture(frame.data, frame.width, frame.height, s.rev)) {
-          setTimelapseCount(rec.frameCount);
-        }
-      };
-      captureState(useStore.getState());
-      unsub = useStore.subscribe(captureState);
-    });
+      unsub = startTimelapseCapture(rec, setTimelapseCount);
+    }).catch(reportImportError);
     return () => {
       cancelled = true;
       unsub?.();
@@ -349,14 +373,15 @@ export function ExStudioDock() {
 
     let smartFillFn: typeof import('../../tools/smart-fill').floodFillAdvanced | null = null;
     let vectorEraseFn: typeof import('../../vector/vector-eraser').eraseVectorLayer | null = null;
-    let rasterizeVecFn: typeof import('../../vector/vector-layer').rasterizeVectorLayer | null = null;
+    let rasterizeVecFn: typeof import('../../vector/pressure-vector').rasterizeVectorLayerWithPressure | null = null;
     let perspBuildFn: typeof import('../../domain/scene3d/perspective-ruler').buildPerspectiveRuler | null = null;
     let perspSnapFn: typeof import('../../domain/scene3d/perspective-ruler').snapPointToPerspectiveRuler | null = null;
 
     void Promise.all([
       import('../../tools/smart-fill'),
       import('../../vector/vector-eraser'),
-      import('../../vector/vector-layer'),
+      // 筆圧/不透明度付きの点を反映する再ラスタライズ(読み込みで製品経路にも登録される)
+      import('../../vector/pressure-vector'),
       import('../../domain/canvas-handles'),
       import('../../domain/manga/panel-auto-layout'),
       import('../../domain/manga/balloon'),
@@ -365,7 +390,7 @@ export function ExStudioDock() {
       if (cancelled) return;
       smartFillFn = sf.floodFillAdvanced;
       vectorEraseFn = ve.eraseVectorLayer;
-      rasterizeVecFn = vl.rasterizeVectorLayer;
+      rasterizeVecFn = vl.rasterizeVectorLayerWithPressure;
       if (pr) {
         perspBuildFn = pr.buildPerspectiveRuler;
         perspSnapFn = pr.snapPointToPerspectiveRuler;
@@ -524,7 +549,7 @@ export function ExStudioDock() {
           return true;
         },
       });
-    });
+    }).catch(reportImportError);
 
     return () => {
       cancelled = true;
@@ -562,7 +587,7 @@ export function ExStudioDock() {
   const handleVectorWidthAdjust = async (mode: 'thicken' | 'narrow') => {
     if (!activeLayer?.vectorData || !activeLayer.pixels) return;
     const { adjustVectorWidth } = await import('../../vector/vector-edit');
-    const { rasterizeVectorLayer } = await import('../../vector/vector-layer');
+    const { rasterizeVectorLayerWithPressure } = await import('../../vector/pressure-vector');
     const nextVec = adjustVectorWidth(
       activeLayer.vectorData,
       doc.width * 0.5,
@@ -572,7 +597,7 @@ export function ExStudioDock() {
       1,
     );
     const before = activeLayer.pixels.slice();
-    const nextPx = rasterizeVectorLayer(nextVec, doc.width, doc.height);
+    const nextPx = rasterizeVectorLayerWithPressure(nextVec, doc.width, doc.height);
     activeLayer.pixels.set(nextPx);
     setLayerProps(activeLayer.id, { vectorData: nextVec });
     commitEdit(mode === 'thicken' ? '線幅を太く' : '線幅を細く', activeLayer.id, before);
@@ -808,33 +833,42 @@ export function ExStudioDock() {
 
   // --- Wave 3: 3D Mannequin Pose -> Software G-Buffer -> LT Line & Tone ---
   const handleRun3dLt = async (outputMode: 'line' | 'tone') => {
-    const { createDefaultMannequin, quatFromAxisAngle } = await import('../../domain/scene3d/mannequin');
+    // 読み込みを待つ間に別のドキュメントへ移ったら、何も変更しない。
+    const { doc: startDoc, pageSession: startPageSession } = useStore.getState();
+    const stale = () => {
+      const now = useStore.getState();
+      return now.doc.id !== startDoc.id || now.pageSession !== startPageSession;
+    };
     const { renderMannequinToGBuffer } = await import('../../domain/scene3d/scene3d-software-gbuffer');
+    if (stale()) return;
     const { convertLtRegion } = await import('../../domain/scene3d/lt-conversion');
+    if (stale()) return;
 
     const { width, height } = useStore.getState().doc;
-    const base = createDefaultMannequin('mannequin-lt');
-    const scene = {
-      ...base,
-      camera: { ...base.camera, position: { ...base.camera.position, z: camDistM } },
-      bones: base.bones.map((b) => {
-        if (b.id === 'upperArmL') return { ...b, rotation: quatFromAxisAngle({ x: 0, y: 0, z: 1 }, (armLeftDeg * Math.PI) / 180) };
-        if (b.id === 'upperArmR') return { ...b, rotation: quatFromAxisAngle({ x: 0, y: 0, z: 1 }, (-armRightDeg * Math.PI) / 180) };
-        if (b.id === 'head') return { ...b, rotation: quatFromAxisAngle({ x: 0, y: 0, z: 1 }, (headTiltDeg * Math.PI) / 180) };
-        return b;
-      }),
-    };
+    const scene = poseMannequin(
+      applyPhysiqueToMannequin(createDefaultMannequin('mannequin-lt'), physique),
+      { armLeftDeg, armRightDeg, headTiltDeg, camDistM },
+    );
 
     const gbuf = renderMannequinToGBuffer(scene, width, height, {
-      morph: { headScale: bodyHeadScale, shoulderWidth: bodyShoulderW },
+      radiusFor: (id) => mannequinBoneRadius(id, physique),
       groundShadow: groundShadowOn,
     });
+    if (gbuf.width !== width || gbuf.height !== height) {
+      setStatusMsg('3D LT変換: 用紙サイズが大きすぎるため中止しました');
+      return;
+    }
     const lt = convertLtRegion(gbuf, 0, 0, width, height, { toneLevels: 3 });
 
+    const prevLayerIds = new Set(useStore.getState().doc.layers.map((l) => l.id));
     addLayer();
     const state = useStore.getState();
     const layer = state.doc.layers.find((l) => l.id === state.doc.activeLayerId);
-    if (!layer?.pixels) return;
+    // 追加に失敗すると選択中の既存レイヤーが返るので、新規でなければ書き込まない。
+    if (!layer?.pixels || prevLayerIds.has(layer.id) || layer.pixels.length !== width * height * 4) {
+      setStatusMsg('3D LT変換: 新しいレイヤーを追加できなかったため中止しました');
+      return;
+    }
     const before = layer.pixels.slice();
 
     if (outputMode === 'line') {
@@ -1263,6 +1297,9 @@ export function ExStudioDock() {
 
   return (
     <aside className="ex-dock" aria-label="EX Studio Dock">
+      {onClose && (
+        <button type="button" ref={closeRef} className="ex-dock-close" aria-label="EX Studio を閉じる" onClick={onClose}>×</button>
+      )}
       <div className="ex-dock-tabs" role="tablist" aria-label="EX Palettes">
         {EX_PALETTES.map((p) => (
           <button
@@ -1345,7 +1382,7 @@ export function ExStudioDock() {
                 <span>領域拡縮 (px)</span>
                 <input type="number" aria-label="領域拡縮" className="tabular-nums" min={-10} max={10} value={areaScalingPx} onChange={(e) => setAreaScalingPx(Number(e.target.value))} />
               </label>
-              <button type="button" className="ex-btn" onClick={() => void handleFillUnfilled()}>塗り残し部分に塗る</button>
+              <button type="button" className="ex-btn" onClick={() => reportRejection(handleFillUnfilled())}>塗り残し部分に塗る</button>
             </div>
           </>
         )}
@@ -1372,8 +1409,8 @@ export function ExStudioDock() {
                 />
               </label>
               <div className="ex-row">
-                <button type="button" className="ex-btn" onClick={() => void handleVectorWidthAdjust('thicken')}>線幅＋</button>
-                <button type="button" className="ex-btn" onClick={() => void handleVectorWidthAdjust('narrow')}>線幅−</button>
+                <button type="button" className="ex-btn" onClick={() => reportRejection(handleVectorWidthAdjust('thicken'))}>線幅＋</button>
+                <button type="button" className="ex-btn" onClick={() => reportRejection(handleVectorWidthAdjust('narrow'))}>線幅−</button>
               </div>
             </div>
 
@@ -1394,7 +1431,7 @@ export function ExStudioDock() {
                   <option value="reconstruct">復元 (Reconstruct)</option>
                 </select>
               </label>
-              <button type="button" className="ex-btn" onClick={() => void handleApplyLiquifyCenter()}>ゆがみ適用</button>
+              <button type="button" className="ex-btn" onClick={() => reportRejection(handleApplyLiquifyCenter())}>ゆがみ適用</button>
             </div>
           </>
         )}
@@ -1428,26 +1465,26 @@ export function ExStudioDock() {
                 <span>濃度 ({Math.round(toneDensity * 100)}%)</span>
                 <input type="range" aria-label="トーン濃度" min={0} max={1} step={0.05} value={toneDensity} onChange={(e) => setToneDensity(Number(e.target.value))} />
               </label>
-              <button type="button" className="ex-btn primary" onClick={() => void handleApplyScreentone()}>トーンを貼る</button>
+              <button type="button" className="ex-btn primary" onClick={() => reportRejection(handleApplyScreentone())}>トーンを貼る</button>
               <div className="ex-row">
                 <button type="button" className="ex-btn" onClick={handleScrapeTone}>トーン削り (マスク)</button>
-                <button type="button" className="ex-btn" onClick={() => void handleCheckMoire()}>モアレ検査</button>
+                <button type="button" className="ex-btn" onClick={() => reportRejection(handleCheckMoire())}>モアレ検査</button>
               </div>
             </div>
 
             <div className="ex-card">
               <h4>表現色・境界効果・選択範囲</h4>
               <div className="ex-row">
-                <button type="button" className="ex-btn" onClick={() => void handleExpressionColor('gray')}>グレー</button>
-                <button type="button" className="ex-btn" onClick={() => void handleExpressionColor('monochrome')}>モノクロ</button>
+                <button type="button" className="ex-btn" onClick={() => reportRejection(handleExpressionColor('gray'))}>グレー</button>
+                <button type="button" className="ex-btn" onClick={() => reportRejection(handleExpressionColor('monochrome'))}>モノクロ</button>
               </div>
               <label className="ex-row">
                 <span>フチ幅 (px)</span>
                 <input type="number" className="tabular-nums" min={1} max={24} value={borderWidth} onChange={(e) => setBorderWidth(Number(e.target.value))} />
               </label>
               <div className="ex-row">
-                <button type="button" className="ex-btn" onClick={() => void handleBorderEffect()}>境界効果</button>
-                <button type="button" className="ex-btn" onClick={() => void handleSelectFromLayerAlpha()}>αから選択</button>
+                <button type="button" className="ex-btn" onClick={() => reportRejection(handleBorderEffect())}>境界効果</button>
+                <button type="button" className="ex-btn" onClick={() => reportRejection(handleSelectFromLayerAlpha())}>αから選択</button>
               </div>
             </div>
 
@@ -1471,7 +1508,7 @@ export function ExStudioDock() {
               onChange={(e) => setLayerProps(activeLayer.id, { blendMode: e.target.value as BlendMode })}
             >
               {BLEND_MODES.map((m) => (
-                <option key={m} value={m}>{m}</option>
+                <option key={m} value={m}>{blendLabel(m)}</option>
               ))}
             </select>
           </div>
@@ -1481,13 +1518,14 @@ export function ExStudioDock() {
           <>
             <div className="ex-card">
               <h4>混色パレット & カラーヒストリー</h4>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(9, 1fr)', gap: 2 }}>
+              <div className="ex-mix-grid">
                 {mixGrid.map((c, idx) => (
                   <button
                     key={idx}
                     type="button"
+                    className="ex-color-cell"
                     aria-label={`混色 ${idx + 1}`}
-                    style={{ height: 18, border: '1px solid #444', background: `rgb(${c.r},${c.g},${c.b})`, cursor: 'pointer' }}
+                    style={{ height: 18, border: '1px solid var(--studio-border)', background: `rgb(${c.r},${c.g},${c.b})`, cursor: 'pointer' }}
                     onClick={() => setPrimary(c)}
                   />
                 ))}
@@ -1498,7 +1536,8 @@ export function ExStudioDock() {
                   <button
                     key={i}
                     type="button"
-                    style={{ width: 16, height: 16, border: '1px solid #555', background: `rgb(${c.r},${c.g},${c.b})`, cursor: 'pointer' }}
+                    className="ex-color-cell"
+                    style={{ width: 16, height: 16, border: '1px solid var(--studio-border)', background: `rgb(${c.r},${c.g},${c.b})`, cursor: 'pointer' }}
                     onClick={() => setPrimary(c)}
                   />
                 ))}
@@ -1516,14 +1555,14 @@ export function ExStudioDock() {
                 style={{
                   width: '100%',
                   height: 96,
-                  background: '#1b1d24',
-                  border: '1px solid #3a3f4b',
+                  background: 'var(--studio-bg)',
+                  border: '1px solid var(--studio-border)',
                   cursor: subViewLoaded ? 'crosshair' : 'default',
                   display: 'block',
                 }}
               />
               <div className="ex-row">
-                <button type="button" className="ex-btn" onClick={() => void handleLoadSubViewImage()}>画像読込</button>
+                <button type="button" className="ex-btn" onClick={() => reportRejection(handleLoadSubViewImage())}>画像読込</button>
                 <button type="button" className="ex-btn" onClick={handleDrawDemoSubView}>参照色票</button>
               </div>
             </div>
@@ -1534,6 +1573,12 @@ export function ExStudioDock() {
           <>
             <div className="ex-card">
               <h4>3D デッサン人形ポーズ → LT 変換</h4>
+              <MannequinBodyPicker
+                physique={physique}
+                pose={{ armLeftDeg, armRightDeg, headTiltDeg, camDistM }}
+                onChange={setPhysique}
+                onStatus={setStatusMsg}
+              />
               <label className="ex-row">
                 <span>左腕 ({armLeftDeg}°)</span>
                 <input type="range" aria-label="3D左腕" min={-90} max={90} value={armLeftDeg} onChange={(e) => setArmLeftDeg(Number(e.target.value))} />
@@ -1557,20 +1602,21 @@ export function ExStudioDock() {
                 <button type="button" className="ex-btn" onClick={() => applyPosePreset('lookup')}>見上げ</button>
               </div>
               <label className="ex-row">
-                <span>頭身 ({bodyHeadScale.toFixed(2)}×)</span>
-                <input type="range" aria-label="3D頭身" min={0.7} max={1.5} step={0.05} value={bodyHeadScale} onChange={(e) => setBodyHeadScale(Number(e.target.value))} />
+                <span>頭身 ({physique.headScale.toFixed(2)}×)</span>
+                <input type="range" aria-label="3D頭身" min={0.6} max={1.6} step={0.01} value={physique.headScale} onChange={(e) => { const headScale = Number(e.target.value); setPhysique((p) => ({ ...p, headScale })); }} />
               </label>
               <label className="ex-row">
-                <span>肩幅 ({bodyShoulderW.toFixed(2)}×)</span>
-                <input type="range" aria-label="3D肩幅" min={0.7} max={1.5} step={0.05} value={bodyShoulderW} onChange={(e) => setBodyShoulderW(Number(e.target.value))} />
+                <span>肩幅 ({physique.shoulderWidth.toFixed(2)}×)</span>
+                <input type="range" aria-label="3D肩幅" min={0.7} max={1.5} step={0.01} value={physique.shoulderWidth} onChange={(e) => { const shoulderWidth = Number(e.target.value); setPhysique((p) => ({ ...p, shoulderWidth })); }} />
               </label>
+              <MannequinPhysiqueSliders physique={physique} onChange={setPhysique} />
               <label className="ex-row">
                 <span>接地影 (Ground Shadow)</span>
                 <input type="checkbox" aria-label="3D接地影" checked={groundShadowOn} onChange={(e) => setGroundShadowOn(e.target.checked)} />
               </label>
               <div className="ex-row">
-                <button type="button" className="ex-btn primary" onClick={() => void handleRun3dLt('line')}>LT線画出力</button>
-                <button type="button" className="ex-btn" onClick={() => void handleRun3dLt('tone')}>LTトーン出力</button>
+                <button type="button" className="ex-btn primary" onClick={() => reportRejection(handleRun3dLt('line'))}>LT線画出力</button>
+                <button type="button" className="ex-btn" onClick={() => reportRejection(handleRun3dLt('tone'))}>LTトーン出力</button>
               </div>
             </div>
 
@@ -1597,8 +1643,8 @@ export function ExStudioDock() {
                   height: 140,
                   margin: '0 auto 6px',
                   display: 'block',
-                  background: '#181a20',
-                  border: '1px solid #3a3f4b',
+                  background: 'var(--studio-bg)',
+                  border: '1px solid var(--studio-border)',
                   cursor: 'grab',
                 }}
               />
@@ -1612,8 +1658,8 @@ export function ExStudioDock() {
                 <input type="range" min={-80} max={80} value={objPitchDeg} onChange={(e) => setObjPitchDeg(Number(e.target.value))} />
               </label>
               <div className="ex-row">
-                <button type="button" className="ex-btn" onClick={() => void handleImportObjFile()}>.OBJ/.glTF/.VRM</button>
-                <button type="button" className="ex-btn" onClick={() => void handleRender3dObjProp()}>3D小物テスト</button>
+                <button type="button" className="ex-btn" onClick={() => reportRejection(handleImportObjFile())}>.OBJ/.glTF/.VRM</button>
+                <button type="button" className="ex-btn" onClick={() => reportRejection(handleRender3dObjProp())}>3D小物テスト</button>
               </div>
             </div>
           </>
@@ -1624,9 +1670,9 @@ export function ExStudioDock() {
             <h4>アニメーション EX (セル / 2Dカメラ)</h4>
             <div className="ex-status">フレーム: {timeline.currentIndex + 1} / {timeline.frames.length}</div>
             <div className="ex-row">
-              <button type="button" className="ex-btn" onClick={() => gotoAnimFrame(Math.max(0, timeline.currentIndex - 1))}>◀ 前</button>
+              <button type="button" className="ex-btn" onClick={() => gotoAnimFrame(Math.max(0, timeline.currentIndex - 1))}>前のコマ</button>
               <button type="button" className="ex-btn" onClick={() => addAnimFrame()}>＋ セル追加</button>
-              <button type="button" className="ex-btn" onClick={() => gotoAnimFrame(Math.min(timeline.frames.length - 1, timeline.currentIndex + 1))}>次 ▶</button>
+              <button type="button" className="ex-btn" onClick={() => gotoAnimFrame(Math.min(timeline.frames.length - 1, timeline.currentIndex + 1))}>次のコマ</button>
             </div>
             <label className="ex-row">
               <span>有理 FPS</span>
@@ -1644,8 +1690,8 @@ export function ExStudioDock() {
               <span>カメラ回転 ({camRotDeg}°)</span>
               <input type="range" min={-180} max={180} value={camRotDeg} onChange={(e) => setCamRotDeg(Number(e.target.value))} />
             </label>
-            <button type="button" className="ex-btn primary" onClick={() => void handleExportAnimSequence()}>連番ZIP64書出</button>
-            <button type="button" className="ex-btn" onClick={() => void handleExportSyncedMovieBundle()}>音声同期WAV+動画書出</button>
+            <button type="button" className="ex-btn primary" onClick={() => reportRejection(handleExportAnimSequence())}>連番ZIP64書出</button>
+            <button type="button" className="ex-btn" onClick={() => reportRejection(handleExportSyncedMovieBundle())}>音声同期WAV+動画書出</button>
           </div>
         )}
 
@@ -1674,13 +1720,13 @@ export function ExStudioDock() {
                 <span>枠線幅 (px)</span>
                 <input type="number" aria-label="枠線幅" className="tabular-nums" value={panelBorder} min={1} max={20} onChange={(e) => setPanelBorder(Number(e.target.value))} />
               </label>
-              <button type="button" className="ex-btn primary" onClick={() => void handleGeneratePanels()}>コマ枠を自動生成</button>
+              <button type="button" className="ex-btn primary" onClick={() => reportRejection(handleGeneratePanels())}>コマ枠を自動生成</button>
               <div className="ex-row">
-                <button type="button" className="ex-btn" disabled={currentPanels.length < 2} onClick={() => void handleShiftGutter(-12)}>境界 ↑</button>
-                <button type="button" className="ex-btn" disabled={currentPanels.length < 2} onClick={() => void handleShiftGutter(12)}>境界 ↓</button>
-                <button type="button" className="ex-btn" disabled={currentPanels.length < 2} onClick={() => void handleEqualizePanels()}>均等整列</button>
+                <button type="button" className="ex-btn" disabled={currentPanels.length < 2} onClick={() => reportRejection(handleShiftGutter(-12))}>境界 ↑</button>
+                <button type="button" className="ex-btn" disabled={currentPanels.length < 2} onClick={() => reportRejection(handleShiftGutter(12))}>境界 ↓</button>
+                <button type="button" className="ex-btn" disabled={currentPanels.length < 2} onClick={() => reportRejection(handleEqualizePanels())}>均等整列</button>
               </div>
-              <button type="button" className="ex-btn" disabled={currentPanels.length === 0} onClick={() => void handleBleedFirstPanel()}>1コマ目を断ち切り</button>
+              <button type="button" className="ex-btn" disabled={currentPanels.length === 0} onClick={() => reportRejection(handleBleedFirstPanel())}>1コマ目を断ち切り</button>
               <label className="ex-row">
                 <span>直接ハンドル表示</span>
                 <input type="checkbox" aria-label="直接ハンドル表示" checked={handlesVisible} onChange={(e) => setHandlesVisible(e.target.checked)} />
@@ -1707,12 +1753,12 @@ export function ExStudioDock() {
                 <select aria-label="マンガ書体" value={mangaFont} onChange={(e) => setMangaFont(e.target.value)}>
                   {mangaFonts.map((f) => <option key={f} value={f}>{f}</option>)}
                 </select>
-                <button type="button" className="ex-btn" onClick={() => void handleLoadLocalFonts()}>書体取得</button>
+                <button type="button" className="ex-btn" onClick={() => reportRejection(handleLoadLocalFonts())}>書体取得</button>
               </div>
-              <button type="button" className="ex-btn" onClick={() => void handleAddBalloon()}>フキダシを配置</button>
+              <button type="button" className="ex-btn" onClick={() => reportRejection(handleAddBalloon())}>フキダシを配置</button>
               <div className="ex-row">
-                <button type="button" className="ex-btn" onClick={() => void handleGenerateEffectLines('focus')}>集中線</button>
-                <button type="button" className="ex-btn" onClick={() => void handleGenerateEffectLines('speed')}>流線</button>
+                <button type="button" className="ex-btn" onClick={() => reportRejection(handleGenerateEffectLines('focus'))}>集中線</button>
+                <button type="button" className="ex-btn" onClick={() => reportRejection(handleGenerateEffectLines('speed'))}>流線</button>
               </div>
             </div>
 
@@ -1720,7 +1766,7 @@ export function ExStudioDock() {
               <h4>ストーリーエディター (全P一括置換)</h4>
               <input type="text" placeholder="検索語" value={storySearch} onChange={(e) => setStorySearch(e.target.value)} />
               <input type="text" placeholder="置換後" value={storyReplace} onChange={(e) => setStoryReplace(e.target.value)} />
-              <button type="button" className="ex-btn" onClick={() => void handleStoryReplace()}>全ページ一括置換</button>
+              <button type="button" className="ex-btn" onClick={() => reportRejection(handleStoryReplace())}>全ページ一括置換</button>
             </div>
 
             <div className="ex-card">
@@ -1731,10 +1777,10 @@ export function ExStudioDock() {
                 <span>PDF 色空間 (CMYK TAC300%)</span>
                 <input type="checkbox" aria-label="CMYK PDF" checked={cmykPdfMode} onChange={(e) => setCmykPdfMode(e.target.checked)} />
               </label>
-              <button type="button" className="ex-btn" onClick={() => void handleSoftProofCmyk()}>CMYKソフトプルーフ</button>
+              <button type="button" className="ex-btn" onClick={() => reportRejection(handleSoftProofCmyk())}>CMYKソフトプルーフ</button>
               {!isTauriDesktop() && <HitbookBrowserControls announce={setStatusMsg} />}
-              <button type="button" className="ex-btn" onClick={() => void handleSaveHitbook()}>.hitbook (ZIP64) 保存</button>
-              <button type="button" className="ex-btn primary" onClick={() => void handleExportPdf()}>印刷PDF ({cmykPdfMode ? 'CMYK' : 'RGB'}) 書出</button>
+              <button type="button" className="ex-btn" onClick={() => reportRejection(handleSaveHitbook())}>.hitbook (ZIP64) 保存</button>
+              <button type="button" className="ex-btn primary" onClick={() => reportRejection(handleExportPdf())}>印刷PDF ({cmykPdfMode ? 'CMYK' : 'RGB'}) 書出</button>
             </div>
           </>
         )}
@@ -1747,7 +1793,7 @@ export function ExStudioDock() {
                 {isRecordingAction ? '記録停止＆保存' : '記録開始'}
               </button>
               {savedActions.map((a) => (
-                <button key={a.id} type="button" className="ex-btn" onClick={() => void handlePlayAction(a)}>
+                <button key={a.id} type="button" className="ex-btn" onClick={() => reportRejection(handlePlayAction(a))}>
                   ▶ {a.name} ({a.steps.length})
                 </button>
               ))}
@@ -1760,7 +1806,7 @@ export function ExStudioDock() {
                 <input type="checkbox" aria-label="タイムラプス自動録画" checked={timelapseOn} onChange={(e) => setTimelapseOn(e.target.checked)} />
               </label>
               <div className="ex-status">記録フレーム: {timelapseCount}</div>
-              <button type="button" className="ex-btn" disabled={timelapseCount === 0} onClick={() => void handleExportTimelapseZip()}>
+              <button type="button" className="ex-btn" disabled={timelapseCount === 0} onClick={() => reportRejection(handleExportTimelapseZip())}>
                 タイムラプスZIP64書出
               </button>
             </div>
@@ -1789,15 +1835,20 @@ export function ExStudioDock() {
           <div className="ex-card">
             <h4>コマンドバー</h4>
             <div className="ex-row">
-              <button type="button" className="ex-btn" onClick={() => undo()}>元に戻す</button>
-              <button type="button" className="ex-btn" onClick={() => redo()}>やり直す</button>
+              <button type="button" className="ex-btn" onClick={() => undoRedoWithOrder('undo')}>元に戻す</button>
+              <button type="button" className="ex-btn" onClick={() => undoRedoWithOrder('redo')}>やり直す</button>
             </div>
           </div>
         )}
 
         {activeTab === 'subtool' && (
           <div className="ex-card">
-            <h4>サブツール</h4>
+            <h4>サブツール / ワークスペース</h4>
+            <SubToolPalette
+              activeWorkspace={workspacePreset}
+              onSelectWorkspace={handleSelectWorkspace}
+              onAnnounce={setStatusMsg}
+            />
             <div className="ex-status">キャンバス: {doc.width}×{doc.height} px</div>
           </div>
         )}

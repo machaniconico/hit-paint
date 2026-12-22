@@ -14,17 +14,30 @@ export const DEFAULT_TOOL_SHORTCUTS: ShortcutMap = {
   b: 'brush',
   e: 'eraser',
   g: 'fill',
+  'shift+g': 'gradient',
   p: 'pen',
   t: 'text',
   u: 'shape',
   i: 'eyedropper',
-  l: 'liquify',
+  l: 'select-lasso',
+  'shift+l': 'select-polygon',
+  'shift+w': 'quick-select',
   m: 'select-rect',
+  'shift+m': 'select-ellipse',
   v: 'move',
   w: 'magic-wand',
   r: 'transform',
   h: 'pan',
 };
+
+/**
+ * 小文字化したキーを返す。'İ'(U+0130) のように小文字化で 1 コードポイントにならない文字は、
+ * 'i' + U+0307 のように壊れて再読込時に弾かれるため、元の文字をそのまま使う。
+ */
+function normalizeShortcutKey(key: string): string {
+  const lower = key.toLowerCase();
+  return [...lower].length === 1 ? lower : key;
+}
 
 export interface KeyEventLike {
   readonly key: string;
@@ -33,6 +46,7 @@ export interface KeyEventLike {
   readonly ctrlKey?: boolean;
   readonly metaKey?: boolean;
   readonly altKey?: boolean;
+  readonly shiftKey?: boolean;
   readonly repeat?: boolean;
 }
 
@@ -62,8 +76,9 @@ export class ShortcutService {
     if (this.isBlockedByIme(ev) || ev.ctrlKey || ev.metaKey || ev.altKey || ev.repeat) {
       return false;
     }
-    const k = ev.key.toLowerCase();
-    const targetTool = this.map[k];
+    const k = normalizeShortcutKey(ev.key);
+    // Shift 専用の割り当てが無いキーは、素のキーの割り当てにフォールバックする。
+    const targetTool = (ev.shiftKey ? this.map[`shift+${k}`] : undefined) ?? this.map[k];
     if (!targetTool) return false;
 
     const currentTool = this.getTool();
@@ -76,9 +91,14 @@ export class ShortcutService {
     return true;
   }
 
+  /** 押しっぱなしの一時切替を破棄する。後でキーを離しても元のツールへ戻さない。 */
+  cancelHold(): void {
+    this.activeHold = null;
+  }
+
   handleKeyUp(ev: KeyEventLike): boolean {
     if (this.isBlockedByIme(ev) || !this.activeHold) return false;
-    const k = ev.key.toLowerCase();
+    const k = normalizeShortcutKey(ev.key);
     if (k !== this.activeHold.key) return false;
 
     const elapsed = this.now() - this.activeHold.downAtMs;
@@ -105,8 +125,9 @@ export class ShortcutService {
     }
     const next: Record<string, ToolId> = {};
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof k === 'string' && k.length === 1 && typeof v === 'string') {
-        next[k.toLowerCase()] = v as ToolId;
+      const m = /^(shift\+)?(.)$/iu.exec(k);
+      if (m && typeof v === 'string') {
+        next[`${m[1] ? 'shift+' : ''}${normalizeShortcutKey(m[2])}`] = v as ToolId;
       }
     }
     this.map = next;

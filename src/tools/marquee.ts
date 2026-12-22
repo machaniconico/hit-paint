@@ -1,3 +1,11 @@
+import { featherSelection, lassoSelection } from './selection-core';
+
+type MaskOptions = { antiAlias?: boolean; feather?: number };
+
+function finish(mask: Uint8ClampedArray, width: number, height: number, options: MaskOptions) {
+  return options.feather ? featherSelection({ mask, width, height }, options.feather).mask : mask;
+}
+
 export type RectMaskBounds = {
   x: number;
   y: number;
@@ -25,7 +33,7 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-export function rectMask(width: number, height: number, bounds: RectMaskBounds): Uint8ClampedArray {
+export function rectMask(width: number, height: number, bounds: RectMaskBounds, options: MaskOptions = {}): Uint8ClampedArray {
   const mask = makeMask(width, height);
   const { x, y, rw, rh } = bounds;
   if (rw <= 0 || rh <= 0) return mask;
@@ -43,13 +51,26 @@ export function rectMask(width: number, height: number, bounds: RectMaskBounds):
     }
   }
 
-  return mask;
+  return finish(mask, width, height, options);
 }
 
-export function ellipseMask(width: number, height: number, bounds: EllipseMaskBounds): Uint8ClampedArray {
+export function ellipseMask(width: number, height: number, bounds: EllipseMaskBounds, options: MaskOptions = {}): Uint8ClampedArray {
   const mask = makeMask(width, height);
   const { cx, cy, rx, ry } = bounds;
   if (rx <= 0 || ry <= 0) return mask;
+
+  if (options.antiAlias) {
+    for (let y = Math.max(0, Math.floor(cy - ry)); y < Math.min(height, cy + ry); y++) {
+      for (let x = Math.max(0, Math.floor(cx - rx)); x < Math.min(width, cx + rx); x++) {
+        let hits = 0;
+        for (let sy = 0.125; sy < 1; sy += 0.25)
+          for (let sx = 0.125; sx < 1; sx += 0.25)
+            if (((x + sx - cx) / rx) ** 2 + ((y + sy - cy) / ry) ** 2 <= 1) hits++;
+        mask[y * width + x] = hits * 255 / 16;
+      }
+    }
+    return finish(mask, width, height, options);
+  }
 
   const left = clamp(Math.ceil(cx - rx), 0, width);
   const top = clamp(Math.ceil(cy - ry), 0, height);
@@ -72,7 +93,7 @@ export function ellipseMask(width: number, height: number, bounds: EllipseMaskBo
     }
   }
 
-  return mask;
+  return finish(mask, width, height, options);
 }
 
 function pointInPolygon(x: number, y: number, points: Point[]): boolean {
@@ -104,9 +125,21 @@ function pointOnSegment(x: number, y: number, a: Point, b: Point): boolean {
   return x >= minX && x <= maxX && y >= minY && y <= maxY;
 }
 
-export function polygonMask(width: number, height: number, points: Point[]): Uint8ClampedArray {
+export function polygonMask(width: number, height: number, points: Point[], options: MaskOptions = {}): Uint8ClampedArray {
   const mask = makeMask(width, height);
   if (points.length < 3) return mask;
+
+  if (options.antiAlias) {
+    // The scan converter samples integer x and half-integer y.
+    for (const dx of [0.25, 0.75]) {
+      for (const dy of [-0.25, 0.25]) {
+        const shifted = points.map(({ x, y }) => ({ x: x - dx, y: y - dy }));
+        const sample = lassoSelection(width, height, shifted);
+        for (let i = 0; i < mask.length; i++) if (sample.mask[i]) mask[i] += 64;
+      }
+    }
+    return finish(mask, width, height, options);
+  }
 
   let minX = Infinity;
   let minY = Infinity;
@@ -135,5 +168,13 @@ export function polygonMask(width: number, height: number, points: Point[]): Uin
     }
   }
 
-  return mask;
+  return finish(mask, width, height, options);
+}
+
+export function singleRowMask(width: number, height: number, y: number) {
+  return rectMask(width, height, { x: 0, y: Math.floor(y), rw: width, rh: 1 });
+}
+
+export function singleColMask(width: number, height: number, x: number) {
+  return rectMask(width, height, { x: Math.floor(x), y: 0, rw: 1, rh: height });
 }

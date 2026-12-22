@@ -1,7 +1,7 @@
 /**
  * ストロークアウトライン化(US-4502)
  *
- * 折れ線(open polyline)を太さ width で囲み、塗り可能な閉ポリゴン(外周リング)に変換する。
+ * 折れ線または閉路を太さ width で囲み、塗り可能な閉ポリゴン(外周リング)に変換する。
  * ベクター線を「面」に変換して塗りつぶし対象にしたり、SVG path の輪郭として書き出すための純粋関数群。
  *
  * 【設計判断】
@@ -10,22 +10,22 @@
  * - 既存 path.ts の Point 型(={x;y})のみに依存し、兄弟ファイルは import しない。
  *
  * 【リング向き規約(重要)】
- * 返すリングは「進行方向に対して左側(法線 +n 側)を順方向にたどり、終端の cap を経由して
- * 右側(法線 -n 側)を逆順にたどって始端へ戻る」単一の閉リングである。
- * 画面座標(y 下向き=スクリーン座標系)では、この巡回は時計回り(CW)になる。
- *   - 法線 n は進行方向ベクトル d=(dx,dy) を +90度(画面上での右回り)回した (dy, -dx) を正規化したもの…
- *     ではなく、本実装では「左法線」を n=(-dy, dx)/|d| と定義し、+width/2 側を左、-width/2 側を右とする。
- *   - 左側(+n)を始端→終端に進み、終端 cap、右側(-n)を終端→始端に戻り、始端 cap で閉じる。
+ * 法線 n=(-dy, dx)/|d| の +n 側を順方向、-n 側を逆方向にたどる。
+ * 開いた線では両端の cap でつなぐ。閉路では各側を join で閉じ、
+ * 両側を同じ線分で往復して、中央が塗られない単一のリングにする。
  * リングは閉じている(最初の点と最後の点は同一座標にならないよう、重複は付加しない)。
  * 呼び出し側は rasterizeFill / SVG polygon にそのまま渡せる頂点列として扱える。
  */
 
-export type LineCap = 'butt' | 'round' | 'square';
-export type LineJoin = 'miter' | 'round' | 'bevel';
+import type { VectorLineCap, VectorLineJoin } from '../types';
+export type LineCap = VectorLineCap;
+export type LineJoin = VectorLineJoin;
 
 export interface StrokeOutlineOptions {
   /** ストロークの太さ(直径)。半径は width/2。 */
   width: number;
+  /** 始点と終点を接続し、両側の輪郭をそれぞれ閉じる。 */
+  closed?: boolean;
   /** 端点の形状。既定 'butt'。 */
   cap?: LineCap;
   /** 角の接続形状。既定 'miter'。 */
@@ -37,6 +37,7 @@ export interface StrokeOutlineOptions {
 }
 
 interface Pt {
+  p?: number; // 筆圧による半径倍率
   x: number;
   y: number;
 }
@@ -48,13 +49,9 @@ function dedupe(points: Pt[]): Pt[] {
   for (const p of points) {
     const last = out[out.length - 1];
     if (last && Math.abs(last.x - p.x) < EPS && Math.abs(last.y - p.y) < EPS) continue;
-    out.push({ x: p.x, y: p.y });
+    out.push(p);
   }
   return out;
-}
-
-function length(dx: number, dy: number): number {
-  return Math.sqrt(dx * dx + dy * dy);
 }
 
 /**
@@ -64,36 +61,14 @@ function length(dx: number, dy: number): number {
 function leftNormal(ax: number, ay: number, bx: number, by: number): Pt {
   const dx = bx - ax;
   const dy = by - ay;
-  const len = length(dx, dy);
+  const len = Math.hypot(dx, dy);
   if (len < EPS) return { x: 0, y: 0 };
   return { x: -dy / len, y: dx / len };
 }
 
-/**
- * 中心 c のまわりに、from 角から to 角まで CW 方向(角度減少方向)に円弧点を生成する。
- * 始端 from・終端 to は含めない(呼び出し側が別途追加する前提)。
- * arcSteps は半周(π)あたりの分割数の目安として用い、実際の角度差に比例した分割数にする。
- */
-function arcPointsCW(c: Pt, radius: number, fromAng: number, toAng: number, arcSteps: number): Pt[] {
-  // CW(角度減少)で from→to へ。差を [0, 2π) に正規化(減少量)。
-  let delta = fromAng - toAng;
-  while (delta < 0) delta += Math.PI * 2;
-  while (delta >= Math.PI * 2) delta -= Math.PI * 2;
-  if (delta < EPS) return [];
-
-  const stepsPerPi = Math.max(1, Math.floor(arcSteps));
-  const count = Math.max(1, Math.ceil((delta / Math.PI) * stepsPerPi));
-  const out: Pt[] = [];
-  for (let i = 1; i < count; i++) {
-    const ang = fromAng - (delta * i) / count;
-    out.push({ x: c.x + Math.cos(ang) * radius, y: c.y + Math.sin(ang) * radius });
-  }
-  return out;
-}
-
 /** 中心 c の半径 radius の完全な円(CW)を arcSteps*2 分割で生成。 */
 function circleCW(c: Pt, radius: number, arcSteps: number): Pt[] {
-  const count = Math.max(3, Math.floor(arcSteps) * 2);
+  const count = Math.max(3, arcSteps * 2);
   const out: Pt[] = [];
   // y 下向き座標で CW にするため角度を減少方向に回す。
   for (let i = 0; i < count; i++) {
@@ -123,47 +98,8 @@ function dotOutline(c: Pt, radius: number, cap: LineCap, arcSteps: number): Pt[]
   return squareCW(c, radius);
 }
 
-/**
- * 端点 cap の点列を生成して push する。
- * @param tip  端点中心
- * @param leftPt  端点における左側(+n)輪郭点
- * @param rightPt 端点における右側(-n)輪郭点
- * @param dir  端点から外側へ向かう単位方向(進行方向 or その逆)
- * @param normal 単位左法線
- *
- * butt: 何も足さない(leftPt→rightPt を直線で結ぶ)。
- * square: leftPt と rightPt を dir 方向に radius だけ押し出した2点を挟む。
- * round: leftPt から rightPt へ外側へ膨らむ半円(CW)。
- */
-function appendCap(
-  ring: Pt[],
-  tip: Pt,
-  leftPt: Pt,
-  rightPt: Pt,
-  dir: Pt,
-  normal: Pt,
-  radius: number,
-  cap: LineCap,
-  arcSteps: number,
-): void {
-  if (cap === 'square') {
-    ring.push({ x: leftPt.x + dir.x * radius, y: leftPt.y + dir.y * radius });
-    ring.push({ x: rightPt.x + dir.x * radius, y: rightPt.y + dir.y * radius });
-    return;
-  }
-  if (cap === 'round') {
-    // leftPt(角度 = atan2(normal)) から rightPt(角度 = atan2(-normal)) へ
-    // 外側(dir 方向)を通る半円。CW で結ぶ。
-    const fromAng = Math.atan2(normal.y, normal.x);
-    const toAng = Math.atan2(-normal.y, -normal.x);
-    // dir 方向を通る半円になるよう CW/CCW を選ぶ。
-    // 左輪郭→外側→右輪郭 が CW になるのは leftNormal の定義より、
-    // 始端 cap(dir=逆向き)と終端 cap(dir=順向き)で巡回向きが揃う。
-    const pts = arcPointsCW(tip, radius, fromAng, toAng, arcSteps);
-    for (const p of pts) ring.push(p);
-    return;
-  }
-  // butt: 追加なし。
+function offset(vertex: Pt, normal: Pt, distance: number): Pt {
+  return { x: vertex.x + normal.x * distance, y: vertex.y + normal.y * distance };
 }
 
 /**
@@ -172,10 +108,10 @@ function appendCap(
  * 規約: 返り値は単一の閉リング(頂点配列)。画面座標(y 下向き)で時計回り(CW)。
  * 最初/最後の頂点は重複させない(閉路は暗黙)。
  *
- * @param points 折れ線(open)の頂点列
- * @param opts   width/cap/join/miterLimit/arcSteps
+ * @param points 折れ線の頂点列
+ * @param opts   width/closed/cap/join/miterLimit/arcSteps
  */
-export function strokeToOutline(points: { x: number; y: number }[], opts: StrokeOutlineOptions): { x: number; y: number }[] {
+export function strokeToOutline(points: Pt[], opts: StrokeOutlineOptions): { x: number; y: number }[] {
   const radius = opts.width / 2;
   const cap: LineCap = opts.cap ?? 'butt';
   const join: LineJoin = opts.join ?? 'miter';
@@ -184,9 +120,12 @@ export function strokeToOutline(points: { x: number; y: number }[], opts: Stroke
 
   if (radius <= 0) return [];
 
-  const pts = dedupe(points.map((p) => ({ x: p.x, y: p.y })));
+  const pts = opts.closed ? dedupeRing(points) : dedupe(points);
+  const at = (i: number) => radius * (pts[i].p ?? 1);
   if (pts.length === 0) return [];
   if (pts.length === 1) return dotOutline(pts[0], radius, cap, arcSteps);
+
+  if (opts.closed) pts.push(pts[0]);
 
   // 各セグメントの単位左法線を事前計算。
   const segCount = pts.length - 1;
@@ -195,56 +134,36 @@ export function strokeToOutline(points: { x: number; y: number }[], opts: Stroke
     normals.push(leftNormal(pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y));
   }
 
-  // ---- 左側(+n)を始端→終端へたどる ----
   const ring: Pt[] = [];
-
-  // 始端 cap: 始端では進行方向の逆向き(始端から外側)に押し出す。
-  const startDir: Pt = {
-    x: pts[0].x - pts[1].x,
-    y: pts[0].y - pts[1].y,
-  };
-  const startLen = length(startDir.x, startDir.y);
-  const startDirUnit: Pt = startLen < EPS ? { x: 0, y: 0 } : { x: startDir.x / startLen, y: startDir.y / startLen };
-  const n0 = normals[0];
-
-  // 始端左点 / 始端右点。
-  const startLeft: Pt = { x: pts[0].x + n0.x * radius, y: pts[0].y + n0.y * radius };
-  const startRight: Pt = { x: pts[0].x - n0.x * radius, y: pts[0].y - n0.y * radius };
-
-  // 始端 cap は「右→左」の向きで巡回に入る前に置く。
-  // リング構築順序: [始端cap] 左側(始端→終端) [終端cap] 右側(終端→始端)。
-  // 始端 cap は右輪郭の最後(右側終わり=始端右)から左側の最初(始端左)へつなぐ位置に来る。
-  // ここでは先に左側を積み、最後に始端 cap を積む構成にする。
-
-  // 左側オフセット点(各頂点で join 処理)。
-  ring.push(startLeft);
-  for (let i = 1; i < segCount; i++) {
-    appendJoin(ring, pts[i], normals[i - 1], normals[i], radius, join, miterLimit, arcSteps, false);
+  // 左側は順方向、右側は逆方向。閉路は両輪郭の始点間を往復して穴を保つ。
+  for (const sign of [1, -1]) {
+    const reverse = sign < 0;
+    const first = ring.length;
+    const start = reverse ? segCount : 0;
+    const end = reverse ? 0 : segCount;
+    const normal = (i: number) => normals[reverse ? i - 1 : i];
+    let prev = normal(end - sign);
+    for (let i = start; i !== end; i += sign) {
+      const next = normal(i);
+      if (i === start && !opts.closed) ring.push(offset(pts[i], next, sign * at(i)));
+      else appendJoin(ring, pts[i], prev, next, at(i), join, miterLimit, arcSteps, sign);
+      prev = next;
+    }
+    if (opts.closed) {
+      ring.push(ring[first]);
+    } else {
+      const tip = pts[end], r = at(end);
+      const left = offset(tip, prev, sign * r);
+      ring.push(left);
+      if (cap === 'square') {
+        const dir = { x: prev.y, y: -prev.x };
+        ring.push(offset(left, dir, sign * r), offset(offset(tip, prev, -sign * r), dir, sign * r));
+      } else if (cap === 'round') {
+        const angle = Math.atan2(sign * prev.y, sign * prev.x);
+        for (const p of arcShort(tip, r, angle, undefined, arcSteps)) ring.push(p);
+      }
+    }
   }
-  // 終端左点。
-  const nLast = normals[segCount - 1];
-  const endLeft: Pt = { x: pts[segCount].x + nLast.x * radius, y: pts[segCount].y + nLast.y * radius };
-  const endRight: Pt = { x: pts[segCount].x - nLast.x * radius, y: pts[segCount].y - nLast.y * radius };
-  ring.push(endLeft);
-
-  // 終端 cap: 終端では進行方向(終端から外側)に押し出す。
-  const endDir: Pt = {
-    x: pts[segCount].x - pts[segCount - 1].x,
-    y: pts[segCount].y - pts[segCount - 1].y,
-  };
-  const endLen = length(endDir.x, endDir.y);
-  const endDirUnit: Pt = endLen < EPS ? { x: 0, y: 0 } : { x: endDir.x / endLen, y: endDir.y / endLen };
-  appendCap(ring, pts[segCount], endLeft, endRight, endDirUnit, nLast, radius, cap, arcSteps);
-
-  // ---- 右側(-n)を終端→始端へ逆順にたどる ----
-  ring.push(endRight);
-  for (let i = segCount - 1; i >= 1; i--) {
-    appendJoin(ring, pts[i], normals[i], normals[i - 1], radius, join, miterLimit, arcSteps, true);
-  }
-  ring.push(startRight);
-
-  // 始端 cap。
-  appendCap(ring, pts[0], startRight, startLeft, startDirUnit, { x: -n0.x, y: -n0.y }, radius, cap, arcSteps);
 
   return dedupeRing(ring);
 }
@@ -254,9 +173,9 @@ export function strokeToOutline(points: { x: number; y: number }[], opts: Stroke
  * @param vertex  角の頂点
  * @param nPrev   入ってくるセグメントの単位左法線
  * @param nNext   出ていくセグメントの単位左法線
- * @param rightSide false=左側(+n)を進む / true=右側(-n)を進む(逆順走査)
+ * @param sign 左側は +1、逆順にたどる右側は -1
  *
- * 凸側(外側)では miter/round/bevel の差が出る。凹側(内側)では単純に2点を結ぶ。
+ * miter が許容比率を超えた場合は bevel に切り替える。
  */
 function appendJoin(
   ring: Pt[],
@@ -267,11 +186,10 @@ function appendJoin(
   join: LineJoin,
   miterLimit: number,
   arcSteps: number,
-  rightSide: boolean,
+  sign: number,
 ): void {
-  const sign = rightSide ? -1 : 1;
-  const pPrev: Pt = { x: vertex.x + sign * nPrev.x * radius, y: vertex.y + sign * nPrev.y * radius };
-  const pNext: Pt = { x: vertex.x + sign * nNext.x * radius, y: vertex.y + sign * nNext.y * radius };
+  const pPrev = offset(vertex, nPrev, sign * radius);
+  const pNext = offset(vertex, nNext, sign * radius);
 
   // 2法線がほぼ同方向なら直線(join 不要)。
   const dot = nPrev.x * nNext.x + nPrev.y * nNext.y;
@@ -287,6 +205,7 @@ function appendJoin(
     // この側で外側に膨らむ向き(CW)を選ぶ。両方向のうち short arc を CW で結ぶ。
     const pts = arcShort(vertex, radius, fromAng, toAng, arcSteps);
     for (const p of pts) ring.push(p);
+    ring.push(pNext);
     return;
   }
 
@@ -294,7 +213,7 @@ function appendJoin(
     // miter 点 = 2オフセット線の交点。法線和方向に伸ばす。
     const mx = sign * (nPrev.x + nNext.x);
     const my = sign * (nPrev.y + nNext.y);
-    const mLen = length(mx, my);
+    const mLen = Math.hypot(mx, my);
     if (mLen > EPS) {
       // half-angle: cos(theta/2)= mLen/2(単位法線和の長さの半分)。
       const halfCos = mLen / 2;
@@ -308,9 +227,6 @@ function appendJoin(
       }
     }
     // miterLimit 超 → bevel フォールバック。
-    ring.push(pPrev);
-    ring.push(pNext);
-    return;
   }
 
   // bevel: 2オフセット点を直線で結ぶ。
@@ -322,14 +238,13 @@ function appendJoin(
  * 中心 c まわりで from→to を「短い方の弧」に沿って CW(画面座標)で結ぶ中間点。
  * 始端・終端は含めない。
  */
-function arcShort(c: Pt, radius: number, fromAng: number, toAng: number, arcSteps: number): Pt[] {
-  let delta = toAng - fromAng;
+function arcShort(c: Pt, radius: number, fromAng: number, toAng: number | undefined, arcSteps: number): Pt[] {
+  let delta = toAng === undefined ? -Math.PI : toAng - fromAng;
   while (delta > Math.PI) delta -= Math.PI * 2;
   while (delta < -Math.PI) delta += Math.PI * 2;
   if (Math.abs(delta) < EPS) return [];
 
-  const stepsPerPi = Math.max(1, Math.floor(arcSteps));
-  const count = Math.max(1, Math.ceil((Math.abs(delta) / Math.PI) * stepsPerPi));
+  const count = Math.max(1, Math.ceil((Math.abs(delta) / Math.PI) * arcSteps));
   const out: Pt[] = [];
   for (let i = 1; i < count; i++) {
     const ang = fromAng + (delta * i) / count;

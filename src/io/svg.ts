@@ -1,5 +1,6 @@
 import type { PaintDocument, RGBA } from '../types';
 import type { ShapeData } from '../vector/shape';
+import { pressureOutline } from '../vector/vector-layer';
 import type { VectorLayerData, VectorStroke } from '../vector/vector-layer';
 import type { PathPoint, VectorPath } from '../vector/path';
 
@@ -39,13 +40,23 @@ function colorToSvg(color: RGBA | null | undefined): string | null {
   return `rgba(${clampByte(color.r)},${clampByte(color.g)},${clampByte(color.b)},${(clampByte(color.a) / 255).toFixed(2)})`;
 }
 
-function strokeAttributes(stroke: VectorStroke | null | undefined): string[] {
+function paintAttributes(
+  fill: RGBA | null | undefined,
+  stroke: VectorStroke | null | undefined,
+  fallback?: 'round',
+): string[] {
+  const attrs = [`fill="${colorToSvg(fill) ?? 'none'}"`];
   const color = colorToSvg(stroke?.color);
   if (!stroke || !color || !isFiniteNumber(stroke.width) || stroke.width <= 0) {
-    return ['stroke="none"'];
+    attrs.push('stroke="none"');
+    return attrs;
   }
 
-  const attrs = [`stroke="${color}"`, `stroke-width="${formatNumber(stroke.width)}"`];
+  attrs.push(`stroke="${color}"`, `stroke-width="${formatNumber(stroke.width)}"`);
+  const cap = stroke.lineCap ?? fallback;
+  const join = stroke.lineJoin ?? fallback;
+  if (cap && ['butt', 'round', 'square'].includes(cap)) attrs.push(`stroke-linecap="${cap}"`);
+  if (join && ['miter', 'round', 'bevel'].includes(join)) attrs.push(`stroke-linejoin="${join}"`);
   const dash = stroke.dashArray ?? stroke.dash;
   if (dash && dash.length > 0 && dash.every((value) => isFiniteNumber(value) && value >= 0)) {
     attrs.push(`stroke-dasharray="${dash.map(formatNumber).join(' ')}"`);
@@ -55,13 +66,6 @@ function strokeAttributes(stroke: VectorStroke | null | undefined): string[] {
   }
 
   return attrs;
-}
-
-function paintAttributes(
-  fill: RGBA | null | undefined,
-  stroke: VectorStroke | null | undefined,
-): string[] {
-  return [`fill="${colorToSvg(fill) ?? 'none'}"`, ...strokeAttributes(stroke)];
 }
 
 function shapeIsValid(shape: ShapeData): boolean {
@@ -91,28 +95,16 @@ function regularSides(shape: ShapeData, fallback: number): number {
 function polygonPoints(shape: ShapeData, sides: number): string {
   const cx = shape.x + shape.width / 2;
   const cy = shape.y + shape.height / 2;
-  const radius = Math.min(shape.width, shape.height) / 2;
-  const points: string[] = [];
-
-  for (let i = 0; i < sides; i++) {
-    const angle = -Math.PI / 2 + (i * Math.PI * 2) / sides;
-    points.push(`${formatNumber(cx + Math.cos(angle) * radius)},${formatNumber(cy + Math.sin(angle) * radius)}`);
-  }
-
-  return points.join(' ');
-}
-
-function starPoints(shape: ShapeData, sides: number): string {
-  const cx = shape.x + shape.width / 2;
-  const cy = shape.y + shape.height / 2;
   const outerRadius = Math.min(shape.width, shape.height) / 2;
   const innerRatio = isFiniteNumber(shape.innerRatio) ? Math.max(0, Math.min(1, shape.innerRatio)) : 0.5;
   const innerRadius = outerRadius * innerRatio;
   const points: string[] = [];
 
-  for (let i = 0; i < sides * 2; i++) {
-    const radius = i % 2 === 0 ? outerRadius : innerRadius;
-    const angle = -Math.PI / 2 + (i * Math.PI) / sides;
+  const star = shape.shape === 'star';
+  const count = star ? 2 * sides : sides;
+  for (let i = 0; i < count; i++) {
+    const radius = star && i % 2 ? innerRadius : outerRadius;
+    const angle = -Math.PI / 2 + (i * Math.PI * 2) / count;
     points.push(`${formatNumber(cx + Math.cos(angle) * radius)},${formatNumber(cy + Math.sin(angle) * radius)}`);
   }
 
@@ -145,12 +137,8 @@ export function shapeToSvg(shape: ShapeData): string {
       return `<ellipse cx="${formatNumber(shape.x + shape.width / 2)}" cy="${formatNumber(shape.y + shape.height / 2)}" rx="${formatNumber(shape.width / 2)}" ry="${formatNumber(shape.height / 2)}" ${paint} />`;
     }
 
-    if (shape.shape === 'polygon') {
-      return `<polygon points="${polygonPoints(shape, regularSides(shape, 3))}" ${paint} />`;
-    }
-
-    if (shape.shape === 'star') {
-      return `<polygon points="${starPoints(shape, regularSides(shape, 5))}" ${paint} />`;
+    if (shape.shape === 'polygon' || shape.shape === 'star') {
+      return `<polygon points="${polygonPoints(shape, regularSides(shape, shape.shape === 'star' ? 5 : 3))}" ${paint} />`;
     }
 
     return `<line x1="${formatNumber(shape.x)}" y1="${formatNumber(shape.y)}" x2="${formatNumber(shape.x + shape.width)}" y2="${formatNumber(shape.y + shape.height)}" ${paint} />`;
@@ -219,8 +207,14 @@ export function vectorLayerToSvg(data: VectorLayerData): string {
         if (!isRecord(subpath)) return '';
         const d = pathToSvgD(subpath.path);
         if (!d) return '';
-        const attrs = [`d="${d}"`, ...paintAttributes(subpath.fill, subpath.stroke)];
-        return `<path ${attrs.join(' ')} />`;
+        const stroke = subpath.stroke;
+        const outline = stroke && pressureOutline?.(subpath.path, stroke);
+        const attrs = paintAttributes(subpath.fill, stroke, 'round');
+        if (outline && stroke) {
+          const fill = subpath.fill ? `<path d="${d}" ${attrs[0]} />` : '';
+          return fill + `<path d="${outline.map(pathToSvgD).join(' ')}" fill="${colorToSvg(stroke.color)}" ${attrs.slice(2).join(' ')} />`;
+        }
+        return `<path d="${d}" ${attrs.join(' ')} />`;
       })
       .filter((item) => item.length > 0)
       .join('');

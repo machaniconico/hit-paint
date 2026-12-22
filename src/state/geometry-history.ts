@@ -82,8 +82,12 @@ export function createGeometryHistory(
       ownerFrame: frameId,
       pageWide: true,
       forgetFrame: (frameId) => {
-        entry.outsideFrom.frames.delete(frameId);
-        entry.outsideTo.frames.delete(frameId);
+        const restores = [entry.outsideFrom.frames, entry.outsideTo.frames].map((frames) => {
+          const saved = frames.get(frameId);
+          frames.delete(frameId);
+          return () => { if (saved) frames.set(frameId, saved); };
+        });
+        return () => { for (const f of restores) f(); };
       },
       undo: () => prepare(true),
       redo: () => prepare(false),

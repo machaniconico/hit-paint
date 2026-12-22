@@ -34,7 +34,17 @@ export interface BoneNode {
 export interface MannequinScene {
   readonly version: 1;
   readonly id: string;
-  readonly proportionScale: { height: number; shoulderWidth: number; limbLength: number };
+  readonly proportionScale: {
+    height: number;
+    shoulderWidth: number;
+    limbLength: number;
+    /** 以下は体型反映済みシーンのみ。未指定は 1 とみなす。 */
+    hipWidth?: number;
+    headScale?: number;
+    torsoLength?: number;
+    torsoThickness?: number;
+    limbThickness?: number;
+  };
   readonly bones: readonly BoneNode[];
   readonly camera: {
     position: Vec3;
@@ -257,6 +267,178 @@ export function createDefaultMannequin(id = 'mannequin-1'): MannequinScene {
       orthographic: false,
     },
     lightDir: vec3Norm({ x: 0.5, y: 0.8, z: 0.6 }),
+  };
+}
+
+export type MannequinGender = 'male' | 'female' | 'child';
+
+export interface MannequinPhysique {
+  readonly gender: MannequinGender;
+  /** -1 (細身) .. +1 (ふくよか) */
+  readonly weight: number;
+  /** -1 (華奢) .. +1 (筋肉質) */
+  readonly muscle: number;
+  /** 0.6 .. 1.6 (頭身) */
+  readonly headScale: number;
+  /** 0.7 .. 1.5 (肩幅) */
+  readonly shoulderWidth: number;
+  /** 0.7 .. 1.5 (腰幅) */
+  readonly hipWidth: number;
+  /** 0.7 .. 1.4 (手足の長さ) */
+  readonly limbLength: number;
+}
+
+export const MANNEQUIN_GENDER_PRESETS: Record<MannequinGender, MannequinPhysique> = {
+  male: { gender: 'male', weight: 0, muscle: 0.25, headScale: 1.0, shoulderWidth: 1.12, hipWidth: 0.94, limbLength: 1.04 },
+  female: { gender: 'female', weight: -0.1, muscle: -0.25, headScale: 0.94, shoulderWidth: 0.88, hipWidth: 1.12, limbLength: 1.0 },
+  child: { gender: 'child', weight: 0.05, muscle: -0.5, headScale: 1.32, shoulderWidth: 0.82, hipWidth: 0.86, limbLength: 0.78 },
+};
+
+/** 壊れた値は男性プリセットの値へ、範囲外は端へ丸める。 */
+export function sanitizeMannequinPhysique(raw: unknown): MannequinPhysique {
+  const src = (raw && typeof raw === 'object' ? raw : {}) as Partial<Record<keyof MannequinPhysique, unknown>>;
+  const male = MANNEQUIN_GENDER_PRESETS.male;
+  const num = (value: unknown, fallback: number, min: number, max: number) =>
+    typeof value === 'number' && Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : fallback;
+  return {
+    gender: src.gender === 'female' || src.gender === 'child' ? src.gender : 'male',
+    weight: num(src.weight, male.weight, -1, 1),
+    muscle: num(src.muscle, male.muscle, -1, 1),
+    headScale: num(src.headScale, male.headScale, 0.6, 1.6),
+    shoulderWidth: num(src.shoulderWidth, male.shoulderWidth, 0.7, 1.5),
+    hipWidth: num(src.hipWidth, male.hipWidth, 0.7, 1.5),
+    limbLength: num(src.limbLength, male.limbLength, 0.7, 1.4),
+  };
+}
+
+const torsoThicknessOf = (p: MannequinPhysique) => 1 + 0.3 * p.weight + 0.08 * p.muscle;
+const limbThicknessOf = (p: MannequinPhysique) => 1 + 0.3 * p.weight + 0.25 * p.muscle;
+
+/**
+ * 体型を反映した新しいシーンを返す(入力は変更しない)。
+ * 適用済みの倍率を proportionScale に記録し差分だけ掛けるので、重ねて適用しても倍率は累積しない。
+ */
+export function applyPhysiqueToMannequin(scene: MannequinScene, physique: MannequinPhysique): MannequinScene {
+  const p = sanitizeMannequinPhysique(physique);
+  const prev = scene.proportionScale;
+  const torsoLength = p.gender === 'child' ? 0.78 : 1;
+  const prevHead = prev.headScale || 1;
+  const prevTorso = prev.torsoLength || 1;
+  const head = p.headScale / prevHead;
+  const shoulder = p.shoulderWidth / (prev.shoulderWidth || 1);
+  const hip = p.hipWidth / (prev.hipWidth || 1);
+  const limb = p.limbLength / (prev.limbLength || 1);
+  const torso = torsoLength / prevTorso;
+  // 脚が伸び縮みした分だけ骨盤を上下させ、足裏の高さを保つ。
+  const legLengthM = scene.bones.reduce((sum, b) => (b.id === 'thighL' || b.id === 'shinL' ? sum + b.lengthM : sum), 0);
+
+  const bones = scene.bones.map((b): BoneNode => {
+    let { x, y } = b.localPosition;
+    const { z } = b.localPosition;
+    let { lengthM } = b;
+    if (b.id === 'pelvis') {
+      y += (limb - 1) * legLengthM;
+      lengthM *= torso;
+    } else if (b.id === 'spine') {
+      y *= torso;
+      lengthM *= torso;
+    } else if (b.id === 'head') {
+      // 頭カプセルの下端(あご)を動かさず、大きい頭が肩へめり込まないようにする。
+      y = (y - 0.11 * (prevHead - 1)) * torso + 0.11 * (p.headScale - 1);
+      lengthM *= head;
+    } else if (b.id.startsWith('upperArm')) {
+      x *= shoulder;
+      y *= torso;
+      lengthM *= limb;
+    } else if (b.id.startsWith('thigh')) {
+      x *= hip;
+      lengthM *= limb;
+    } else if (b.id.startsWith('foreArm') || b.id.startsWith('shin')) {
+      y *= limb;
+      lengthM *= limb;
+    }
+    return { ...b, lengthM, localPosition: { x, y, z } };
+  });
+
+  return {
+    ...scene,
+    proportionScale: {
+      height: prev.height,
+      shoulderWidth: p.shoulderWidth,
+      limbLength: p.limbLength,
+      hipWidth: p.hipWidth,
+      headScale: p.headScale,
+      torsoLength,
+      torsoThickness: torsoThicknessOf(p),
+      limbThickness: limbThicknessOf(p),
+    },
+    bones,
+  };
+}
+
+/**
+ * 体型を反映したカプセル半径 (m)。骨 ID に加え、描画用の補助部位
+ * `chest`(胸) / `collarL`・`collarR`(鎖骨) / `hips`(腰まわり) も受け付ける。
+ */
+export function mannequinBoneRadius(boneId: string, physique: MannequinPhysique): number {
+  const p = sanitizeMannequinPhysique(physique);
+  const byGender = (male: number, female: number, child: number) =>
+    p.gender === 'female' ? female : p.gender === 'child' ? child : male;
+  const torso = torsoThicknessOf(p);
+  const limb = limbThicknessOf(p) * byGender(1, 0.94, 0.95);
+  switch (boneId) {
+    case 'head':
+      return 0.11 * p.headScale * (1 + 0.05 * p.weight);
+    case 'spine': // ウエスト
+      return 0.118 * torso * byGender(1, 0.82, 0.9);
+    case 'pelvis':
+      return 0.115 * torso * byGender(1, 0.98, 0.92) * (1 + 0.4 * (p.hipWidth - 1));
+    case 'chest':
+      return 0.14 * (1 + 0.22 * p.weight + 0.2 * p.muscle) * byGender(1.08, 0.92, 0.82) * (1 + 0.4 * (p.shoulderWidth - 1));
+    case 'hips':
+      return 0.085 * torso * byGender(0.96, 1.14, 0.95) * (1 + 0.3 * (p.hipWidth - 1));
+    case 'collarL':
+    case 'collarR':
+      return 0.052 * (1 + 0.2 * p.weight + 0.4 * p.muscle) * byGender(1.08, 0.9, 0.9);
+    case 'upperArmL':
+    case 'upperArmR':
+      return 0.054 * (limb + 0.1 * p.muscle);
+    case 'foreArmL':
+    case 'foreArmR':
+      return 0.043 * limb;
+    case 'thighL':
+    case 'thighR':
+      return 0.076 * limb * byGender(1, 1.1, 1);
+    case 'shinL':
+    case 'shinR':
+      return 0.054 * limb;
+    default:
+      return 0.055 * limb;
+  }
+}
+
+export interface MannequinPose {
+  readonly armLeftDeg: number;
+  readonly armRightDeg: number;
+  readonly headTiltDeg: number;
+  readonly camDistM: number;
+}
+
+/** 腕・頭の傾きとカメラ距離を反映する。3D プレビューと LT 変換で共有する。 */
+export function poseMannequin(scene: MannequinScene, pose: MannequinPose): MannequinScene {
+  const degByBone: Record<string, number> = {
+    upperArmL: pose.armLeftDeg,
+    upperArmR: -pose.armRightDeg,
+    head: pose.headTiltDeg,
+  };
+  return {
+    ...scene,
+    camera: { ...scene.camera, position: { ...scene.camera.position, z: pose.camDistM } },
+    bones: scene.bones.map((b) =>
+      b.id in degByBone
+        ? { ...b, rotation: quatFromAxisAngle({ x: 0, y: 0, z: 1 }, (degByBone[b.id] * Math.PI) / 180) }
+        : b,
+    ),
   };
 }
 

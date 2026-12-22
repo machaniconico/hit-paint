@@ -5,7 +5,9 @@
  * tolerance 以下の画素を 255、それ以外を 0 のマスクとして返す。
  */
 
-type MagicWandOptions = {
+export type MagicWandOptions = {
+  antiAlias?: boolean;
+  sampleSize?: 1 | 3 | 5;
   tolerance: number;
   contiguous: boolean;
 };
@@ -66,11 +68,27 @@ export function selectionMaskFromColor(
 
   const tolerance = clampTolerance(options.tolerance);
   const seedIndex = y * width + x;
-  const seedOffset = pixelOffset(seedIndex);
-  const sr = pixels[seedOffset];
-  const sg = pixels[seedOffset + 1];
-  const sb = pixels[seedOffset + 2];
-  const sa = pixels[seedOffset + 3];
+  const radius = ((options.sampleSize ?? 1) - 1) / 2;
+  const sums = [0, 0, 0, 0];
+  let count = 0;
+  for (let sy = Math.max(0, y-radius); sy <= Math.min(height-1, y+radius); sy++) {
+    for (let sx = Math.max(0, x-radius); sx <= Math.min(width-1, x+radius); sx++) {
+      for (let c = 0; c < 4; c++) sums[c] += pixels[4 * (sy * width + sx) + c];
+      count++;
+    }
+  }
+  const [sr, sg, sb, sa] = sums.map(sum => Math.round(sum / count));
+  const finish = () => {
+    if (!options.antiAlias) return mask;
+    const result = mask.slice();
+    for (let i = 0; i < total; i++) {
+      let value = mask[i] * 4;
+      value += mask[i % width ? i-1 : i] + mask[(i+1) % width ? i+1 : i];
+      value += (mask[i-width] ?? mask[i]) + (mask[i+width] ?? mask[i]);
+      result[i] = value / 8;
+    }
+    return result;
+  };
 
   if (!options.contiguous) {
     for (let i = 0; i < total; i++) {
@@ -78,7 +96,7 @@ export function selectionMaskFromColor(
         mask[i] = 255;
       }
     }
-    return mask;
+    return finish();
   }
 
   const visited = new Uint8Array(total);
@@ -101,5 +119,5 @@ export function selectionMaskFromColor(
     if (cy < height - 1) stack.push(current + width);
   }
 
-  return mask;
+  return finish();
 }

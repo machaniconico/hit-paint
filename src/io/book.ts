@@ -40,8 +40,15 @@ function validColor(value: unknown): boolean {
   return isRecord(value) && ['r', 'g', 'b', 'a'].every((channel) => finite(value[channel]));
 }
 
+export function validStrokeStyle(v: Record<string, unknown>): boolean {
+  return [undefined, 'round', 'butt', 'square'].includes(v.lineCap as string)
+    && [undefined, 'round', 'miter', 'bevel'].includes(v.lineJoin as string)
+    && [undefined, 'round', 'flat', 'calligraphy', 'chalk', 'ink'].includes(v.brushTip as string);
+}
+
 function validStroke(value: unknown): boolean {
   return isRecord(value) && validColor(value.color) && finite(value.width)
+    && validStrokeStyle(value)
     && (value.dashOffset === undefined || finite(value.dashOffset))
     && ['dash', 'dashArray'].every((key) => {
       const dash = value[key];

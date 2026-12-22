@@ -458,7 +458,7 @@ export class StoreStrokeEngine {
     // カラーダイナミクス: 設定があるときのみ打点色を決定論ジッタ(未設定なら未使用)。
     // seed=0 固定 + step=colorStep で applyColorDynamics 単体と完全一致する。
     const dabColor = this.brush.colorDynamics
-      ? resolveDabColor(this.commitColor ?? BLACK, this.brush.colorDynamics, 0, colorStep, {
+      ? applyColorDynamics(this.commitColor ?? BLACK, this.brush.colorDynamics, 0, colorStep, {
           pressure,
           bg: this.bgColor ?? undefined,
         })
@@ -485,8 +485,14 @@ export class StoreStrokeEngine {
         seed: 1,
         step: this.dabStep,
       });
-      const scatter = this.brush.tipScatter ?? 0;
-      const density = this.brush.tipScatterDensity ?? 1;
+      const rawScatter = this.brush.tipScatter;
+      const scatter = typeof rawScatter === 'number' && Number.isFinite(rawScatter)
+        ? Math.max(0, rawScatter)
+        : 0;
+      const rawDensity = this.brush.tipScatterDensity;
+      const density = typeof rawDensity === 'number' && Number.isFinite(rawDensity)
+        ? Math.max(1, Math.min(16, Math.round(rawDensity)))
+        : 1;
       // symmetry が有効な場合、各鏡映コピーへは回転角も鏡映変換して渡す(US-4004)。
       // mode='none' は単一点 {flip:false, rotate:0} なので実回転 = rotation のまま
       // 従来と完全一致する。
@@ -495,7 +501,7 @@ export class StoreStrokeEngine {
         : mirrorPointsWithMeta(dab.x, dab.y, this.symmetry);
       for (let replica = 0; replica < metaPoints.length; replica += 1) {
         const point = metaPoints[replica];
-        const wetColor = this.wetSource ? this.wetDabColor(colorStep, replica, point.x, point.y) : undefined;
+        const color = this.wetSource ? this.wetDabColor(colorStep, replica, point.x, point.y) : dabColor;
         // 鏡映コピー(flip)は tip 空間でも横方向反転(flipX)し、回転済みスタンプ
         // 全体の「真の鏡像」を作る(US-4104)。
         //
@@ -529,7 +535,7 @@ export class StoreStrokeEngine {
           seed: 1,
           step: this.dabStep,
           onBounds: this.reportBounds,
-          onContribution: wetColor ? (index, alpha) => this.accumulateDabColor(index, alpha, wetColor) : undefined,
+          onContribution: color ? (index, alpha) => this.accumulateDabColor(index, alpha, color) : undefined,
         });
       }
       return;
@@ -745,7 +751,7 @@ export class StoreStrokeEngine {
   }
 
   // Replay from the original step and direction for deterministic jitter.
-  private replayDabs(target: TiledCoverageBuffer, includeOut: boolean): void {
+  private replayDabs(target: TiledCoverageBuffer, includeOut: boolean, indices?: readonly number[]): void {
     const dabs = this.taperDabs;
     if (!dabs) return;
     const savedBuf = this.buf;
@@ -753,9 +759,11 @@ export class StoreStrokeEngine {
     const savedDir = this.lastDirAngle;
     try {
       this.buf = target;
-      this.dabStep = 0;
-      this.lastDirAngle = null;
-      for (const dab of dabs) {
+      const count = indices?.length ?? dabs.length;
+      for (let position = 0; position < count; position += 1) {
+        const index = indices?.[position] ?? position;
+        const dab = dabs[index];
+        this.dabStep = index;
         this.lastDirAngle = dab.direction;
         const factor = includeOut || this.liveInTaper
           ? this.taperFactorAt(dab.distance, this.strokeDistance, includeOut)
@@ -894,30 +902,7 @@ export class StoreStrokeEngine {
     if (included.length === 0 || included.length * 2 >= dabs.length) return false;
 
     const rebuilt = this.createTaperCandidate();
-    const savedBuf = this.buf;
-    const savedStep = this.dabStep;
-    const savedDir = this.lastDirAngle;
-    try {
-      this.buf = rebuilt;
-      this.dabStep = 0;
-      this.lastDirAngle = null;
-      for (const index of included) {
-        const dab = dabs[index];
-        // Match the original per-dab step/direction for deterministic dynamics.
-        this.dabStep = index;
-        this.lastDirAngle = dab.direction;
-        this.stamp(
-          dab.x,
-          dab.y,
-          dab.pressure,
-          this.taperFactorAt(dab.distance, this.strokeDistance, true),
-        );
-      }
-    } finally {
-      this.buf = savedBuf;
-      this.dabStep = savedStep;
-      this.lastDirAngle = savedDir;
-    }
+    this.replayDabs(rebuilt, true, included);
 
     // The subset is local, so meaningful ink must be proven by this rebuild.
     if (!rebuilt.hasInk) return false;

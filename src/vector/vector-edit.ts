@@ -24,10 +24,12 @@ export function adjustVectorWidth(
   radius: number,
   mode: VectorWidthMode,
   amount: number,
+  indices?: readonly number[],
 ): VectorLayerData {
   let changed = false;
-  const subpaths = data.subpaths.map((sp) => {
-    if (!sp.stroke || !subpathNearPoint(sp, cx, cy, radius)) return sp;
+  const selected = indices && new Set(indices);
+  const subpaths = data.subpaths.map((sp, i) => {
+    if (!sp.stroke || !(selected ? selected.has(i) : subpathNearPoint(sp, cx, cy, radius))) return sp;
     let nextWidth = sp.stroke.width;
     switch (mode) {
       case 'thicken':

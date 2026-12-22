@@ -39,6 +39,12 @@ export class TimelapseRecorder {
     this.frames.length = 0;
   }
 
+  /** 今のフレーム列を覚え、その状態へ戻す関数を返す(取り消された操作の記録を捨てる)。 */
+  snapshot(): () => void {
+    const kept = this.frames.slice();
+    return () => { this.frames.splice(0, this.frames.length, ...kept); };
+  }
+
   getFrames(): readonly TimelapseFrame[] {
     return this.frames;
   }

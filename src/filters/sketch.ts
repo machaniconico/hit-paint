@@ -15,7 +15,7 @@ export interface SketchOptions {
   mask?: Uint8ClampedArray | null;
 }
 
-function boxBlurChannel(source: Float32Array, width: number, height: number, radius: number): Float32Array {
+export function boxBlurChannel(source: Float32Array, width: number, height: number, radius: number): Float32Array {
   const span = radius * 2 + 1;
   const horizontal = new Float32Array(width * height);
   const blurred = new Float32Array(width * height);

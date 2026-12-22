@@ -90,23 +90,6 @@ function mapLayer(
   };
 }
 
-function mapSelection(
-  selection: Selection | null,
-  sourceWidth: number,
-  sourceHeight: number,
-  destWidth: number,
-  destHeight: number,
-  offsetX: number,
-  offsetY: number,
-): Selection | null {
-  if (!selection) return null;
-  return {
-    width: destWidth,
-    height: destHeight,
-    mask: copyMappedBuffer(selection.mask, sourceWidth, sourceHeight, destWidth, destHeight, 1, offsetX, offsetY),
-  };
-}
-
 function mappedDocument(
   doc: PaintDocument,
   destWidth: number,
@@ -114,6 +97,12 @@ function mappedDocument(
   offsetX: number,
   offsetY: number,
 ): PaintDocument {
+  const mapSelection = <T extends Selection>(selection: T): T => ({
+    ...selection,
+    width: destWidth,
+    height: destHeight,
+    mask: copyMappedBuffer(selection.mask, doc.width, doc.height, destWidth, destHeight, 1, offsetX, offsetY),
+  });
   return {
     ...doc,
     width: destWidth,
@@ -121,7 +110,8 @@ function mappedDocument(
     layers: doc.layers.map((layer) =>
       mapLayer(layer, doc.width, doc.height, destWidth, destHeight, offsetX, offsetY),
     ),
-    selection: mapSelection(doc.selection, doc.width, doc.height, destWidth, destHeight, offsetX, offsetY),
+    selection: doc.selection && mapSelection(doc.selection),
+    savedSelections: doc.savedSelections?.map(mapSelection),
   };
 }
 

@@ -95,14 +95,33 @@ export function createOwnedFrameEdits(
   }
 
   /** Initial application and history replay use the same ID-addressed patch. */
-  function insertLayer(get: GetAppState, set: SetAppState, label: string, layer: Layer, owner: FrameOwner): void {
+  function insertLayer(get: GetAppState, set: SetAppState, label: string, layer: Layer, owner: FrameOwner,
+    clipboard?: { cut?: { before: Uint8ClampedArray; after: Uint8ClampedArray } },
+  ): void {
     const { doc } = get();
+    const cut = clipboard?.cut;
     const previousActiveLayerId = doc.activeLayerId;
     const anchorIndex = previousActiveLayerId === null ? -1 : layerIndex(doc, previousActiveLayerId);
     const insertAt = anchorIndex >= 0 ? anchorIndex + 1 : doc.layers.length;
     let snapshot = cloneLayerSnapshot(layer);
 
     const apply = (undo: boolean) => prepareOwnedFrame(get, set, owner, (layers, currentDoc, active) => {
+      // Keep clipboard siblings in the same groups on insert, undo and redo.
+      if (clipboard && previousActiveLayerId) {
+        layers = layers.map(group => {
+          if (group.kind !== 'group' || !group.children?.includes(undo ? snapshot.id : previousActiveLayerId)) return group;
+          const children = group.children.filter(id => id !== snapshot.id);
+          if (!undo) children.splice(children.indexOf(previousActiveLayerId) + 1, 0, snapshot.id);
+          return { ...group, children };
+        });
+      }
+      // Cut-to-layer changes both buffers in a single frame publication.
+      if (cut && previousActiveLayerId !== null) {
+        const source = uniqueOwnerIndex(layers, previousActiveLayerId);
+        if (source < 0 || layers[source].pixels?.length !== cut.before.length) return HISTORY_CONFLICT;
+        layers = layers.slice();
+        layers[source] = { ...layers[source], pixels: (undo ? cut.before : cut.after).slice() };
+      }
       const index = uniqueOwnerIndex(layers, snapshot.id);
       if (index === -2) return HISTORY_CONFLICT;
       if (index >= 0) {

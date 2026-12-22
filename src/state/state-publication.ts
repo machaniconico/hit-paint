@@ -52,6 +52,7 @@ interface PublicationSidecars {
   inactiveTimelines: InactiveTimelines;
   maskViews: MaskViews;
   readonly history: PageHistory;
+  readonly draftHistory: { flags(): ReturnType<typeof historyFlags>; reset(): void };
   activeMaskStroke: MaskStroke | false | null;
   maskSource: MaskSource | undefined;
   incrementWorkspaceRevision: () => void;
@@ -161,9 +162,16 @@ export function setActiveDocument(
     }
     doc ??= state.doc;
 
+    if (next.lastSelection === undefined && (space || (next.pageSession ?? state.pageSession) !== state.pageSession)) {
+      next = { ...next, lastSelection: null };
+    }
     const stagedHistory = stage?.pageHistory;
     const pageHistory = stagedHistory ?? sidecars.history;
     const timeline = next.timeline ?? state.timeline;
+    if (state.quickMaskMode && (space || (next.pageSession ?? state.pageSession) !== state.pageSession
+      || focusedFrameId(timeline) !== focusedFrameId(state.timeline))) {
+      next = { ...next, quickMaskMode: false, quickMaskBuffer: null, isStroking: false };
+    }
     let source: MaskSource | undefined;
     if (mask) {
       const layer = findLayer(doc, mask.layerId);
@@ -184,7 +192,11 @@ export function setActiveDocument(
         mask = null;
       }
     }
-    if (next.timeline !== undefined || stagedHistory) next = { ...next, ...historyFlags(pageHistory, timeline) };
+    if (next.quickMaskMode ?? state.quickMaskMode) {
+      next = { ...next, ...sidecars.draftHistory.flags() };
+    } else if (state.quickMaskMode || next.timeline !== undefined || stagedHistory) {
+      next = { ...next, ...historyFlags(pageHistory, timeline) };
+    }
     // Complete the Zustand merge before changing any sidecars. The underlying
     // setter receives a full replacement, then assigns it and notifies.
     // Derive from the actual public states, including any rendered mask preview.
@@ -216,6 +228,7 @@ export function setActiveDocument(
       const owner = owners[key] ??= { key };
       maskViews.set(stamped.pending.mask, { mask: stamped.mask, width: stamped.width, height: stamped.height, owner });
     }
+    if (state.quickMaskMode && !assigned.quickMaskMode) sidecars.draftHistory.reset();
     if (stamped) sidecars.clearActiveStrokes();
     sidecars.activeMaskStroke = mask;
     sidecars.maskSource = source;

@@ -18,9 +18,12 @@ export class HistoryPublication {
 
 export interface Command {
   label: string;
+  /** Consecutive commands with this key share the first undo and latest redo. */
+  mergeKey?: string;
   ownerFrame?: string;
   pageWide?: boolean;
-  forgetFrame?: (frameId: string) => void;
+  /** 忘れた分を戻す関数を返せば、withRollback の例外時に戻される。 */
+  forgetFrame?: (frameId: string) => void | (() => void);
   undo: () => unknown;
   redo: () => unknown;
 }
@@ -39,6 +42,8 @@ export class History {
   private future: HistoryEntry[] = [];
   private clock = 0;
   private applying: true | HistoryPublication | undefined;
+  /** 設定中は forgetFrame が返した復元関数を積む(withRollback 用)。 */
+  static journal?: (() => void)[];
   constructor(private limit = 50) {}
 
   private get isApplying(): boolean {
@@ -51,6 +56,12 @@ export class History {
     const oldPast = publication ? this.past.slice() : this.past;
     const oldFuture = this.future;
     const oldClock = this.clock;
+    const tail = this.past[this.past.length - 1];
+    if (command.mergeKey && tail?.command.mergeKey === command.mergeKey &&
+        tail.command.ownerFrame === command.ownerFrame && tail.seq === this.clock) {
+      this.past.pop();
+      command = { ...command, undo: tail.command.undo };
+    }
     const seq = ++this.clock;
     this.past.push({ command, seq, appliedKey: seq });
     this.future = command.ownerFrame === undefined
@@ -190,7 +201,10 @@ export class History {
       });
     } finally {
       if (publication.wasPublished()) {
-        for (const { command } of this.past.concat(this.future)) command.forgetFrame?.(frameId);
+        for (const { command } of this.past.concat(this.future)) {
+          const restore = command.forgetFrame?.(frameId);
+          if (restore) History.journal?.push(restore);
+        }
       }
     }
   }

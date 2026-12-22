@@ -1,3 +1,5 @@
+import { selectionBounds } from '../../tools/selection-bounds';
+export { selectionBounds };
 import type { PathPoint, Selection, VectorPath } from '../../types';
 
 export interface StageOverlayPoint {
@@ -34,26 +36,6 @@ export interface StageOverlayScene {
   readonly selectionBounds: StageOverlayBounds | null;
   readonly penPathClosed: boolean;
   readonly handles: readonly StageOverlayHandle[];
-}
-
-export function selectionBounds(selection: Selection): { x: number; y: number; w: number; h: number } | null {
-  let minX = selection.width;
-  let minY = selection.height;
-  let maxX = -1;
-  let maxY = -1;
-
-  for (let y = 0; y < selection.height; y += 1) {
-    for (let x = 0; x < selection.width; x += 1) {
-      if (selection.mask[y * selection.width + x] === 0) continue;
-      if (x < minX) minX = x;
-      if (y < minY) minY = y;
-      if (x > maxX) maxX = x;
-      if (y > maxY) maxY = y;
-    }
-  }
-
-  if (maxX < 0 || maxY < 0) return null;
-  return { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 };
 }
 
 function finitePoint(x: unknown, y: unknown): StageOverlayPoint | null {
