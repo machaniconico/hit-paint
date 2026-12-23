@@ -75,6 +75,7 @@ export default function MeshWarpOverlay({ mode, close }: Props) {
   const drag = useRef<Drag>();
   const dialog = useRef<HTMLDialogElement>(null);
   const stage = useRef<HTMLDivElement>(null);
+  const hud = useRef<HTMLElement>(null);
   const preview = useRef<HTMLCanvasElement>(null);
   const bitmap = useRef<ImageData | null>(null);
   const finished = useRef(false);
@@ -89,6 +90,7 @@ export default function MeshWarpOverlay({ mode, close }: Props) {
       if (!canvas) return;
       const { left, top, width, height } = canvas.getBoundingClientRect();
       Object.assign(overlay.style, { left: left + 'px', top: top + 'px', width: width + 'px', height: height + 'px' });
+      if (hud.current && width > 0) hud.current.style.left = (left + width / 2) + 'px';
     }
     position();
     const observer = canvas && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(position) : null;
@@ -252,7 +254,7 @@ export default function MeshWarpOverlay({ mode, close }: Props) {
           }} />)}
       </div>
     </div>
-    <footer>
+    <footer ref={hud}>
       <strong>{title}</strong>
       {mode === 'mesh' && <label>分割 <select value={grid.cols} onChange={e => reset(Number(e.target.value))}>
         {[2, 3, 4].map(n => <option key={n} value={n}>{n}×{n}</option>)}
