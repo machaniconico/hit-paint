@@ -1,6 +1,6 @@
 import { selectionBounds } from '../state/selectors/overlay';
 import { useSelectionSession } from './use-selection-session';
-import { useEffect, useRef, useCallback, useReducer } from 'react';
+import { useEffect, useRef, useCallback, useReducer, useState } from 'react';
 import { useStore, getActiveStrokeForPreview } from '../state/store';
 import { compositeAuto } from '../core/gpu-compositor';
 import { featherSelection, lassoSelection, translateSelection, type SelectionCombineMode } from '../tools/selection-core';
@@ -33,7 +33,8 @@ export function Canvas() {
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
   const strokeOverlayRef = useRef<HTMLCanvasElement | null>(null);
   const overlayModRef = useRef<typeof import('./canvas-overlays') | null>(null);
-  const gpuPresenterRef = useRef<import('./canvas-overlays').ZeroReadbackViewportPresenter | null>(null);
+  const [presenter, setPresenter] = useState<import('./canvas-overlays').ZeroReadbackViewportPresenter | null>(null);
+  const mod = overlayModRef.current;
   const lastDirtyRectRef = useRef<{
     rev: number;
     rect: { x: number; y: number; width: number; height: number };
@@ -65,6 +66,7 @@ export function Canvas() {
   const gesture = useRef<Gesture | null>(null);
   const space = useDragSpace(() => gesture.current?.type === 'rect');
   const [gestureRev, forceDraw] = useReducer((n: number) => n + 1, 0);
+  const [gpuCtxRev, bumpGpuCtx] = useReducer((n: number) => n + 1, 0);
 
   const advanced = useSelectionSession(tool, forceDraw);
   const quickMask = useStore(s => s.quickMaskBuffer);
@@ -72,62 +74,63 @@ export function Canvas() {
 
   useEffect(() => {
     let alive = true;
+    let cleanup: (() => void) | undefined;
     void import('./canvas-overlays').then((mod) => {
       if (!alive) return;
-      gpuPresenterRef.current = mod.createBrowserZeroReadbackPresenter();
+      const gpu = mod.createBrowserZeroReadbackPresenter();
+      if (gpu) {
+        const unsubscribe = mod.watchPresenterContext(gpu.canvas, bumpGpuCtx);
+        cleanup = () => {
+          unsubscribe();
+          mod.unmountPresenter(gpu);
+        };
+      }
       overlayModRef.current = mod;
+      setPresenter(gpu);
       forceDraw();
-    }).catch(() => {}); // 読込失敗時は overlayModRef が null のまま = crosshair 維持
+    }).catch(() => {}); // Keep the fallback overlays if the chunk fails to load.
     return () => {
       alive = false;
-      gpuPresenterRef.current?.dispose();
-      gpuPresenterRef.current = null;
-      gpuReadyRef.current = false;
+      cleanup?.();
     };
   }, []);
 
   // Recomposite only when actual compositor inputs change (not on selection-only doc updates).
   useEffect(() => {
-    const presenter = gpuPresenterRef.current;
     const pending = lastDirtyRectRef.current;
     lastDirtyRectRef.current = null;
     const dirtyRect = pending?.rev === rev ? pending.rect : null;
-    if (presenter && presenter.setDocument(doc, doc.activeLayerId, dirtyRect)) {
-      gpuReadyRef.current = true;
-      return;
-    }
-    gpuReadyRef.current = false;
+    gpuReadyRef.current = presenter?.setDocument(doc, doc.activeLayerId, dirtyRect) ?? false;
+    if (gpuReadyRef.current) return;
     if (!offscreenRef.current) offscreenRef.current = document.createElement('canvas');
     const off = offscreenRef.current;
     off.width = doc.width;
     off.height = doc.height;
     const octx = off.getContext('2d')!;
     octx.putImageData(compositeAuto(doc), 0, 0);
-    // The display effect runs after recomposition on doc/rev changes.
-  }, [doc.id, doc.width, doc.height, doc.layers, doc.activeLayerId, rev]);
+    // The display effect runs after recomposition.
+  }, [doc.id, doc.width, doc.height, doc.layers, doc.activeLayerId, rev, presenter, gpuCtxRev]);
 
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
     const off = offscreenRef.current;
-    const presenter = gpuReadyRef.current ? gpuPresenterRef.current : null;
-    if (!canvas || (!off && !presenter)) return;
+    if (!canvas) return;
+    const ready = gpuReadyRef.current;
+    if (presenter) mod?.syncPresenterMount(presenter.canvas, canvas, doc, viewport, ready);
     const ctx = canvas.getContext('2d')!;
     ctx.save();
-    ctx.fillStyle = '#2b2b2b';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    if (ready) ctx.clearRect(0, 0, canvas.width, canvas.height);
+    else {
+      ctx.fillStyle = '#2b2b2b';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
     ctx.translate(viewport.panX, viewport.panY);
     ctx.rotate(viewport.rotation);
     ctx.scale(viewport.zoom, viewport.zoom);
     ctx.imageSmoothingEnabled = viewport.zoom < 1;
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, doc.width, doc.height);
-    if (presenter) {
-      ctx.save();
-      ctx.translate(0, doc.height);
-      ctx.scale(1, -1);
-      ctx.drawImage(presenter.canvas, 0, 0);
-      ctx.restore();
-    } else if (off) {
+    if (!ready && off) {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, doc.width, doc.height);
       ctx.drawImage(off, 0, 0);
     }
 
@@ -170,8 +173,10 @@ export function Canvas() {
         const tmp = strokeOverlayRef.current;
         if (tmp.width !== w) tmp.width = w;
         if (tmp.height !== h) tmp.height = h;
-        tmp.getContext('2d')!.putImageData(new ImageData(overlay, w, h), 0, 0);
-        ctx.globalCompositeOperation = erase ? 'destination-out' : 'source-over';
+        const preview = tmp.getContext('2d')!;
+        preview.putImageData(new ImageData(overlay, w, h), 0, 0);
+        if (erase && ready) mod?.tintEraserPreview(preview, canvas);
+        ctx.globalCompositeOperation = erase && !ready ? 'destination-out' : 'source-over';
         ctx.drawImage(tmp, x0, y0);
         ctx.globalCompositeOperation = 'source-over';
       }
@@ -181,12 +186,12 @@ export function Canvas() {
     const g = gesture.current;
     const session = advanced.session.current;
     if (quickMask) {
-      overlayModRef.current?.drawQuickMask(ctx, quickMask, doc.width, doc.height, useStore.getState().previewRev);
+      mod?.drawQuickMask(ctx, quickMask, doc.width, doc.height, useStore.getState().previewRev);
     } else if (showOverlay && doc.selection) {
       ctx.save();
       if (g?.type === 'boundary') ctx.translate(Math.round(g.lastX - g.startX), Math.round(g.lastY - g.startY));
-      if (overlayModRef.current) {
-        overlayModRef.current.drawMarchingAnts(ctx, doc.selection, viewport.zoom, antsPhaseRef.current);
+      if (mod) {
+        mod.drawMarchingAnts(ctx, doc.selection, viewport.zoom, antsPhaseRef.current);
       } else {
         const bounds = selectionBounds(doc.selection);
         ctx.strokeStyle = '#4a9eff';
@@ -197,7 +202,7 @@ export function Canvas() {
 
     session?.draw(ctx, viewport.zoom);
     if (session?.brush) {
-      overlayModRef.current?.drawMarchingAnts(ctx, { width: doc.width, height: doc.height, mask: session.brush.mask }, viewport.zoom);
+      mod?.drawMarchingAnts(ctx, { width: doc.width, height: doc.height, mask: session.brush.mask }, viewport.zoom);
     }
     // in-progress gesture preview
     if (g && (g.type === 'rect' || g.type === 'shape')) {
@@ -228,19 +233,19 @@ export function Canvas() {
     }
     activeRulerBridge?.drawOverlay?.(ctx, doc.width, doc.height, viewport.zoom);
 
-    if (hoverPtRef.current && overlayModRef.current) {
+    if (hoverPtRef.current && mod) {
       const b = useStore.getState().brush;
       if (tool === 'quick-select') {
-        overlayModRef.current.drawBrushCursor(ctx, hoverPtRef.current, useStore.getState().selectionOptions.quickSize, viewport.zoom, 'brush');
-      } else overlayModRef.current.drawBrushCursor(ctx, hoverPtRef.current, b.size, viewport.zoom, tool, b.tipAngle ?? 0);
+        mod.drawBrushCursor(ctx, hoverPtRef.current, useStore.getState().selectionOptions.quickSize, viewport.zoom, 'brush');
+      } else mod.drawBrushCursor(ctx, hoverPtRef.current, b.size, viewport.zoom, tool, b.tipAngle ?? 0);
     }
 
     ctx.restore();
-  }, [doc, viewport, tool, showOverlay, quickMask]);
+  }, [doc, viewport, tool, showOverlay, quickMask, mod, presenter]);
 
   // Live coverage updates bump previewRev only; redraw the overlay without
   // re-compositing the committed document (that effect depends on doc/rev).
-  useEffect(() => { draw(); }, [draw, isStroking, rev, previewRev, gestureRev]);
+  useEffect(() => { draw(); }, [draw, isStroking, rev, previewRev, gestureRev, gpuCtxRev]);
 
   useEffect(() => {
     const canvas = canvasRef.current;

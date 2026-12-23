@@ -2,7 +2,7 @@
  * Phase A: Lazy-loaded canvas overlays & Zero-Readback GPU presenter bridge.
  * Kept in a separate chunk so initial JS gzip stays <= 125 KB.
  */
-import type { Selection, ToolId } from '../types';
+import type { PaintDocument, Selection, ToolId, Viewport } from '../types';
 import {
   createZeroReadbackPresenter,
   type ZeroReadbackViewportPresenter,
@@ -369,7 +369,7 @@ export function createStageDragGuide(stage: HTMLElement, kind: 'gradient' | 'ell
 }
 
 /**
- * Lazily instantiate a Zero-Readback WebGL2 presenter on a dedicated offscreen canvas.
+ * Lazily instantiate a Zero-Readback WebGL2 presenter on a dedicated canvas.
  */
 export function createBrowserZeroReadbackPresenter(): ZeroReadbackViewportPresenter | null {
   if (typeof document === 'undefined') return null;
@@ -380,6 +380,62 @@ export function createBrowserZeroReadbackPresenter(): ZeroReadbackViewportPresen
   } catch {
     return null;
   }
+}
+
+export function watchPresenterContext(canvas: HTMLCanvasElement, onChange: () => void): () => void {
+  canvas.addEventListener('webglcontextlost', onChange);
+  canvas.addEventListener('webglcontextrestored', onChange);
+  return () => {
+    canvas.removeEventListener('webglcontextlost', onChange);
+    canvas.removeEventListener('webglcontextrestored', onChange);
+  };
+}
+
+export function syncPresenterMount(
+  gpu: HTMLCanvasElement,
+  overlay: HTMLCanvasElement,
+  doc: Pick<PaintDocument, 'width' | 'height'>,
+  viewport: Viewport,
+  ready: boolean,
+): void {
+  const area = overlay.parentElement;
+  if (!area) return;
+  if (!ready) {
+    area.style.removeProperty('--paint-stage-bg');
+    gpu.style.display = 'none';
+    return;
+  }
+
+  if (gpu.nextElementSibling !== overlay) {
+    gpu.className = 'paint-gpu-canvas';
+    gpu.style.setProperty('--paint-paper-bg', '#ffffff');
+    area.insertBefore(gpu, overlay);
+  }
+  const { panX, panY, rotation, zoom } = viewport;
+  const { style } = gpu;
+  if (!area.style.getPropertyValue('--paint-stage-bg')) area.style.setProperty('--paint-stage-bg', '#2b2b2b');
+  style.display = '';
+  style.width = `${doc.width}px`;
+  style.height = `${doc.height}px`;
+  style.imageRendering = zoom >= 1 ? 'pixelated' : 'auto';
+  // Flip the WebGL output in document coordinates before applying the viewport.
+  style.transform = `translate(${panX}px, ${panY}px) rotate(${rotation}rad) scale(${zoom}, ${zoom}) translate(0px, ${doc.height}px) scale(1, -1)`;
+}
+
+export function unmountPresenter(presenter: ZeroReadbackViewportPresenter): void {
+  const { canvas } = presenter;
+  canvas.parentElement?.style.removeProperty('--paint-stage-bg');
+  canvas.remove();
+  presenter.dispose();
+}
+
+export function tintEraserPreview(mask: CanvasRenderingContext2D, overlay: HTMLCanvasElement): void {
+  // The 2D fallback erases toward the stage color. Blend that color over the GPU canvas.
+  mask.save();
+  mask.globalCompositeOperation = 'source-in';
+  mask.fillStyle = getComputedStyle(overlay).getPropertyValue('--studio-bg').trim();
+  mask.fillRect(0, 0, mask.canvas.width, mask.canvas.height);
+  mask.restore();
 }
 
 const rubylith = new WeakMap<Uint8ClampedArray, { canvas: HTMLCanvasElement; image: ImageData; revision: number }>();

@@ -1,8 +1,14 @@
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { activeLayer, createDocument, createRasterLayer } from '../../src/core/document';
 import { pixelDiffCommand } from '../../src/core/history';
 import { createZeroReadbackPresenter } from '../../src/platform/browser/viewport-presenter';
 import { getActiveStroke, useStore } from '../../src/state/store';
+import { Canvas } from '../../src/ui/Canvas';
+import * as overlays from '../../src/ui/canvas-overlays';
+
+const { syncPresenterMount, unmountPresenter, watchPresenterContext } = overlays;
 
 afterEach(() => { vi.restoreAllMocks(); });
 
@@ -113,7 +119,7 @@ describe('Large stroke history', () => {
   });
 });
 
-function scene() {
+function mockWebGL() {
   const calls = {
     texImage2D: vi.fn(), texSubImage2D: vi.fn(), scissor: vi.fn(), drawArrays: vi.fn(),
     pixelStorei: vi.fn(), deleteTexture: vi.fn(),
@@ -123,6 +129,11 @@ function scene() {
   }, {
     get: (obj, key: string) => obj[key] ?? (/^[A-Z_0-9]+$/.test(key) ? key : () => ({})),
   });
+  return { gl, calls };
+}
+
+function scene() {
+  const { gl, calls } = mockWebGL();
   const presenter = createZeroReadbackPresenter({
     getContext: () => gl, addEventListener() {}, removeEventListener() {},
   } as unknown as HTMLCanvasElement)!;
@@ -207,5 +218,136 @@ describe('Cached WebGL2 chain', () => {
     expect(calls.drawArrays).toHaveBeenCalledTimes(5);
     expect(calls.texSubImage2D).not.toHaveBeenCalled();
     presenter.dispose();
+  });
+});
+
+describe('WebGL2 canvas mount', () => {
+  it('observes both context events until unsubscribed', () => {
+    const canvas = document.createElement('canvas');
+    const onChange = vi.fn();
+    const unsubscribe = watchPresenterContext(canvas, onChange);
+    canvas.dispatchEvent(new Event('webglcontextlost'));
+    expect(onChange).toHaveBeenCalledTimes(1);
+    canvas.dispatchEvent(new Event('webglcontextrestored'));
+    expect(onChange).toHaveBeenCalledTimes(2);
+
+    unsubscribe();
+    canvas.dispatchEvent(new Event('webglcontextlost'));
+    canvas.dispatchEvent(new Event('webglcontextrestored'));
+    expect(onChange).toHaveBeenCalledTimes(2);
+  });
+
+  it('layers the GPU canvas beneath the overlay and follows the viewport across fallback and recovery', () => {
+    const area = document.createElement('div');
+    area.className = 'canvas-area';
+    const overlay = document.createElement('canvas');
+    overlay.className = 'paint-canvas';
+    area.append(overlay);
+    const canvas = document.createElement('canvas');
+    const presenter = { canvas, dispose: vi.fn(), readbackCount: 0, setDocument: vi.fn(), updateActivePreview: vi.fn() };
+    const doc = { width: 3840, height: 2160 };
+    const view = { panX: 12.5, panY: -30, rotation: 0.25, zoom: 1 };
+
+    syncPresenterMount(canvas, overlay, doc, view, false);
+    expect(Array.from(area.children)).toEqual([overlay]);
+
+    syncPresenterMount(canvas, overlay, doc, view, true);
+    expect(Array.from(area.children)).toEqual([canvas, overlay]);
+    expect(area.style.getPropertyValue('--paint-stage-bg')).toBe('#2b2b2b');
+    expect(canvas.className).toBe('paint-gpu-canvas');
+    expect(canvas.style.display).toBe('');
+    expect(canvas.style.width).toBe('3840px');
+    expect(canvas.style.height).toBe('2160px');
+    expect(canvas.style.imageRendering).toBe('pixelated');
+    expect(canvas.style.transform).toBe(
+      'translate(12.5px, -30px) rotate(0.25rad) scale(1, 1) translate(0px, 2160px) scale(1, -1)',
+    );
+
+    syncPresenterMount(canvas, overlay, doc, view, false);
+    expect(canvas.parentElement).toBe(area);
+    expect(canvas.style.display).toBe('none');
+    expect(area.style.getPropertyValue('--paint-stage-bg')).toBe('');
+
+    syncPresenterMount(canvas, overlay, { width: 2048, height: 1024 }, { ...view, panX: 0, zoom: 0.5 }, true);
+    expect(Array.from(area.children)).toEqual([canvas, overlay]);
+    expect(canvas.style.display).toBe('');
+    expect(canvas.style.width).toBe('2048px');
+    expect(canvas.style.height).toBe('1024px');
+    expect(canvas.style.imageRendering).toBe('auto');
+    expect(canvas.style.transform).toBe(
+      'translate(0px, -30px) rotate(0.25rad) scale(0.5, 0.5) translate(0px, 1024px) scale(1, -1)',
+    );
+
+    unmountPresenter(presenter);
+    expect(Array.from(area.children)).toEqual([overlay]);
+    expect(area.style.getPropertyValue('--paint-stage-bg')).toBe('');
+    expect(presenter.dispose).toHaveBeenCalledOnce();
+  });
+
+  it('falls back and re-presents on context events without a document edit', async () => {
+    const context = {
+      putImageData: vi.fn(), drawImage: vi.fn(), clearRect: vi.fn(), fillRect: vi.fn(),
+      save: vi.fn(), restore: vi.fn(), translate: vi.fn(), rotate: vi.fn(), scale: vi.fn(),
+    };
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation((kind) => kind === '2d' ? context as unknown as CanvasRenderingContext2D : null);
+    const canvas = document.createElement('canvas');
+    const { gl, calls } = mockWebGL();
+    vi.spyOn(canvas, 'getContext').mockReturnValue(gl as unknown as WebGL2RenderingContext);
+    const presenter = createZeroReadbackPresenter(canvas)!;
+    const setDocument = vi.spyOn(presenter, 'setDocument');
+    vi.spyOn(overlays, 'createBrowserZeroReadbackPresenter').mockReturnValue(presenter);
+    const store = useStore.getState();
+    store.newDocument(32, 16, 'Initial');
+    const initial = useStore.getState().doc;
+    const host = document.createElement('div');
+    const root = createRoot(host);
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    try {
+      act(() => root.render(createElement(Canvas)));
+      expect(context.drawImage).toHaveBeenCalled();
+      context.drawImage.mockClear();
+      await act(() => vi.dynamicImportSettled());
+      expect(setDocument).toHaveBeenCalledWith(initial, initial.activeLayerId, null);
+      const area = host.querySelector<HTMLElement>('.canvas-area')!;
+      expect(area.firstElementChild).toBe(canvas);
+      expect(context.clearRect).toHaveBeenCalled();
+      expect(context.drawImage).not.toHaveBeenCalled();
+
+      context.putImageData.mockClear();
+      calls.drawArrays.mockClear();
+      const lost = new Event('webglcontextlost', { cancelable: true });
+      act(() => { canvas.dispatchEvent(lost); });
+      expect(lost.defaultPrevented).toBe(true);
+      expect(setDocument).toHaveBeenLastCalledWith(initial, initial.activeLayerId, null);
+      expect(setDocument).toHaveLastReturnedWith(false);
+      expect(canvas.style.display).toBe('none');
+      expect(area.style.getPropertyValue('--paint-stage-bg')).toBe('');
+      expect(calls.drawArrays).not.toHaveBeenCalled();
+      expect(context.putImageData).toHaveBeenCalled();
+      expect(context.drawImage).toHaveBeenCalledWith(expect.any(HTMLCanvasElement), 0, 0);
+      expect(context.drawImage.mock.calls[0][0]).not.toBe(canvas);
+
+      context.drawImage.mockClear();
+      context.putImageData.mockClear();
+      act(() => { canvas.dispatchEvent(new Event('webglcontextrestored')); });
+      expect(setDocument).toHaveBeenLastCalledWith(initial, initial.activeLayerId, null);
+      expect(setDocument).toHaveLastReturnedWith(true);
+      expect(canvas.style.display).toBe('');
+      expect(area.style.getPropertyValue('--paint-stage-bg')).toBe('#2b2b2b');
+      expect(calls.drawArrays).toHaveBeenCalled();
+      expect(context.putImageData).not.toHaveBeenCalled();
+      expect(context.drawImage).not.toHaveBeenCalled();
+
+      setDocument.mockReturnValueOnce(false);
+      act(() => store.newDocument(32, 16, 'Fallback'));
+      expect(canvas.style.display).toBe('none');
+      expect(context.drawImage).toHaveBeenCalled();
+      expect(context.drawImage.mock.calls[0][0]).not.toBe(canvas);
+    } finally {
+      act(() => root.unmount());
+      vi.unstubAllGlobals();
+    }
+    expect(canvas.parentElement).toBeNull();
   });
 });
