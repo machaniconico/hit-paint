@@ -1,0 +1,477 @@
+// @vitest-environment jsdom
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createDocument } from '../../src/core/document';
+import { decodePcm16Wav, encodePcm16Wav, synthesizeCueAudioTrack } from '../../src/io/audio-wav';
+import { downloadBlob, pickFile } from '../../src/io/files';
+import { readZip64 } from '../../src/io/hitbook';
+import { decodeTilePng } from '../../src/io/hitbook-codecs';
+import { exportAnimationVideo, exportSyncedMovieBundle } from '../../src/io/video';
+import { useStore } from '../../src/state/store';
+import { applyCameraPoseToRgba } from '../../src/ui/palettes/AnimExControls';
+import { ExStudioDock } from '../../src/ui/palettes/ExStudioDock';
+import { createWebCodecsAdapter, recordBrowserVideo } from '../../src/ui/palettes/anim-ex-browser-video';
+
+vi.mock('../../src/io/files', async (original) => ({
+  ...(await original<typeof import('../../src/io/files')>()),
+  downloadBlob: vi.fn(),
+  pickFile: vi.fn(),
+}));
+
+vi.mock('../../src/io/video', async (original) => {
+  const video = await original<typeof import('../../src/io/video')>();
+  return {
+    ...video,
+    exportAnimationVideo: vi.fn(video.exportAnimationVideo),
+    exportSyncedMovieBundle: vi.fn(video.exportSyncedMovieBundle),
+  };
+});
+
+vi.mock('../../src/ui/palettes/anim-ex-browser-video', () => ({
+  createWebCodecsAdapter: vi.fn(),
+  recordBrowserVideo: vi.fn(),
+}));
+
+describe('PCM16 WAV decoding', () => {
+  it('round-trips signed mono samples and averages stereo into one sample per frame', () => {
+    const samples = new Float32Array([-1, -0.75, 0, 0.25, 0.75, 1]);
+    const encoded = encodePcm16Wav(samples, 44100);
+    const decoded = decodePcm16Wav(encoded);
+    expect(decoded).toMatchObject({ sampleRate: 44100, channels: 1 });
+    decoded.samples.forEach((value, i) => expect(value).toBeCloseTo(samples[i], 4));
+    expect(encodePcm16Wav(decoded.samples, decoded.sampleRate)).toEqual(encoded);
+
+    const stereo = encodePcm16Wav(new Float32Array([1, -1, 1, 0, -1, -1, 1, 1]), 48000, 2);
+    expect(decodePcm16Wav(stereo)).toEqual({
+      samples: new Float32Array([0, 0.5, -1, 1]), sampleRate: 48000, channels: 2,
+    });
+  });
+
+  it('walks padded unknown chunks, permits data before fmt, and honors the view byte offset', () => {
+    const original = encodePcm16Wav(new Float32Array([1, -1]));
+    const backing = new Uint8Array(original.length + 15);
+    const wav = backing.subarray(5);
+    wav.set(original.subarray(0, 12));
+    wav.set([74, 85, 78, 75, 1, 0, 0, 0, 255, 0], 12); // JUNK + odd payload + pad
+    wav.set(original.subarray(36), 22);
+    wav.set(original.subarray(12, 36), 34);
+    new DataView(backing.buffer, wav.byteOffset).setUint32(4, wav.length - 8, true);
+    expect(decodePcm16Wav(wav).samples).toEqual(new Float32Array([1, -1]));
+  });
+
+  it.each([
+    [0, 0, /RIFF\/WAVE/],
+    [8, 0, /RIFF\/WAVE/],
+    [20, 3, /PCM WAV/],
+    [22, 3, /channels/],
+    [24, 0, /sample rate/],
+    [32, 4, /alignment/],
+    [34, 8, /16-bit/],
+    [40, 255, /Truncated WAVE chunk/],
+  ])('rejects an invalid header word at byte %i', (offset, value, message) => {
+    const wav = encodePcm16Wav(new Float32Array([1]));
+    new DataView(wav.buffer).setUint16(offset, value, true);
+    expect(() => decodePcm16Wav(wav)).toThrow(message);
+  });
+
+  it('rejects a truncated RIFF file and incomplete fmt or data chunks', () => {
+    const wav = encodePcm16Wav(new Float32Array([1]));
+    expect(() => decodePcm16Wav(wav.subarray(0, 10))).toThrow(/Truncated/);
+    expect(() => decodePcm16Wav(wav.subarray(0, -1))).toThrow(/truncated RIFF/);
+    wav[36] = 0;
+    expect(() => decodePcm16Wav(wav)).toThrow(/Missing WAVE fmt or data/);
+  });
+});
+
+describe('camera frame resampling', () => {
+  const identity = { x: 0, y: 0, zoom: 1, rotationDeg: 0 };
+  const src = new Uint8ClampedArray([1, 0, 0, 255, 2, 0, 0, 255, 3, 0, 0, 255, 4, 0, 0, 255]);
+  const reds = (rgba: Uint8ClampedArray) => Array.from(rgba).filter((_, i) => i % 4 === 0);
+
+  it('short-circuits identity and inverse-maps translation, rotation and zoom around the image center', () => {
+    expect(applyCameraPoseToRgba(src, 2, 2, identity)).toBe(src);
+    expect(applyCameraPoseToRgba(src, 2, 2, { ...identity, x: 1 })).toEqual(
+      new Uint8ClampedArray([2, 0, 0, 255, 0, 0, 0, 0, 4, 0, 0, 255, 0, 0, 0, 0]),
+    );
+    expect(reds(applyCameraPoseToRgba(src, 2, 2, { ...identity, rotationDeg: 90 }))).toEqual([2, 4, 1, 3]);
+    const strip = new Uint8ClampedArray([1, 0, 0, 255, 2, 0, 0, 255, 3, 0, 0, 255]);
+    expect(reds(applyCameraPoseToRgba(strip, 3, 1, { ...identity, zoom: 2 }))).toEqual([2, 2, 3]);
+    expect(reds(src)).toEqual([1, 2, 3, 4]);
+  });
+});
+
+const BROWSER_EXPORT = 'ブラウザ動画書出 (WebCodecs/録画)';
+const OFFSET = '開始オフセット (秒)';
+const TRIM_START = 'トリム開始 (秒)';
+const TRIM_END = 'トリム終了 (秒)';
+const testPcm = (length = 48000) => Float32Array.from({ length }, (_, i) => i < 4800 ? -1 : 0.5);
+
+describe('Animation EX dock', () => {
+  let container: HTMLDivElement;
+  let root: Root | undefined;
+  let pendingFrames: Map<number, FrameRequestCallback>;
+  let frameRequestId: number;
+  let now: number;
+
+  const button = (label: string) => {
+    const match = [...container.querySelectorAll('button')].find((item) => item.textContent === label);
+    if (!match) throw new Error(`Button missing: ${label}`);
+    return match;
+  };
+  const control = (label: string) => {
+    const match = container.querySelector<HTMLInputElement | HTMLSelectElement>(`input[aria-label="${label}"], select[aria-label="${label}"]`);
+    if (!match) throw new Error(`Control missing: ${label}`);
+    return match;
+  };
+  const status = () => container.querySelector('[role="status"]')?.textContent;
+  const readout = () => container.querySelector('[aria-label="カメラ補間姿勢"]')?.textContent;
+  const currentFrame = () => useStore.getState().timeline.currentIndex;
+  const click = async (label: string) => {
+    await act(async () => { button(label).click(); await vi.dynamicImportSettled(); });
+  };
+  const change = (label: string, value: string) => act(() => {
+    const element = control(label);
+    const prototype = element instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLSelectElement.prototype;
+    Object.getOwnPropertyDescriptor(prototype, 'value')!.set!.call(element, value);
+    element.dispatchEvent(new Event(element instanceof HTMLInputElement ? 'input' : 'change', { bubbles: true }));
+  });
+  const blur = (label: string) => act(() => { control(label).focus(); control(label).blur(); });
+  const mount = async () => {
+    root = createRoot(container);
+    await act(async () => { root!.render(createElement(ExStudioDock)); });
+    await click('アニメ');
+  };
+  const unmount = () => {
+    if (root) act(() => root?.unmount());
+    root = undefined;
+  };
+  const armAudio = (samples = testPcm(), name = 'guide.wav') => {
+    const buffer = new Uint8Array(encodePcm16Wav(samples)).buffer;
+    vi.mocked(pickFile).mockResolvedValueOnce({ name, buffer });
+  };
+  const tick = (milliseconds: number) => act(() => {
+    now = milliseconds;
+    const scheduled = [...pendingFrames.values()];
+    pendingFrames.clear();
+    scheduled.forEach((callback) => callback(now));
+  });
+  const addFrames = (count: number) => act(() => {
+    for (let i = 0; i < count; i += 1) useStore.getState().addAnimFrame();
+    useStore.getState().gotoAnimFrame(0);
+  });
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    localStorage.clear();
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    for (const feature of ['AudioContext', 'VideoEncoder', 'AudioEncoder', 'MediaRecorder', 'VideoFrame']) {
+      vi.stubGlobal(feature, undefined);
+    }
+    pendingFrames = new Map();
+    frameRequestId = 0;
+    now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+      pendingFrames.set(++frameRequestId, callback);
+      return frameRequestId;
+    });
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => pendingFrames.delete(id));
+    const doc = createDocument(2, 1, 'Animation');
+    doc.layers[0].pixels!.set([220, 20, 30, 255, 10, 40, 240, 255]);
+    useStore.getState().loadDocument(doc);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    await mount();
+  });
+
+  afterEach(() => {
+    unmount();
+    container.remove();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('adds, revisits, updates, interpolates and deletes keys, with keyed sessions across dock mounts', async () => {
+    addFrames(2);
+    expect(button('キー削除').disabled).toBe(true);
+    change('Zoom', '0.1');
+    expect(control('Zoom').value).toBe('0.1');
+    blur('Zoom');
+    expect(control('Zoom').value).toBe('0.25');
+    change('Zoom', '1');
+    change('パン Y', '-2.5');
+    await click('キー追加/更新');
+
+    await click('次のコマ');
+    await click('次のコマ');
+    change('パン X', '20');
+    change('Zoom', '4');
+    change('回転 (°)', '40');
+    await click('キー追加/更新');
+    await click('前のコマ');
+    expect(readout()).toContain('X 10.00 / Y -2.50 / 2.00× / 20.00°');
+    expect(button('キー削除').disabled).toBe(true);
+
+    await click('1コマ');
+    expect(currentFrame()).toBe(0);
+    change('パン X', '4');
+    change('イージング', 'hold');
+    await click('キー追加/更新');
+    await click('次のコマ');
+    expect(readout()).toContain('X 4.00 / Y -2.50 / 1.00× / 0.00°');
+
+    unmount();
+    await mount();
+    expect(readout()).toContain('X 4.00');
+    await click('1コマ');
+    expect(control('イージング').value).toBe('hold');
+    await click('キー削除');
+    expect(button('キー削除').disabled).toBe(true);
+    expect(container.querySelector('[aria-label="カメラキーフレーム"]')?.textContent).toBe('3コマ');
+    await click('3コマ');
+    expect(control('パン X').value).toBe('20');
+    await click('キー削除');
+    expect(readout()).toBeUndefined();
+
+    change('パン X', '9');
+    await click('キー追加/更新');
+    act(() => useStore.getState().loadDocument(createDocument(2, 1, 'Other document')));
+    expect(readout()).toBeUndefined();
+  });
+
+  it('reports invalid WAVs, preserves a valid clip through remount, and clamps offset and trim on blur', async () => {
+    vi.mocked(pickFile).mockResolvedValueOnce({ name: 'bad.wav', buffer: new ArrayBuffer(7) });
+    await click('WAV読込');
+    expect(pickFile).toHaveBeenCalledWith('.wav,audio/wav');
+    expect(status()).toContain('WAV読込失敗');
+    expect(button('音声解除').disabled).toBe(true);
+    armAudio();
+    await click('WAV読込');
+    expect(status()).toContain('guide.wav');
+    change(OFFSET, '-15');
+    change(TRIM_START, '3');
+    expect(control(OFFSET).value).toBe('-15');
+    expect(control(TRIM_START).value).toBe('3');
+    blur(OFFSET);
+    expect(control(OFFSET).value).toBe('-10');
+    expect(control(TRIM_START).value).toBe('1');
+    change(TRIM_START, '0.2');
+    change(TRIM_END, '0.1');
+    expect(control(TRIM_END).value).toBe('0.1');
+    blur(TRIM_END);
+    expect(control(TRIM_END).value).toBe('0.2');
+
+    unmount();
+    await mount();
+    expect(control(OFFSET).value).toBe('-10');
+    expect(control(TRIM_START).value).toBe('0.2');
+    expect(container.textContent).toContain('guide.wav');
+    await click('音声解除');
+    expect(button('音声解除').disabled).toBe(true);
+    expect(container.textContent).not.toContain('guide.wav');
+  });
+
+  it.each([
+    ['24', 100, 2],
+    ['23.976', 125.05, 2],
+    ['12', 100, 1],
+  ])('advances at %s FPS from the fallback clock and stops at the last frame', async (fps, milliseconds, expected) => {
+    addFrames(3);
+    change('アニメFPS', fps);
+    await click('再生');
+    expect(pendingFrames.size).toBe(1);
+    tick(milliseconds);
+    expect(currentFrame()).toBe(expected);
+    tick(400);
+    expect(currentFrame()).toBe(3);
+    expect(pendingFrames.size).toBe(0);
+    expect(button('停止').disabled).toBe(true);
+  });
+
+  it('uses Web Audio time and stops the scheduled source and rAF on stop, seek and unmount', async () => {
+    addFrames(5);
+    const contexts: MockAudioContext[] = [];
+    class MockAudioContext {
+      currentTime = 5;
+      state = 'running';
+      destination = {};
+      close = vi.fn(async () => { this.state = 'closed'; });
+      source = { start: vi.fn(), stop: vi.fn(), connect: vi.fn(), disconnect: vi.fn() };
+      constructor() { contexts.push(this); }
+      createBuffer(_channels: number, length: number) {
+        const pcm = new Float32Array(length);
+        return { getChannelData: () => pcm };
+      }
+      createBufferSource() { return this.source; }
+    }
+    vi.stubGlobal('AudioContext', MockAudioContext);
+    armAudio();
+    await click('WAV読込');
+    change(OFFSET, '-0.05');
+    change(TRIM_START, '0.1');
+    change(TRIM_END, '0.5');
+
+    await click('再生');
+    expect(contexts[0].source.start).toHaveBeenCalledWith(5, expect.closeTo(0.15), expect.closeTo(0.25));
+    tick(400);
+    expect(currentFrame()).toBe(0); // wall clock is irrelevant while Web Audio drives playback
+    contexts[0].currentTime += 0.09;
+    tick(425);
+    expect(currentFrame()).toBe(2);
+    await click('停止');
+    expect(pendingFrames.size).toBe(0);
+
+    await click('再生');
+    await click('前のコマ');
+    expect(currentFrame()).toBe(1);
+    expect(pendingFrames.size).toBe(0);
+    await click('再生');
+    expect(pendingFrames.size).toBe(1);
+    unmount();
+    expect(pendingFrames.size).toBe(0);
+    expect(contexts).toHaveLength(3);
+    for (const context of contexts) {
+      expect(context.source.stop).toHaveBeenCalledTimes(1);
+      expect(context.source.disconnect).toHaveBeenCalledTimes(1);
+      expect(context.close).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('ignores a file picker that completes after closing the dock', async () => {
+    let resolve!: (file: Awaited<ReturnType<typeof pickFile>>) => void;
+    vi.mocked(pickFile).mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+    act(() => button('WAV読込').click());
+    expect(button('WAV読込中…').disabled).toBe(true);
+    unmount();
+    await act(async () => resolve({ name: 'late.wav', buffer: new Uint8Array(encodePcm16Wav(testPcm())).buffer }));
+    await mount();
+    expect(button('音声解除').disabled).toBe(true);
+  });
+
+  it('cannot restart playback when a suspended AudioContext resumes after leaving the tab', async () => {
+    let resume!: () => void;
+    const close = vi.fn(async () => {});
+    const createBuffer = vi.fn();
+    vi.stubGlobal('AudioContext', class {
+      state = 'suspended';
+      close = close;
+      createBuffer = createBuffer;
+      resume = () => new Promise<void>((resolve) => { resume = resolve; });
+    });
+    addFrames(2);
+    armAudio();
+    await click('WAV読込');
+    act(() => button('再生').click());
+    expect(button('停止').disabled).toBe(false);
+    expect(pendingFrames.size).toBe(0);
+
+    await click('作品/コマ');
+    expect(close).toHaveBeenCalledTimes(1);
+    await act(async () => resume());
+    expect(createBuffer).not.toHaveBeenCalled();
+    expect(pendingFrames.size).toBe(0);
+    await click('アニメ');
+    expect(button('再生').disabled).toBe(false);
+  });
+
+  it('exports transformed PNG frames, live cel edits and a trimmed/offset WAV in both ZIP modes', async () => {
+    addFrames(2);
+    change('アニメFPS', '23.976');
+    change('パン X', '1');
+    await click('キー追加/更新');
+    await click('次のコマ');
+    // The active document has live changes that have not been captured into its timeline cel.
+    useStore.getState().doc.layers[0].pixels!.set([20, 30, 40, 255, 3, 4, 5, 255]);
+    armAudio();
+    await click('WAV読込');
+    change(OFFSET, '0.025');
+    change(TRIM_START, '0.1');
+    change(TRIM_END, '0.15');
+
+    await click('音声同期WAV+動画書出');
+    expect(status()).toContain('音声同期動画バンドル書出');
+    await click('連番ZIP64書出');
+    expect(status()).toContain('png-sequence-zip');
+
+    const bundle = vi.mocked(exportSyncedMovieBundle);
+    const sequence = vi.mocked(exportAnimationVideo);
+    const [bundleRequest, bundleAudio, sampleRate] = bundle.mock.calls[0];
+    const [sequenceRequest, caps, , sequenceAudio] = sequence.mock.calls[0];
+    expect(bundleRequest.rate).toEqual({ num: 24000, den: 1001 });
+    expect(sequenceRequest.requireStrictCfr).toBe(true);
+    expect(caps).toEqual({ webCodecsVideo: false, webCodecsAudio: false, mediaRecorder: false });
+    expect(sequenceAudio).toEqual(bundleAudio);
+    expect(sampleRate).toBe(48000);
+    expect(bundleAudio).toHaveLength(6006);
+    expect(bundleAudio[1199]).toBe(0);
+    expect(bundleAudio[1200]).toBeCloseTo(0.5);
+    expect(bundleAudio[3599]).toBeCloseTo(0.5);
+    expect(bundleAudio[3600]).toBe(0);
+
+    const bundleResult = bundle.mock.results[0].value;
+    const sequenceResult = await sequence.mock.results[0].value;
+    for (const result of [bundleResult, sequenceResult]) {
+      const entries = readZip64(result.archiveBytes!);
+      expect([...decodeTilePng(entries.get('frame_0001.png')!.data)]).toEqual([10, 40, 240, 255, 0, 0, 0, 0]);
+      expect([...decodeTilePng(entries.get('frame_0002.png')!.data)]).toEqual([3, 4, 5, 255, 0, 0, 0, 0]);
+      const wav = decodePcm16Wav(entries.get('audio.wav')!.data);
+      expect(wav.samples[1200]).toBeCloseTo(0.5);
+      expect(wav.samples[3600]).toBe(0);
+    }
+    expect(readZip64(bundleResult.archiveBytes).has('encode_mp4.sh')).toBe(true);
+    expect(downloadBlob).toHaveBeenNthCalledWith(1, expect.objectContaining({ type: 'application/zip' }), 'Animation-synced-bundle.zip');
+    expect(downloadBlob).toHaveBeenNthCalledWith(2, expect.objectContaining({ type: 'application/zip' }), 'Animation-sequence.zip');
+  });
+
+  it('reports the ZIP64 fallback, uses cue audio without a WAV, and resets the busy guard after failure', async () => {
+    const exporter = vi.mocked(exportAnimationVideo);
+    exporter.mockRejectedValueOnce(new Error('encoder disconnected'));
+    await act(async () => {
+      button(BROWSER_EXPORT).click();
+      button(BROWSER_EXPORT).click();
+      await vi.dynamicImportSettled();
+    });
+    expect(exporter).toHaveBeenCalledTimes(1);
+    expect(status()).toContain('encoder disconnected');
+    expect(downloadBlob).not.toHaveBeenCalled();
+    expect(button(BROWSER_EXPORT).disabled).toBe(false);
+
+    await click(BROWSER_EXPORT);
+    const [req, caps, , pcm] = exporter.mock.calls[1];
+    expect(req.requireStrictCfr).toBe(false);
+    expect(caps).toEqual({ webCodecsVideo: false, webCodecsAudio: false, mediaRecorder: false });
+    expect(pcm).toEqual(synthesizeCueAudioTrack(1 / 24, 48000, [0, 1 / 48]));
+    expect(status()).toContain('png-sequence-zip');
+    expect(downloadBlob).toHaveBeenCalledWith(expect.objectContaining({ type: 'application/zip' }), 'Animation.zip');
+  });
+
+  it('probes all browser features and downloads the muxed WebCodecs file', async () => {
+    for (const feature of ['VideoEncoder', 'AudioEncoder', 'MediaRecorder', 'VideoFrame']) vi.stubGlobal(feature, class {});
+    const adapter = {
+      encodeQueueSize: 0, encodeVideoFrame: vi.fn(async () => {}), encodeAudioPcm: vi.fn(async () => {}),
+      flush: vi.fn(async () => new Uint8Array([1, 2, 3])), dispose: vi.fn(async () => {}),
+    };
+    vi.mocked(createWebCodecsAdapter).mockResolvedValueOnce(adapter);
+    await click(BROWSER_EXPORT);
+    expect(vi.mocked(exportAnimationVideo).mock.calls[0][1]).toEqual({
+      webCodecsVideo: true, webCodecsAudio: true, mediaRecorder: true,
+    });
+    expect(adapter.encodeVideoFrame).toHaveBeenCalledTimes(1);
+    expect(adapter.encodeAudioPcm).toHaveBeenCalledTimes(1);
+    expect(adapter.dispose).toHaveBeenCalledTimes(1);
+    expect(recordBrowserVideo).not.toHaveBeenCalled();
+    expect(status()).toContain('webcodecs-cfr');
+    expect(downloadBlob).toHaveBeenCalledWith(expect.objectContaining({ type: 'video/webm' }), 'Animation.webm');
+  });
+
+  it('downloads the recorder’s container and reports variable-frame-rate routing', async () => {
+    vi.stubGlobal('MediaRecorder', class {});
+    vi.mocked(recordBrowserVideo).mockResolvedValueOnce({ bytes: new Uint8Array([1, 2, 3]), mimeType: 'video/mp4' });
+    await click(BROWSER_EXPORT);
+    expect(recordBrowserVideo).toHaveBeenCalledTimes(1);
+    expect(status()).toContain('mediarecorder-vfr');
+    expect(status()).toContain('variable frame rate');
+    expect(downloadBlob).toHaveBeenCalledWith(expect.objectContaining({ type: 'video/mp4' }), 'Animation.mp4');
+  });
+});

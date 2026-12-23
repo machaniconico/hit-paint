@@ -1,0 +1,416 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AudioSyncController, type AudioClipSpec, type AudioClockHost } from '../../domain/anim/audio-sync';
+import { cameraPoseToMatrix, evaluateCamera2D, invertMat2D, type CameraEasing, type CameraKeyframe, type CameraPose } from '../../domain/anim/camera2d';
+import { frameToSeconds, type RationalRate } from '../../domain/anim/cel-bank';
+import { decodePcm16Wav } from '../../io/audio-wav';
+import { pickFile } from '../../io/files';
+import { useStore } from '../../state/store';
+
+interface AudioDraft {
+  offset: string;
+  start: string;
+  end: string;
+}
+
+interface LoadedAudio {
+  name: string;
+  samples: Float32Array;
+  sampleRate: number;
+  draft: AudioDraft;
+}
+
+interface AnimSessionState {
+  keyframes: readonly CameraKeyframe[];
+  audio?: LoadedAudio;
+}
+
+const sessions = new Map<string, AnimSessionState>();
+const emptySession: AnimSessionState = { keyframes: [] };
+
+export const ANIM_RATES = {
+  '24': { num: 24, den: 1 },
+  '23.976': { num: 24000, den: 1001 },
+  '12': { num: 12, den: 1 },
+} satisfies Record<string, RationalRate>;
+
+export function getAnimSession(docId: string): AnimSessionState {
+  return sessions.get(docId) ?? emptySession;
+}
+
+function clampDraft(draft: string, min: number, max: number, fallback: number): number {
+  const value = draft.trim() === '' ? fallback : Number(draft);
+  return Math.min(max, Math.max(min, Number.isFinite(value) ? value : fallback));
+}
+
+export function getAnimAudioClip(audio: LoadedAudio | undefined): AudioClipSpec | undefined {
+  if (!audio) return;
+  const duration = audio.samples.length / audio.sampleRate;
+  const start = clampDraft(audio.draft.start, 0, duration, 0);
+  return {
+    id: audio.name,
+    pcm: audio.samples,
+    sampleRate: audio.sampleRate,
+    offsetSec: clampDraft(audio.draft.offset, -10, 60, 0),
+    trimStartSec: start,
+    trimEndSec: clampDraft(audio.draft.end, start, duration, duration),
+  };
+}
+
+/** Pan coordinates are offsets from the canvas center. Out-of-bounds pixels stay transparent. */
+export function applyCameraPoseToRgba<T extends ArrayBufferLike>(
+  src: Uint8ClampedArray<T>,
+  width: number,
+  height: number,
+  pose: CameraPose,
+): Uint8ClampedArray<T | ArrayBuffer> {
+  if (pose.x === 0 && pose.y === 0 && pose.zoom === 1 && pose.rotationDeg === 0) return src;
+  const [a, b, c, d, tx, ty] = invertMat2D(cameraPoseToMatrix({
+    ...pose,
+    x: pose.x + width / 2,
+    y: pose.y + height / 2,
+  }, width, height));
+  const out = new Uint8ClampedArray(src.length);
+  for (let y = 0; y < height; y += 1) {
+    const rowX = c * (y + 0.5) + tx;
+    const rowY = d * (y + 0.5) + ty;
+    for (let x = 0; x < width; x += 1) {
+      const sx = Math.floor(a * (x + 0.5) + rowX);
+      const sy = Math.floor(b * (x + 0.5) + rowY);
+      if (sx < 0 || sx >= width || sy < 0 || sy >= height) continue;
+      const from = (sy * width + sx) * 4;
+      const to = (y * width + x) * 4;
+      out[to] = src[from];
+      out[to + 1] = src[from + 1];
+      out[to + 2] = src[from + 2];
+      out[to + 3] = src[from + 3];
+    }
+  }
+  return out;
+}
+
+const silentClock: AudioClockHost = {
+  nowSec: () => performance.now() / 1000,
+  spawnNode: (clip, _start, generation) => ({
+    generation, clipId: clip.id, stopped: true, stop() {},
+  }),
+};
+
+function makeAudioClock(context: AudioContext, clip: AudioClipSpec, endTimelineSec: number): AudioClockHost {
+  // Prepare the PCM before the controller takes its master-clock anchor.
+  const buffer = context.createBuffer(1, clip.pcm.length, clip.sampleRate);
+  buffer.getChannelData(0).set(clip.pcm);
+  return {
+    nowSec: () => context.currentTime,
+    spawnNode(clip, from, generation) {
+      const trimStart = clip.trimStartSec ?? 0;
+      const trimEnd = clip.trimEndSec ?? clip.pcm.length / clip.sampleRate;
+      const delay = Math.max(0, clip.offsetSec - from);
+      const local = trimStart + Math.max(0, from - clip.offsetSec);
+      const duration = Math.min(trimEnd - local, endTimelineSec - from - delay);
+      const handle = { generation, clipId: clip.id, stopped: true, stop() {} };
+      if (duration <= 0) return handle;
+
+      const source = context.createBufferSource();
+      source.buffer = buffer;
+      const disconnect = () => {
+        handle.stopped = true;
+        source.onended = null;
+        source.disconnect();
+      };
+      handle.stop = () => {
+        try { source.stop(); } finally { disconnect(); }
+      };
+      source.onended = disconnect;
+      source.connect(context.destination);
+      try {
+        source.start(context.currentTime + delay, local, duration);
+        handle.stopped = false;
+      } catch (error) {
+        disconnect();
+        throw error;
+      }
+      return handle;
+    },
+  };
+}
+
+interface PlaybackRun {
+  raf?: number;
+  context?: AudioContext;
+  controller?: AudioSyncController;
+  unsubscribe: () => void;
+}
+
+function releaseAudioContext(context: AudioContext | undefined) {
+  if (context && context.state !== 'closed') void context.close().catch(() => {});
+}
+
+function disposePlayback(run: PlaybackRun) {
+  run.unsubscribe();
+  if (run.raf !== undefined) cancelAnimationFrame(run.raf);
+  try { run.controller?.pause(); } finally { releaseAudioContext(run.context); }
+}
+
+function useAnimPlayback(docId: string, rate: RationalRate, onStatus: (message: string) => void) {
+  const active = useRef<PlaybackRun>();
+  const [playing, setPlaying] = useState(false);
+  const clear = useCallback(() => {
+    const run = active.current;
+    active.current = undefined;
+    if (run) disposePlayback(run);
+  }, []);
+  const stop = () => { clear(); setPlaying(false); };
+
+  useEffect(() => {
+    setPlaying(false);
+    return clear;
+  }, [clear, docId, rate]);
+
+  const play = async () => {
+    if (active.current) return;
+    const { timeline, gotoAnimFrame } = useStore.getState();
+    const last = timeline.frames.length - 1;
+    if (last < 0) return;
+    const from = timeline.currentIndex === last ? 0 : timeline.currentIndex;
+    const clip = getAnimAudioClip(getAnimSession(docId).audio);
+    let advancing = false;
+    const run: PlaybackRun = {
+      unsubscribe: useStore.subscribe((state, previous) => {
+        if (state.doc.id !== docId || (!advancing && state.timeline !== previous.timeline)) stop();
+      }),
+    };
+    active.current = run;
+    setPlaying(true);
+
+    const showFrame = (frame: number) => {
+      if (useStore.getState().timeline.currentIndex === frame) return;
+      advancing = true;
+      try { gotoAnimFrame(frame); } finally { advancing = false; }
+    };
+
+    try {
+      const end = frameToSeconds(last + 1, rate);
+      let host = silentClock;
+      if (clip?.pcm.length && typeof AudioContext === 'function') {
+        try {
+          const context = new AudioContext();
+          run.context = context;
+          if (context.state !== 'running') await context.resume();
+          if (active.current !== run) return;
+          host = makeAudioClock(context, clip, end);
+        } catch {
+          if (active.current !== run) return;
+          releaseAudioContext(run.context);
+          run.context = undefined;
+          onStatus('Web Audioを開始できないため、無音で再生します');
+        }
+      }
+      const controller = new AudioSyncController(host, rate, clip ? [clip] : []);
+      run.controller = controller;
+      controller.play(frameToSeconds(from, rate));
+      showFrame(from);
+      const tick = () => {
+        if (active.current !== run) return;
+        try {
+          const frame = controller.getCurrentFrame();
+          showFrame(Math.min(last, frame));
+          if (frame > last) stop();
+          else if (active.current === run) run.raf = requestAnimationFrame(tick);
+        } catch (error) {
+          stop();
+          onStatus(`再生失敗: ${String(error)}`);
+        }
+      };
+      if (active.current === run) run.raf = requestAnimationFrame(tick);
+    } catch (error) {
+      stop();
+      onStatus(`再生失敗: ${String(error)}`);
+    }
+  };
+
+  return { play, playing, stop };
+}
+
+function NumberDraft({ label, value, min, max, onChange, onBlur }: {
+  label: string;
+  value: string;
+  min: number;
+  max: number;
+  onChange: (value: string) => void;
+  onBlur: () => void;
+}) {
+  return (
+    <label className="ex-row">
+      <span>{label}</span>
+      <input type="number" className="tabular-nums" aria-label={label} value={value}
+        min={min} max={max} step="any" style={{ width: 96 }} onChange={(event) => onChange(event.target.value)} onBlur={onBlur} />
+    </label>
+  );
+}
+
+const cameraFields = [
+  { id: 'x', label: 'パン X', min: -1_000_000, max: 1_000_000 },
+  { id: 'y', label: 'パン Y', min: -1_000_000, max: 1_000_000 },
+  { id: 'zoom', label: 'Zoom', min: 0.25, max: 4 },
+  { id: 'rotationDeg', label: '回転 (°)', min: -180, max: 180 },
+] as const;
+
+function CameraEditor({ pose, current, onSave, onDelete }: {
+  pose: CameraPose;
+  current: CameraKeyframe | undefined;
+  onSave: (pose: CameraPose, easing: CameraEasing) => void;
+  onDelete: () => void;
+}) {
+  const initial = current ?? pose;
+  const rotation = initial.rotationDeg;
+  const [draft, setDraft] = useState({
+    x: String(initial.x), y: String(initial.y), zoom: String(initial.zoom),
+    rotationDeg: String(rotation < -180 || rotation > 180 ? ((rotation % 360 + 540) % 360) - 180 : rotation),
+  });
+  const [easing, setEasing] = useState<CameraEasing>(current?.easing ?? 'linear');
+  const clamp = ({ id, min, max }: typeof cameraFields[number]) =>
+    clampDraft(draft[id], min, max, id === 'zoom' ? 1 : 0);
+  const save = () => {
+    const [x, y, zoom, rotationDeg] = cameraFields.map(clamp);
+    setDraft({ x: String(x), y: String(y), zoom: String(zoom), rotationDeg: String(rotationDeg) });
+    onSave({ x, y, zoom, rotationDeg }, easing);
+  };
+
+  return (
+    <>
+      {cameraFields.map((field) => (
+        <NumberDraft key={field.id} label={field.label} value={draft[field.id]} min={field.min} max={field.max}
+          onChange={(value) => setDraft({ ...draft, [field.id]: value })}
+          onBlur={() => setDraft({ ...draft, [field.id]: String(clamp(field)) })} />
+      ))}
+      <label className="ex-row">
+        <span>イージング</span>
+        <select aria-label="イージング" value={easing} onChange={(event) => setEasing(event.target.value as CameraEasing)}>
+          <option value="linear">リニア</option>
+          <option value="hold">ホールド</option>
+          <option value="cubic-bezier">キュービックベジェ</option>
+          <option value="catmull-rom">Catmull-Rom</option>
+        </select>
+      </label>
+      <div className="ex-row">
+        <button type="button" className="ex-btn" onClick={save}>キー追加/更新</button>
+        <button type="button" className="ex-btn" disabled={!current} onClick={onDelete}>キー削除</button>
+      </div>
+    </>
+  );
+}
+
+export function AnimExControls({ docId, rate, onStatus }: {
+  docId: string;
+  rate: RationalRate;
+  onStatus: (message: string) => void;
+}) {
+  const frame = useStore((state) => state.timeline.currentIndex);
+  const frameCount = useStore((state) => state.timeline.frames.length);
+  const gotoAnimFrame = useStore((state) => state.gotoAnimFrame);
+  const [session, setSession] = useState(() => getAnimSession(docId));
+  const [loading, setLoading] = useState(false);
+  const pendingLoad = useRef<symbol>();
+  const { play, playing, stop } = useAnimPlayback(docId, rate, onStatus);
+
+  useEffect(() => () => { pendingLoad.current = undefined; }, []);
+
+  const update = (patch: Partial<AnimSessionState>) => {
+    const next = { ...getAnimSession(docId), ...patch };
+    if (next.keyframes.length || next.audio) sessions.set(docId, next);
+    else sessions.delete(docId);
+    setSession(next);
+  };
+  const { keyframes, audio } = session;
+  const pose = evaluateCamera2D(keyframes, frame);
+  const current = keyframes.find((keyframe) => keyframe.frame === frame);
+  const setKey = (next?: CameraKeyframe) => {
+    const others = getAnimSession(docId).keyframes.filter((keyframe) => keyframe.frame !== frame);
+    update({ keyframes: next ? [...others, next].sort((a, b) => a.frame - b.frame) : others });
+  };
+
+  const load = async () => {
+    if (pendingLoad.current) return;
+    const token = Symbol();
+    pendingLoad.current = token;
+    setLoading(true);
+    try {
+      const picked = await pickFile('.wav,audio/wav');
+      if (!picked || pendingLoad.current !== token) return;
+      const { samples, sampleRate } = decodePcm16Wav(new Uint8Array(picked.buffer));
+      stop();
+      update({
+        audio: { name: picked.name, samples, sampleRate, draft: { offset: '0', start: '0', end: String(samples.length / sampleRate) } },
+      });
+      onStatus(`WAV読込完了 (${picked.name})`);
+    } catch (error) {
+      if (pendingLoad.current === token) onStatus(`WAV読込失敗: ${String(error)}`);
+    } finally {
+      if (pendingLoad.current === token) {
+        pendingLoad.current = undefined;
+        setLoading(false);
+      }
+    }
+  };
+
+  const audioFields = audio && [
+    { id: 'offset', label: '開始オフセット (秒)', min: -10, max: 60 },
+    { id: 'start', label: 'トリム開始 (秒)', min: 0, max: audio.samples.length / audio.sampleRate },
+    { id: 'end', label: 'トリム終了 (秒)', min: 0, max: audio.samples.length / audio.sampleRate },
+  ] as const;
+  const normalizeAudioDraft = () => {
+    if (!audio) return;
+    const clip = getAnimAudioClip(audio)!;
+    update({ audio: { ...audio, draft: {
+      offset: String(clip.offsetSec), start: String(clip.trimStartSec), end: String(clip.trimEndSec),
+    } } });
+  };
+
+  return (
+    <>
+      <div className="ex-card">
+        <h4>2Dカメラ</h4>
+        <CameraEditor key={`${frame}:${Boolean(current)}`} pose={pose} current={current}
+          onSave={(value, easing) => setKey({ ...value, frame, easing })} onDelete={() => setKey()} />
+        {keyframes.length > 0 && (
+          <>
+            <div className="ex-status tabular-nums" role="group" aria-label="カメラ補間姿勢">
+              X {pose.x.toFixed(2)} / Y {pose.y.toFixed(2)} / {pose.zoom.toFixed(2)}× / {pose.rotationDeg.toFixed(2)}°
+            </div>
+            <div className="ex-row" role="group" aria-label="カメラキーフレーム" style={{ flexWrap: 'wrap', justifyContent: 'flex-start' }}>
+              {keyframes.map((keyframe) => (
+                <button key={keyframe.frame} type="button" className="ex-btn tabular-nums"
+                  aria-current={keyframe.frame === frame ? 'true' : undefined} disabled={keyframe.frame >= frameCount}
+                  onClick={() => { stop(); gotoAnimFrame(keyframe.frame); }}>
+                  {keyframe.frame + 1}コマ
+                </button>
+              ))}
+            </div>
+          </>
+        )}
+      </div>
+      <div className="ex-card">
+        <h4>音声トラック</h4>
+        <div className="ex-row">
+          <button type="button" className="ex-btn" disabled={loading} onClick={() => void load()}>{loading ? 'WAV読込中…' : 'WAV読込'}</button>
+          <button type="button" className="ex-btn" disabled={!audio || loading}
+            onClick={() => { stop(); update({ audio: undefined }); onStatus('音声を解除しました'); }}>音声解除</button>
+        </div>
+        {audio && <div className="ex-status">{audio.name}</div>}
+        {audio && audioFields && audioFields.map(({ id, ...field }) => (
+          <NumberDraft key={id} {...field} value={audio.draft[id]}
+            onChange={(value) => {
+              if (playing) stop();
+              update({ audio: { ...audio, draft: { ...audio.draft, [id]: value } } });
+            }}
+            onBlur={normalizeAudioDraft} />
+        ))}
+        <div className="ex-row">
+          <button type="button" className="ex-btn" disabled={playing || loading || !frameCount}
+            onClick={() => { normalizeAudioDraft(); void play(); }}>再生</button>
+          <button type="button" className="ex-btn" disabled={!playing} onClick={stop}>停止</button>
+        </div>
+      </div>
+    </>
+  );
+}

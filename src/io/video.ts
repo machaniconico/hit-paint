@@ -28,6 +28,8 @@ export interface VideoExportRequest {
   readonly signal?: AbortSignal;
   readonly renderFrame: (frameIndex: number) => Uint8ClampedArray;
   readonly encodeFramePng?: (rgba: Uint8ClampedArray, w: number, h: number) => Uint8Array;
+  readonly recordMedia?: (request: VideoExportRequest, audio: Float32Array | undefined, sampleRate: number) =>
+    Promise<{ bytes: Uint8Array; mimeType: string } | undefined>;
 }
 
 export interface EncodedFrameRecord {
@@ -46,6 +48,7 @@ export interface VideoExportResult {
   readonly finalizedFiles: number;
   readonly frames?: readonly EncodedFrameRecord[];
   readonly archiveBytes?: Uint8Array;
+  readonly mimeType?: string;
   readonly warning?: string;
 }
 
@@ -130,11 +133,12 @@ export async function exportAnimationVideo(
     };
   }
 
-  if (path === 'mediarecorder-vfr') {
+  if (!req.requireStrictCfr && caps.mediaRecorder && req.recordMedia) {
     if (req.signal?.aborted) {
       throw Object.assign(new Error('VIDEO_EXPORT_CANCELLED'), { finalizedFiles: 0 });
     }
-    return {
+    const recording = await req.recordMedia(req, req.includeAudio ? audioPcm : undefined, audioSampleRate);
+    if (recording) return {
       path: 'mediarecorder-vfr',
       isStrictCfr: false,
       hasAudioTrack: Boolean(req.includeAudio && audioPcm),
@@ -142,6 +146,8 @@ export async function exportAnimationVideo(
       durationSec,
       maxObservedQueueSize: 0,
       finalizedFiles: 1,
+      archiveBytes: recording.bytes,
+      mimeType: recording.mimeType,
       warning: 'MediaRecorder produces variable frame rate (non-CFR)',
     };
   }
@@ -163,12 +169,15 @@ export async function exportAnimationVideo(
     });
   }
 
+  if (req.includeAudio && audioPcm) {
+    entries.push({ name: 'audio.wav', data: encodePcm16Wav(audioPcm, audioSampleRate) });
+  }
   const zipBytes = writeZip64(entries);
   return {
     path: 'png-sequence-zip',
     isStrictCfr: true,
     hasAudioTrack: false,
-    frameCount: entries.length,
+    frameCount: req.totalFrames,
     durationSec,
     maxObservedQueueSize: 0,
     finalizedFiles: 1,

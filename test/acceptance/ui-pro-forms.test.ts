@@ -290,7 +290,7 @@ describe('AC-01 Dark Graphite form controls', () => {
     for (const label of LABELS) expect(source, label).toContain(`aria-label="${label}"`);
     expect(source).toContain('aria-label={`混色 ${idx + 1}`}');
     expect(source.match(/aria-label=/g)).toHaveLength(39);
-    expect(source.match(/<input\b/g)).toHaveLength(31);
+    expect(source.match(/<input\b/g)).toHaveLength(29);
     expect(source.match(/<select\b/g)).toHaveLength(10);
 
     const hardCoded = source.match(

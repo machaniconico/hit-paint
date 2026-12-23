@@ -32,6 +32,12 @@ import { isValidPageSize } from '../../io/book';
 import { loadHitbookAtomic, prepareHitbookSave, savePreparedHitbookAtomic } from '../../io/opfs-storage';
 import { openBrowserHitbookStorage, type BrowserSavedHitbook } from '../../platform/browser/opfs-hitbook';
 import { SubToolPalette } from './SubToolPalette';
+import { ANIM_RATES, AnimExControls, applyCameraPoseToRgba, getAnimAudioClip, getAnimSession } from './AnimExControls';
+import { evaluateCamera2D } from '../../domain/anim/camera2d';
+import { AUDIO_SAMPLE_RATE, renderMixedAudioTimeline } from '../../domain/anim/audio-sync';
+import { frameToSeconds } from '../../domain/anim/cel-bank';
+import { synthesizeCueAudioTrack } from '../../io/audio-wav';
+import type { VideoExportRequest } from '../../io/video';
 import { KnifeControls, PdfPrintControls, SpreadControls, spreadRecords, type KnifeDirection } from './MangaExControls';
 import { MannequinBodyPicker, MannequinPhysiqueSliders } from './MannequinPhysiqueControls';
 import {
@@ -342,9 +348,10 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   const [subViewLoaded, setSubViewLoaded] = useState(false);
 
   // Animation EX controls
-  const [animFpsChoice, setAnimFpsChoice] = useState<'24' | '23.976' | '12'>('24');
-  const [camZoom, setCamZoom] = useState(1.0);
-  const [camRotDeg, setCamRotDeg] = useState(0);
+  const [animFpsChoice, setAnimFpsChoice] = useState<keyof typeof ANIM_RATES>('24');
+  const [animExportBusy, setAnimExportBusy] = useState(false);
+  const animExport = useRef<AbortController>();
+  useEffect(() => () => animExport.current?.abort(), []);
 
   // Auto Action & Timelapse
   const [isRecordingAction, setIsRecordingAction] = useState(false);
@@ -1192,39 +1199,6 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
     setStatusMsg(`日本語フォント読込完了 (${list.length}件)`);
   };
 
-  // --- Gap 4: Export Audio-Synced Movie Bundle (WAV + Frames + FFmpeg Script) ---
-  const handleExportSyncedMovieBundle = async () => {
-    const { exportSyncedMovieBundle } = await import('../../io/video');
-    const { synthesizeCueAudioTrack } = await import('../../io/audio-wav');
-    const { composite } = await import('../../core/compositor');
-    const { downloadBlob } = await import('../../io/files');
-    const state = useStore.getState();
-    const rate = animFpsChoice === '23.976'
-      ? { num: 24000, den: 1001 }
-      : { num: Number(animFpsChoice), den: 1 };
-    const frames = state.timeline.frames;
-    const durSec = Math.max(0.25, (frames.length * rate.den) / rate.num);
-    const audioPcm = synthesizeCueAudioTrack(durSec, 48_000, [0, durSec * 0.5]);
-    const res = exportSyncedMovieBundle(
-      {
-        width: state.doc.width,
-        height: state.doc.height,
-        rate,
-        totalFrames: frames.length,
-        requireStrictCfr: true,
-        includeAudio: true,
-        renderFrame: (fIdx) => composite({ ...state.doc, layers: frames[fIdx].layers }).data,
-      },
-      audioPcm,
-      48_000,
-    );
-    downloadBlob(
-      new Blob([res.archiveBytes.buffer as ArrayBuffer], { type: 'application/zip' }),
-      `${state.doc.name || 'movie'}-synced-bundle.zip`,
-    );
-    setStatusMsg(`音声同期動画バンドル書出 (${res.frameCount}コマ + WAV ${res.wavBytes}B)`);
-  };
-
   const applyPosePreset = (preset: 'stand' | 'action' | 'raise' | 'lookup') => {
     if (preset === 'stand') { setArmLeftDeg(0); setArmRightDeg(0); setHeadTiltDeg(0); setCamDistM(3.0); }
     else if (preset === 'action') { setArmLeftDeg(-55); setArmRightDeg(70); setHeadTiltDeg(-15); setCamDistM(2.6); }
@@ -1233,38 +1207,89 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
     setStatusMsg(`3Dポーズ適用: ${preset}`);
   };
 
-  // --- Animation EX: Export Sequence ZIP64 ---
-  const handleExportAnimSequence = async () => {
-    const { exportAnimationVideo } = await import('../../io/video');
-    const { composite } = await import('../../core/compositor');
-    const { downloadBlob } = await import('../../io/files');
-    const state = useStore.getState();
-    const rate = animFpsChoice === '23.976'
-      ? { num: 24000, den: 1001 }
-      : { num: Number(animFpsChoice), den: 1 };
-    const frames = state.timeline.frames;
-    const res = await exportAnimationVideo(
-      {
-        width: state.doc.width,
-        height: state.doc.height,
-        rate,
-        totalFrames: frames.length,
-        requireStrictCfr: true,
-        renderFrame: (fIdx) => {
-          const frameDoc = { ...state.doc, layers: frames[fIdx].layers };
-          return composite(frameDoc).data;
+  const exportAnim = async (mode: 'sequence' | 'bundle' | 'browser') => {
+    if (animExport.current) return;
+    const controller = new AbortController();
+    animExport.current = controller;
+    setAnimExportBusy(true);
+    setStatusMsg('アニメ書出中…');
+    try {
+      const { doc: exportDoc, timeline: exportTimeline } = useStore.getState();
+      const { frames, currentIndex } = exportTimeline;
+      const liveLayers = exportDoc.layers.map((layer) => ({
+        ...layer, pixels: layer.pixels?.slice(), mask: layer.mask?.slice(),
+      }));
+      const { width, height, name } = exportDoc;
+      const { keyframes, audio } = getAnimSession(exportDoc.id);
+      const clip = getAnimAudioClip(audio);
+      const rate = ANIM_RATES[animFpsChoice];
+      const duration = frameToSeconds(frames.length, rate);
+      const [
+        { composite }, { encodeTilePng }, { exportAnimationVideo, exportSyncedMovieBundle },
+      ] = await Promise.all([
+        import('../../core/compositor'), import('../../io/hitbook-codecs'), import('../../io/video'),
+      ]);
+      const { signal } = controller;
+      if (signal.aborted) return;
+      const audioPcm = clip ? renderMixedAudioTimeline([clip], duration)
+        : synthesizeCueAudioTrack(duration, AUDIO_SAMPLE_RATE, [0, duration * 0.5]);
+      const request: VideoExportRequest = {
+        width, height, rate, totalFrames: frames.length, includeAudio: true, signal,
+        requireStrictCfr: mode !== 'browser',
+        renderFrame(frameIndex) {
+          const layers = frameIndex === currentIndex ? liveLayers : frames[frameIndex].layers;
+          const rgba = composite({ ...exportDoc, layers }).data;
+          return keyframes.length
+            ? applyCameraPoseToRgba(rgba, width, height, evaluateCamera2D(keyframes, frameIndex))
+            : rgba;
         },
-      },
-      { webCodecsVideo: false, webCodecsAudio: false, mediaRecorder: false },
-    );
-    if (res.archiveBytes) {
-      downloadBlob(
-        new Blob([res.archiveBytes.buffer as ArrayBuffer], { type: 'application/zip' }),
-        `${state.doc.name || 'anim'}-sequence.zip`,
-      );
-      setStatusMsg(`アニメ連番ZIP64書出完了 (${res.frameCount}コマ / ${animFpsChoice}fps)`);
+        encodeFramePng: (rgba, width, height) => encodeTilePng(
+          new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength), { width, height, channels: 4 },
+        ),
+      };
+      if (mode === 'bundle') {
+        const result = exportSyncedMovieBundle(request, audioPcm, AUDIO_SAMPLE_RATE);
+        downloadBlob(new Blob([result.archiveBytes as Uint8Array<ArrayBuffer>], { type: 'application/zip' }),
+          `${name || 'movie'}-synced-bundle.zip`);
+        setStatusMsg(`音声同期動画バンドル書出 (${result.frameCount}コマ + WAV ${result.wavBytes}B)`);
+        return;
+      }
+
+      const caps = {
+        webCodecsVideo: mode === 'browser' && typeof VideoEncoder === 'function',
+        webCodecsAudio: mode === 'browser' && typeof AudioEncoder === 'function',
+        mediaRecorder: mode === 'browser' && typeof MediaRecorder === 'function',
+      };
+      const browserVideo = caps.webCodecsVideo || caps.mediaRecorder ? await import('./anim-ex-browser-video') : undefined;
+      const adapter = caps.webCodecsVideo && caps.webCodecsAudio && typeof VideoFrame === 'function'
+        ? await browserVideo?.createWebCodecsAdapter(request, AUDIO_SAMPLE_RATE) : undefined;
+      try {
+        const result = await exportAnimationVideo(
+          { ...request, recordMedia: browserVideo?.recordBrowserVideo }, caps, adapter, audioPcm, AUDIO_SAMPLE_RATE,
+        );
+        if (signal.aborted) return;
+        if (!result.archiveBytes?.byteLength) throw new Error('書出データが空です');
+        const mimeType = result.mimeType ?? (result.path === 'png-sequence-zip' ? 'application/zip' : 'video/webm');
+        const extension = mimeType === 'application/zip' ? 'zip' : mimeType.startsWith('video/mp4') ? 'mp4' : 'webm';
+        const suffix = mode === 'sequence' ? '-sequence' : '';
+        downloadBlob(new Blob([result.archiveBytes as Uint8Array<ArrayBuffer>], { type: mimeType }),
+          `${name || 'anim'}${suffix}.${extension}`);
+        const label = mode === 'sequence' ? 'アニメ連番ZIP64' : 'ブラウザ動画';
+        setStatusMsg(`${label}書出完了 (${result.path} / ${result.frameCount}コマ${result.warning ? ` / ${result.warning}` : ''})`);
+      } finally {
+        await adapter?.dispose();
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) setStatusMsg(`アニメ書出失敗: ${String(error)}`);
+    } finally {
+      animExport.current = undefined;
+      if (!controller.signal.aborted) setAnimExportBusy(false);
     }
   };
+
+  const handleExportAnimSequence = () => exportAnim('sequence');
+  const handleExportSyncedMovieBundle = () => exportAnim('bundle');
+  const handleExportBrowserVideo = () => exportAnim('browser');
 
   // --- Wave 4: Auto Action & Timelapse Export ---
   const handleToggleActionRecord = () => {
@@ -1887,33 +1912,37 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
         )}
 
         {activeTab === 'timeline' && (
-          <div className="ex-card">
-            <h4>アニメーション EX (セル / 2Dカメラ)</h4>
-            <div className="ex-status">フレーム: {timeline.currentIndex + 1} / {timeline.frames.length}</div>
-            <div className="ex-row">
-              <button type="button" className="ex-btn" onClick={() => gotoAnimFrame(Math.max(0, timeline.currentIndex - 1))}>前のコマ</button>
-              <button type="button" className="ex-btn" onClick={() => addAnimFrame()}>＋ セル追加</button>
-              <button type="button" className="ex-btn" onClick={() => gotoAnimFrame(Math.min(timeline.frames.length - 1, timeline.currentIndex + 1))}>次のコマ</button>
+          <>
+            <div className="ex-card">
+              <h4>アニメーション EX</h4>
+              <div className="ex-status tabular-nums">フレーム: {timeline.currentIndex + 1} / {timeline.frames.length}</div>
+              <div className="ex-row">
+                <button type="button" className="ex-btn" disabled={timeline.currentIndex === 0}
+                  onClick={() => gotoAnimFrame(timeline.currentIndex - 1)}>前のコマ</button>
+                <button type="button" className="ex-btn" onClick={() => addAnimFrame()}>＋ セル追加</button>
+                <button type="button" className="ex-btn" disabled={timeline.currentIndex >= timeline.frames.length - 1}
+                  onClick={() => gotoAnimFrame(timeline.currentIndex + 1)}>次のコマ</button>
+              </div>
+              <label className="ex-row">
+                <span>有理 FPS</span>
+                <select aria-label="アニメFPS" value={animFpsChoice} onChange={(e) => setAnimFpsChoice(e.target.value as keyof typeof ANIM_RATES)}>
+                  <option value="24">24 fps</option>
+                  <option value="23.976">23.976 (24000/1001)</option>
+                  <option value="12">12 fps (2コマ打ち)</option>
+                </select>
+              </label>
             </div>
-            <label className="ex-row">
-              <span>有理 FPS</span>
-              <select aria-label="アニメFPS" value={animFpsChoice} onChange={(e) => setAnimFpsChoice(e.target.value as '24' | '23.976' | '12')}>
-                <option value="24">24 fps</option>
-                <option value="23.976">23.976 (24000/1001)</option>
-                <option value="12">12 fps (2コマ打ち)</option>
-              </select>
-            </label>
-            <label className="ex-row">
-              <span>カメラ Zoom ({camZoom.toFixed(2)}×)</span>
-              <input type="range" min={0.5} max={4} step={0.1} value={camZoom} onChange={(e) => setCamZoom(Number(e.target.value))} />
-            </label>
-            <label className="ex-row">
-              <span>カメラ回転 ({camRotDeg}°)</span>
-              <input type="range" min={-180} max={180} value={camRotDeg} onChange={(e) => setCamRotDeg(Number(e.target.value))} />
-            </label>
-            <button type="button" className="ex-btn primary" onClick={() => reportRejection(handleExportAnimSequence())}>連番ZIP64書出</button>
-            <button type="button" className="ex-btn" onClick={() => reportRejection(handleExportSyncedMovieBundle())}>音声同期WAV+動画書出</button>
-          </div>
+            <AnimExControls key={doc.id} docId={doc.id} rate={ANIM_RATES[animFpsChoice]} onStatus={setStatusMsg} />
+            <div className="ex-card" aria-busy={animExportBusy}>
+              <h4>書出</h4>
+              <button type="button" className="ex-btn primary" disabled={animExportBusy}
+                onClick={() => void handleExportAnimSequence()}>連番ZIP64書出</button>
+              <button type="button" className="ex-btn" disabled={animExportBusy}
+                onClick={() => void handleExportSyncedMovieBundle()}>音声同期WAV+動画書出</button>
+              <button type="button" className="ex-btn" disabled={animExportBusy}
+                onClick={() => void handleExportBrowserVideo()}>ブラウザ動画書出 (WebCodecs/録画)</button>
+            </div>
+          </>
         )}
 
         {activeTab === 'pages' && (
