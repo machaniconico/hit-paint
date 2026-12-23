@@ -29,7 +29,8 @@ import {
   type ScreentoneShape,
   type ScreentoneSpec,
 } from '../../src/domain/manga/screentone';
-import { exportStreamingPdf, type PdfPageSource } from '../../src/io/pdf';
+import { PDF_BAND_ROWS, exportStreamingPdf, type PdfPageSource } from '../../src/io/pdf';
+import { rgbaToDeviceCmykBytes } from '../../src/color/cmyk';
 import { sha256Hex } from '../../src/core/tile-store';
 
 describe('Phase 3 Manga EX Acceptance Gates (M1–M7)', () => {
@@ -85,7 +86,7 @@ describe('Phase 3 Manga EX Acceptance Gates (M1–M7)', () => {
     expect(split.secondPixels[p2MidIdx]).toBe(255);
   });
 
-  it('M2: print boxes (MediaBox/BleedBox/TrimBox) match 300 dpi 300×600 px (72×144 pt) within < 0.01 pt and crop marks stay outside BleedBox', () => {
+  it('M2: print boxes match 300 dpi 300×600 px within 0.01 pt and crop marks align to TrimBox outside BleedBox', () => {
     const layout = computePrintLayoutPt(300, 600, 300, 3, true);
     const trimW = layout.trimBox.x1 - layout.trimBox.x0;
     const trimH = layout.trimBox.y1 - layout.trimBox.y0;
@@ -96,14 +97,31 @@ describe('Phase 3 Manga EX Acceptance Gates (M1–M7)', () => {
     expect(Math.abs((layout.trimBox.x0 - layout.bleedBox.x0) - bleedPt)).toBeLessThan(0.01);
     expect(Math.abs((layout.bleedBox.x1 - layout.trimBox.x1) - bleedPt)).toBeLessThan(0.01);
 
-    // Every crop mark segment must be strictly outside BleedBox
-    for (const seg of layout.cropMarks) {
-      const insideBleed = (x: number, y: number) =>
-        x > layout.bleedBox.x0 + 1e-6 && x < layout.bleedBox.x1 - 1e-6
-        && y > layout.bleedBox.y0 + 1e-6 && y < layout.bleedBox.y1 - 1e-6;
-      expect(insideBleed(seg.x1, seg.y1)).toBe(false);
-      expect(insideBleed(seg.x2, seg.y2)).toBe(false);
+    const gap = mmToPt(1);
+    const expectedMarks = [];
+    for (const y of ['y0', 'y1'] as const) {
+      for (const x of ['x0', 'x1'] as const) {
+        expectedMarks.push(
+          { axis: 'x', direction: x === 'x0' ? -1 : 1, edge: layout.bleedBox[x], alignment: layout.trimBox[y] },
+          { axis: 'y', direction: y === 'y0' ? -1 : 1, edge: layout.bleedBox[y], alignment: layout.trimBox[x] },
+        );
+      }
     }
+    expect(layout.cropMarks).toHaveLength(expectedMarks.length);
+    for (const [i, { axis, direction, edge, alignment }] of expectedMarks.entries()) {
+      const seg = layout.cropMarks[i];
+      const [start, end, alignStart, alignEnd] = axis === 'x'
+        ? [seg.x1, seg.x2, seg.y1, seg.y2]
+        : [seg.y1, seg.y2, seg.x1, seg.x2];
+      const startDistance = (start - edge) * direction;
+      expect(startDistance).toBeGreaterThan(0);
+      expect((end - edge) * direction).toBeGreaterThan(startDistance);
+      expect(Math.abs(startDistance - gap)).toBeLessThan(0.01);
+      expect(Math.abs(alignStart - alignment)).toBeLessThan(0.01);
+      expect(Math.abs(alignEnd - alignment)).toBeLessThan(0.01);
+    }
+    expect(computePrintLayoutPt(300, 600, 300, -3, true))
+      .toEqual(computePrintLayoutPt(300, 600, 300, 0, true));
   });
 
   it('M3: 64-page streaming PDF keeps max concurrent expanded pages <= 1, embeds text, and aborts cleanly', () => {
@@ -139,6 +157,96 @@ describe('Phase 3 Manga EX Acceptance Gates (M1–M7)', () => {
         },
       }),
     ).toThrow('PDF_EXPORT_CANCELLED');
+  });
+
+  it.each([
+    ['rgb', 3], ['cmyk', 3], ['rgb', 0], ['cmyk', 0],
+  ] as const)('M3: %s PDF extends edge pixels for %i mm bleed', (colorSpace, bleedMm) => {
+    const width = 3;
+    const height = PDF_BAND_ROWS + 2;
+    const dpi = 300;
+    const maxTac = 0.8;
+    const pixels = new Uint8ClampedArray(width * height * 4);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        pixels.set([12 + x * 60, 30 + y % 41, 20 + (y * 3) % 101, 255], (y * width + x) * 4);
+      }
+    }
+    const renderCalls: number[][] = [];
+    const { bytes } = exportStreamingPdf([{
+      id: 'bleed',
+      widthPx: width,
+      heightPx: height,
+      dpi,
+      bleedMm,
+      renderBand(y0, rows) {
+        renderCalls.push([y0, rows]);
+        return pixels.subarray(y0 * width * 4, (y0 + rows) * width * 4);
+      },
+    }], { colorSpace, maxTac });
+    expect(renderCalls).toEqual([[0, PDF_BAND_ROWS], [PDF_BAND_ROWS, 2]]);
+
+    const pdf = new TextDecoder('latin1').decode(bytes);
+    const readBox = (name: string) => {
+      const values = pdf.match(new RegExp(`/${name} \\[([^\\]]+)\\]`))![1].split(' ').map(Number);
+      return { x0: values[0], y0: values[1], x1: values[2], y1: values[3] };
+    };
+    const trim = readBox('TrimBox');
+    const bleed = readBox('BleedBox');
+    expect(trim.x1 - trim.x0).toBeCloseTo(width * 72 / dpi, 5);
+    expect(trim.y1 - trim.y0).toBeCloseTo(height * 72 / dpi, 5);
+    expect(trim.x0 - bleed.x0).toBeCloseTo(mmToPt(bleedMm), 5);
+    expect(trim.y0 - bleed.y0).toBeCloseTo(mmToPt(bleedMm), 5);
+    expect(bleed.x1 - trim.x1).toBeCloseTo(mmToPt(bleedMm), 5);
+    expect(bleed.y1 - trim.y1).toBeCloseTo(mmToPt(bleedMm), 5);
+
+    const columns = [{ x0: trim.x0, x1: trim.x1, start: 0, size: width }];
+    const bandSeam = trim.y1 - PDF_BAND_ROWS * 72 / dpi;
+    const rows = [
+      { y0: bandSeam, y1: trim.y1, start: 0, size: PDF_BAND_ROWS },
+      { y0: trim.y0, y1: bandSeam, start: PDF_BAND_ROWS, size: 2 },
+    ];
+    if (bleedMm > 0) {
+      columns.push(
+        { x0: bleed.x0, x1: trim.x0, start: 0, size: 1 },
+        { x0: trim.x1, x1: bleed.x1, start: width - 1, size: 1 },
+      );
+      rows.push(
+        { y0: trim.y1, y1: bleed.y1, start: 0, size: 1 },
+        { y0: bleed.y0, y1: trim.y0, start: height - 1, size: 1 },
+      );
+    }
+
+    const draws = [...pdf.matchAll(/^q (\S+) 0 0 (\S+) (\S+) (\S+) cm \/(\w+) Do Q$/gm)];
+    expect(draws).toHaveLength(columns.length * rows.length);
+    expect(pdf.match(/\/Subtype \/Image\b/g)).toHaveLength(draws.length);
+    for (const row of rows) {
+      for (const col of columns) {
+        const draw = draws.find(([, , , x, y]) => Math.abs(Number(x) - col.x0) < 1e-5
+          && Math.abs(Number(y) - row.y0) < 1e-5);
+        expect(draw).toBeDefined();
+        const [, w, h, x, y, name] = draw!;
+        expect(Number(x) + Number(w)).toBeCloseTo(col.x1, 5);
+        expect(Number(y) + Number(h)).toBeCloseTo(row.y1, 5);
+
+        const id = pdf.match(new RegExp(`/${name} (\\d+) 0 R`))![1];
+        const image = pdf.match(new RegExp(`\\n${id} 0 obj\\n([^\\n]+)\\nstream\\n`))!;
+        expect(image[1]).toContain(`/Width ${col.size} /Height ${row.size} `);
+        expect(image[1]).toContain(colorSpace === 'cmyk' ? '/ColorSpace /DeviceCMYK ' : '/ColorSpace /DeviceRGB ');
+        const length = Number(image[1].match(/\/Length (\d+) /)![1]);
+        const start = image.index! + image[0].length;
+
+        const expectedRgba = new Uint8ClampedArray(col.size * row.size * 4);
+        for (let dy = 0; dy < row.size; dy += 1) {
+          const offset = ((row.start + dy) * width + col.start) * 4;
+          expectedRgba.set(pixels.subarray(offset, offset + col.size * 4), dy * col.size * 4);
+        }
+        const expected = colorSpace === 'cmyk'
+          ? rgbaToDeviceCmykBytes(expectedRgba, { maxTac })
+          : new Uint8Array(expectedRgba.filter((_, i) => i % 4 !== 3));
+        expect(bytes.subarray(start, start + length)).toEqual(expected);
+      }
+    }
   });
 
   it('M4: knife split of 100px rectangle (gx=6, border=2) yields 8px centerline separation, 6px gutter, preserved holes, zero self-intersection', () => {

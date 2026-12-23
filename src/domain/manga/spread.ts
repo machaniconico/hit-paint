@@ -256,7 +256,7 @@ export function splitSpreadToPages(merged: MergedSpreadCanvas): {
 
 /**
  * Compute PDF MediaBox, BleedBox, TrimBox, and Japanese crop marks (トンボ)
- * strictly outside BleedBox (M2 gate: < 0.01 pt accuracy).
+ * aligned to TrimBox and strictly outside BleedBox (M2 gate: < 0.01 pt accuracy).
  */
 export function computePrintLayoutPt(
   trimWidthPx: number,
@@ -267,7 +267,7 @@ export function computePrintLayoutPt(
 ): PrintLayoutPt {
   const trimW = pxToPt(trimWidthPx, dpi);
   const trimH = pxToPt(trimHeightPx, dpi);
-  const bleedPt = mmToPt(bleedMm);
+  const bleedPt = mmToPt(Math.max(0, bleedMm));
   const markMarginPt = includeCropMarks ? mmToPt(12) : 0; // outer margin for crop marks
   const markGapPt = mmToPt(1); // strictly outside BleedBox
 
@@ -297,29 +297,22 @@ export function computePrintLayoutPt(
 
   const cropMarks: CropMarkSegmentPt[] = [];
   if (includeCropMarks) {
-    const len = markMarginPt - markGapPt;
-    // 4 corners: outer marks strictly outside BleedBox (never entering BleedBox)
-    const corners: Array<{ bx: number; by: number; dx: number; dy: number }> = [
-      { bx: bleedBox.x0, by: bleedBox.y0, dx: -1, dy: -1 },
-      { bx: bleedBox.x1, by: bleedBox.y0, dx: 1, dy: -1 },
-      { bx: bleedBox.x0, by: bleedBox.y1, dx: -1, dy: 1 },
-      { bx: bleedBox.x1, by: bleedBox.y1, dx: 1, dy: 1 },
-    ];
-    for (const c of corners) {
-      // Horizontal mark outside bleed
-      cropMarks.push({
-        x1: c.bx + c.dx * markGapPt,
-        y1: c.by,
-        x2: c.bx + c.dx * (markGapPt + len),
-        y2: c.by,
-      });
-      // Vertical mark outside bleed
-      cropMarks.push({
-        x1: c.bx,
-        y1: c.by + c.dy * markGapPt,
-        x2: c.bx,
-        y2: c.by + c.dy * (markGapPt + len),
-      });
+    for (const y of ['y0', 'y1'] as const) {
+      for (const x of ['x0', 'x1'] as const) {
+        const dx = x === 'x0' ? -1 : 1;
+        const dy = y === 'y0' ? -1 : 1;
+        cropMarks.push({
+          x1: bleedBox[x] + dx * markGapPt,
+          y1: trimBox[y],
+          x2: bleedBox[x] + dx * markMarginPt,
+          y2: trimBox[y],
+        }, {
+          x1: trimBox[x],
+          y1: bleedBox[y] + dy * markGapPt,
+          x2: trimBox[x],
+          y2: bleedBox[y] + dy * markMarginPt,
+        });
+      }
     }
   }
 

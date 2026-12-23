@@ -35,8 +35,12 @@ export interface PdfExportResult {
 
 const enc = new TextEncoder();
 
+function roundPt(n: number): number {
+  return Number(n.toFixed(6));
+}
+
 function fmtNum(n: number): string {
-  return Number(n.toFixed(4)).toString();
+  return roundPt(n).toString();
 }
 
 function fmtBox(b: PdfBoxPt): string {
@@ -72,6 +76,9 @@ export function exportStreamingPdf(
   const fontId = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
 
   const pageObjIds: number[] = [];
+  const isCmyk = options.colorSpace === 'cmyk';
+  const csName = isCmyk ? '/DeviceCMYK' : '/DeviceRGB';
+  const channels = isCmyk ? 4 : 3;
   let maxConcurrent = 0;
 
   for (let pIdx = 0; pIdx < pages.length; pIdx += 1) {
@@ -91,18 +98,47 @@ export function exportStreamingPdf(
 
     const xObjectRefs: string[] = [];
     const drawOps: string[] = [];
-    const trimW = layout.trimBox.x1 - layout.trimBox.x0;
-    const trimH = layout.trimBox.y1 - layout.trimBox.y0;
+    const { trimBox, bleedBox } = layout;
+    const trimH = trimBox.y1 - trimBox.y0;
+    const hasBleed = trimBox.x0 - bleedBox.x0 > 1e-6;
+    const rowBytes = page.widthPx * channels;
+
+    const drawImage = (
+      pixels: Uint8Array, width: number, height: number,
+      x0: number, y0: number, x1: number, y1: number,
+    ) => {
+      const header = enc.encode(
+        `<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} `
+        + `/ColorSpace ${csName} /BitsPerComponent 8 /Length ${pixels.byteLength} >>\nstream\n`,
+      );
+      const footer = enc.encode('\nendstream');
+      const objBytes = new Uint8Array(header.byteLength + pixels.byteLength + footer.byteLength);
+      objBytes.set(header);
+      objBytes.set(pixels, header.byteLength);
+      objBytes.set(footer, header.byteLength + pixels.byteLength);
+
+      const name = `Im${xObjectRefs.length}`;
+      xObjectRefs.push(`/${name} ${addObj(objBytes)} 0 R`);
+
+      // Round shared edges before taking differences so adjacent images meet in PDF coordinates.
+      const w = fmtNum(roundPt(x1) - roundPt(x0));
+      const h = fmtNum(roundPt(y1) - roundPt(y0));
+      drawOps.push(`q ${w} 0 0 ${h} ${fmtNum(x0)} ${fmtNum(y0)} cm /${name} Do Q`);
+    };
+
+    const drawBleedRow = (pixels: Uint8Array, y0: number, y1: number) => {
+      drawImage(pixels, page.widthPx, 1, trimBox.x0, y0, trimBox.x1, y1);
+      drawImage(pixels.subarray(0, channels), 1, 1, bleedBox.x0, y0, trimBox.x0, y1);
+      drawImage(pixels.subarray(rowBytes - channels), 1, 1, trimBox.x1, y0, bleedBox.x1, y1);
+    };
 
     // Stream 256-row bands
-    let bandIdx = 0;
     for (let y0 = 0; y0 < page.heightPx; y0 += PDF_BAND_ROWS) {
       if (options.signal?.aborted) {
         throw new Error('PDF_EXPORT_CANCELLED');
       }
       const rows = Math.min(PDF_BAND_ROWS, page.heightPx - y0);
       const rgba = page.renderBand(y0, rows);
-      const isCmyk = options.colorSpace === 'cmyk';
       let pixelBytes: Uint8Array;
       if (isCmyk) {
         pixelBytes = rgbaToDeviceCmykBytes(rgba, { maxTac: options.maxTac ?? 3.0 });
@@ -116,26 +152,30 @@ export function exportStreamingPdf(
         }
       }
 
-      const csName = isCmyk ? '/DeviceCMYK' : '/DeviceRGB';
-      const header = enc.encode(
-        `<< /Type /XObject /Subtype /Image /Width ${page.widthPx} /Height ${rows} `
-        + `/ColorSpace ${csName} /BitsPerComponent 8 /Length ${pixelBytes.byteLength} >>\nstream\n`,
-      );
-      const footer = enc.encode('\nendstream');
-      const objBytes = new Uint8Array(header.byteLength + pixelBytes.byteLength + footer.byteLength);
-      objBytes.set(header, 0);
-      objBytes.set(pixelBytes, header.byteLength);
-      objBytes.set(footer, header.byteLength + pixelBytes.byteLength);
-
-      const imgId = addObj(objBytes);
-      const name = `Im${bandIdx}`;
-      xObjectRefs.push(`/${name} ${imgId} 0 R`);
-
       // PDF Y axis is bottom-up
-      const bandHpt = (rows / page.heightPx) * trimH;
-      const bandYpt = layout.trimBox.y1 - ((y0 + rows) / page.heightPx) * trimH;
-      drawOps.push(`q ${fmtNum(trimW)} 0 0 ${fmtNum(bandHpt)} ${fmtNum(layout.trimBox.x0)} ${fmtNum(bandYpt)} cm /${name} Do Q`);
-      bandIdx += 1;
+      const endRow = y0 + rows;
+      const bandTop = trimBox.y1 - (y0 / page.heightPx) * trimH;
+      const bandBottom = trimBox.y1 - (endRow / page.heightPx) * trimH;
+      drawImage(pixelBytes, page.widthPx, rows, trimBox.x0, bandBottom, trimBox.x1, bandTop);
+      if (!hasBleed) continue;
+
+      // Sample the converted band so bleed inherits its color space, alpha flattening and TAC.
+      const left = new Uint8Array(rows * channels);
+      const right = new Uint8Array(rows * channels);
+      for (let row = 0; row < rows; row += 1) {
+        const start = row * rowBytes;
+        const end = start + rowBytes;
+        left.set(pixelBytes.subarray(start, start + channels), row * channels);
+        right.set(pixelBytes.subarray(end - channels, end), row * channels);
+      }
+      drawImage(left, 1, rows, bleedBox.x0, bandBottom, trimBox.x0, bandTop);
+      drawImage(right, 1, rows, trimBox.x1, bandBottom, bleedBox.x1, bandTop);
+      if (y0 === 0) {
+        drawBleedRow(pixelBytes.subarray(0, rowBytes), trimBox.y1, bleedBox.y1);
+      }
+      if (endRow === page.heightPx) {
+        drawBleedRow(pixelBytes.subarray((rows - 1) * rowBytes, rows * rowBytes), bleedBox.y0, trimBox.y0);
+      }
     }
 
     // Crop marks strictly outside BleedBox
