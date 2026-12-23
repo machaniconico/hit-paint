@@ -49,6 +49,30 @@ describe('project serialization', () => {
     expect(Array.from(restored.layers[0].pixels!)).toEqual(Array.from(pixels));
   });
 
+  it('preserves the Base64 format across browser fallback chunk boundaries', () => {
+    const pixels = Uint8ClampedArray.from({ length: 8200 }, (_, index) => index % 256);
+    const doc = { ...docWith([rasterLayer({ pixels })]), width: 2050, height: 1 };
+    const expected = serializeProject(doc);
+    const nativeBuffer = globalThis.Buffer;
+    const nativeEncode = Object.getOwnPropertyDescriptor(Uint8Array.prototype, 'toBase64');
+    const nativeDecode = Object.getOwnPropertyDescriptor(Uint8Array, 'fromBase64');
+    let encoded: string;
+    let restored: PaintDocument;
+    try {
+      Reflect.deleteProperty(globalThis, 'Buffer');
+      Reflect.deleteProperty(Uint8Array.prototype, 'toBase64');
+      Reflect.deleteProperty(Uint8Array, 'fromBase64');
+      encoded = serializeProject(doc);
+      restored = deserializeProject(encoded);
+    } finally {
+      globalThis.Buffer = nativeBuffer;
+      if (nativeEncode) Object.defineProperty(Uint8Array.prototype, 'toBase64', nativeEncode);
+      if (nativeDecode) Object.defineProperty(Uint8Array, 'fromBase64', nativeDecode);
+    }
+    expect(encoded).toBe(expected);
+    expect(restored.layers[0].pixels).toEqual(pixels);
+  });
+
   it('round-trips shapeData, vectorData, and textData', () => {
     const layer = rasterLayer({
       id: 'editable',

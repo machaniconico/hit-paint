@@ -3,6 +3,7 @@ import { BLEND_MODES } from '../types';
 import type { Layer, PaintBook, PaintDocument } from '../types';
 import { fitsShapeVertexBudget } from '../vector/shape';
 import { decodeProjectValue, encodeProjectValue, repairLegacyShapeSides, type ShapeSideRepair } from './project';
+import { validTextOptions } from './text-data';
 
 // Chromium CanvasRenderingContextHost::IsValidImageSize bounds.
 const MAX_CANVAS_DIMENSION = 65535;
@@ -71,9 +72,7 @@ function validateEditableLayer(layer: Layer, isExtendedAdjustment?: (value: Laye
   const { textData, shapeData, vectorData, adjustment } = layer;
   if (textData !== undefined && (
     !isRecord(textData) || typeof textData.text !== 'string' || !finite(textData.x) || !finite(textData.y) || !validColor(textData.color)
-    || [textData.scale, textData.letterSpacing, textData.maxWidth].some((value) => value !== undefined && !finite(value))
-    || (textData.vertical !== undefined && typeof textData.vertical !== 'boolean')
-    || (textData.align !== undefined && !['left', 'center', 'right', 'justify'].includes(textData.align))
+    || !validTextOptions(textData)
     || (textData.pathPoints !== undefined && !validPathPoints(textData.pathPoints) && !validPath(textData.pathPoints))
   )) {
     throw new Error('Invalid book: malformed text layer data');

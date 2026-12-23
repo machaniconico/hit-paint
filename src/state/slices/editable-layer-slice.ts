@@ -156,6 +156,11 @@ function textLayerDataEquals(a: TextLayerData, b: TextLayerData): boolean {
     && a.y === b.y
     && a.scale === b.scale
     && a.letterSpacing === b.letterSpacing
+    && a.fontFamily === b.fontFamily
+    && a.fontSize === b.fontSize
+    && a.lineHeight === b.lineHeight
+    && a.bold === b.bold
+    && a.italic === b.italic
     && a.color.r === b.color.r
     && a.color.g === b.color.g
     && a.color.b === b.color.b
@@ -255,6 +260,11 @@ export const createEditableLayerSlice = <State extends EditableLayerState, Owner
     if (!layer?.pixels || !layer.textData) return;
 
     const textData = updateTextLayerData(layer.textData, patch);
+    if ('scale' in patch && textData.scale !== layer.textData.scale) {
+      // Imported PSD font size and leading describe the previous bitmap scale.
+      if (!('fontSize' in patch)) delete textData.fontSize;
+      if (!('lineHeight' in patch)) delete textData.lineHeight;
+    }
     const pixels = rasterizeTextLayer(textData, doc.width, doc.height);
     if (textLayerDataEquals(layer.textData, textData) && deps.pixelsEqual(layer.pixels, pixels)) return;
 

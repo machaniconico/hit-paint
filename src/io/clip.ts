@@ -45,6 +45,7 @@ import { BLEND_MODES } from '../types';
 
 import { validStrokeStyle } from './book';
 import { getSQL } from './sqlite';
+import { validTextOptions } from './text-data';
 
 // ---------------------------------------------------------------------------
 // Export
@@ -225,26 +226,17 @@ function parseTextData(value: SqlValue): TextLayerData | undefined {
   try {
     const parsed: unknown = JSON.parse(value);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
-    const { text, x, y, color, scale, letterSpacing } = parsed as {
-      text?: unknown;
-      x?: unknown;
-      y?: unknown;
-      color?: unknown;
-      scale?: unknown;
-      letterSpacing?: unknown;
-    };
+    const { text, x, y, color, pathPoints, ...options } = parsed as Record<string, unknown>;
     const parsedColor = parseTextColor(color);
-    if (typeof text !== 'string' || !isFiniteNumber(x) || !isFiniteNumber(y) || !parsedColor) {
+    if (typeof text !== 'string' || !isFiniteNumber(x) || !isFiniteNumber(y) || !parsedColor || !validTextOptions(options)) {
       return undefined;
     }
-    const textData: TextLayerData = { text, x, y, color: parsedColor };
-    if (scale !== undefined) {
-      if (!isFiniteNumber(scale)) return undefined;
-      textData.scale = scale;
-    }
-    if (letterSpacing !== undefined) {
-      if (!isFiniteNumber(letterSpacing)) return undefined;
-      textData.letterSpacing = letterSpacing;
+    const textData: TextLayerData = { ...options, text, x, y, color: parsedColor };
+    if (pathPoints !== undefined) {
+      const isPointArray = Array.isArray(pathPoints);
+      const path = parseVectorPath(isPointArray ? { points: pathPoints, closed: false } : pathPoints);
+      if (!path) return undefined;
+      textData.pathPoints = isPointArray ? path.points : path;
     }
     return textData;
   } catch {

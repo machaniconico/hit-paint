@@ -55,6 +55,12 @@ export interface TextLayerData {
   x: number;
   y: number;
   color: RGBA;
+  /** Typography metadata for editable text exchanged with PSD. */
+  fontFamily?: string;
+  fontSize?: number;
+  lineHeight?: number;
+  bold?: boolean;
+  italic?: boolean;
   scale?: number;
   letterSpacing?: number;
   align?: TextAlign;

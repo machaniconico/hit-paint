@@ -1,5 +1,6 @@
 import { BLEND_MODES, type PaintDocument, type Layer } from '../types';
 import { fitsShapeVertexBudget, Smax } from '../vector/shape';
+import { validTextOptions } from './text-data';
 
 export interface ShapeSideRepair {
   pageId: string;
@@ -14,9 +15,15 @@ export interface ProjectJSON {
 }
 
 const PROJECT_VERSION = 1;
-const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 const INVALID_BASE64_CHAR = /[^A-Za-z0-9+/]/;
 const LAYER_KINDS = ['raster', 'group', 'adjustment'] as const;
+// A multiple of 3 keeps padding confined to the final encoding chunk.
+const BASE64_BYTE_CHUNK = 8190;
+const BASE64_TEXT_CHUNK = BASE64_BYTE_CHUNK / 3 * 4;
+const base64Runtime = globalThis as typeof globalThis & {
+  btoa(binary: string): string;
+  atob(base64: string): string;
+};
 
 type BufferLike = Uint8Array & { toString(encoding?: string): string };
 
@@ -55,15 +62,8 @@ function encodeBase64(bytes: Uint8ClampedArray): string {
   }
 
   let output = '';
-  for (let i = 0; i < bytes.length; i += 3) {
-    const b0 = bytes[i];
-    const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
-    const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
-
-    output += BASE64_ALPHABET[b0 >> 2];
-    output += BASE64_ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)];
-    output += i + 1 < bytes.length ? BASE64_ALPHABET[((b1 & 0x0f) << 2) | (b2 >> 6)] : '=';
-    output += i + 2 < bytes.length ? BASE64_ALPHABET[b2 & 0x3f] : '=';
+  for (let i = 0; i < bytes.length; i += BASE64_BYTE_CHUNK) {
+    output += base64Runtime.btoa(String.fromCharCode(...bytes.subarray(i, i + BASE64_BYTE_CHUNK)));
   }
   return output;
 }
@@ -83,20 +83,12 @@ function decodeBase64(value: string): Uint8ClampedArray {
     return new Uint8ClampedArray(decoded.buffer, decoded.byteOffset, decoded.length);
   }
 
-  if (value.length === 0) return new Uint8ClampedArray(0);
-
   const bytes = new Uint8ClampedArray((value.length / 4) * 3 - padding);
   let offset = 0;
 
-  for (let i = 0; i < value.length; i += 4) {
-    const c0 = BASE64_ALPHABET.indexOf(value[i]);
-    const c1 = BASE64_ALPHABET.indexOf(value[i + 1]);
-    const c2 = value[i + 2] === '=' ? 0 : BASE64_ALPHABET.indexOf(value[i + 2]);
-    const c3 = value[i + 3] === '=' ? 0 : BASE64_ALPHABET.indexOf(value[i + 3]);
-
-    bytes[offset++] = (c0 << 2) | (c1 >> 4);
-    if (offset < bytes.length) bytes[offset++] = ((c1 & 0x0f) << 4) | (c2 >> 2);
-    if (offset < bytes.length) bytes[offset++] = ((c2 & 0x03) << 6) | c3;
+  for (let i = 0; i < value.length; i += BASE64_TEXT_CHUNK) {
+    const binary = base64Runtime.atob(value.slice(i, i + BASE64_TEXT_CHUNK));
+    for (let j = 0; j < binary.length; j++) bytes[offset++] = binary.charCodeAt(j);
   }
 
   return bytes;
@@ -199,6 +191,9 @@ function validateLayer(value: unknown, index: number): Layer {
   }
 
   validateOptionalData(value, 'textData', subject);
+  if (isRecord(value.textData) && !validTextOptions(value.textData)) {
+    fail(`Invalid project: ${subject}.textData has malformed text options`);
+  }
   validateOptionalData(value, 'vectorData', subject);
   validateOptionalData(value, 'shapeData', subject);
   validateOptionalData(value, 'adjustment', subject);
