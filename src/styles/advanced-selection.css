@@ -38,7 +38,7 @@ dialog.selection-transform {
   color: var(--studio-text); background: transparent; overflow: hidden;
 }
 .selection-transform::backdrop { background: transparent; }
-.transform-stage { position: absolute; inset: 0; overflow: hidden; touch-action: none; }
+.transform-stage { position: absolute; inset: 0; overflow: visible; touch-action: none; }
 .transform-box {
   position: absolute; transform-origin: 0 0; cursor: move;
   outline: 1px solid var(--studio-on-accent); box-shadow: 0 0 0 2px var(--studio-bg); touch-action: none;
@@ -54,7 +54,7 @@ dialog.selection-transform {
   content: ''; position: absolute; top: 16px; height: 16px; width: 1px; background: var(--studio-on-accent); box-shadow: 1px 0 var(--studio-bg);
 }
 .selection-transform footer {
-  position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); width: max-content; max-width: 96%;
+  position: absolute; bottom: 40px; left: 50%; transform: translateX(-50%); width: max-content; max-width: 96%;
   display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; padding: 8px 12px;
   border: 1px solid var(--studio-control-border); border-radius: 6px; font-size: 12px; background: var(--studio-surface);
 }

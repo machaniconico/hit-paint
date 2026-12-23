@@ -145,7 +145,7 @@
   border-color: var(--studio-accent);
 }
 
-.ex-btn:disabled { opacity: 0.45; cursor: default; }
+.ex-btn:disabled { opacity: 0.72; color: var(--studio-muted); border-color: var(--studio-border); cursor: default; }
 .ex-btn:focus-visible { outline: 2px solid var(--studio-accent); outline-offset: 1px; }
 
 .ex-btn.primary {
