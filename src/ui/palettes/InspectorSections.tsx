@@ -19,6 +19,7 @@ const LUT_PRESET_LABELS: Record<LutPresetName, string> = {
 };
 
 const PhotoLineartDialog = lazy(() => import('../PhotoLineartDialog'));
+const MeshWarpOverlay = lazy(() => import('../MeshWarpOverlay'));
 
 type EffectBrushKind = 'blur' | 'sharpen' | 'dodge' | 'burn';
 
@@ -100,6 +101,7 @@ export function InspectorSections() {
   const [effectBrushKind, setEffectBrushKind] = useState<EffectBrushKind>('blur');
   /** 抽出ダイアログの元レイヤー。null なら閉じている。 */
   const [lineartSource, setLineartSource] = useState<string | null>(null);
+  const [warpMode, setWarpMode] = useState<'mesh' | 'perspective' | null>(null);
 
   useEffect(() => {
     setCanvasW(s.doc.width);
@@ -214,31 +216,15 @@ export function InspectorSections() {
               <button className="mini wide" disabled={!canTransformActive}
                 onClick={() => s.rotateActiveLayer('180')}>180度</button>
               <button className="mini wide" disabled={!canTransformActive}
-                onClick={() => s.applyPerspective({
-                  x0: s.doc.width * 0.1,
-                  y0: 0,
-                  x1: s.doc.width * 0.9,
-                  y1: 0,
-                  x2: s.doc.width,
-                  y2: s.doc.height,
-                  x3: 0,
-                  y3: s.doc.height,
-                })}>パース変形</button>
+                aria-haspopup="dialog" onClick={() => setWarpMode('perspective')}>パース変形</button>
               <button className="mini wide" disabled={!canTransformActive}
-                onClick={() => {
-                  void import('../../tools/mesh-warp').then(({ createMeshGrid }) => {
-                    const grid = createMeshGrid(s.doc.width, s.doc.height, 2, 2);
-                    const center = grid.points[4];
-                    if (center) {
-                      center.x = Math.min(s.doc.width, center.x + Math.max(1, Math.floor(s.doc.width / 16)));
-                      center.y = Math.max(0, center.y - Math.max(1, Math.floor(s.doc.height / 20)));
-                    }
-                    s.applyMeshWarp(grid);
-                  }).catch((err: unknown) => {
-                    notifyStudio('メッシュワープに失敗しました: ' + (err instanceof Error ? err.message : String(err)), 'error');
-                  });
-                }}>メッシュワープ(デモ)</button>
+                aria-haspopup="dialog" onClick={() => setWarpMode('mesh')}>メッシュ変形</button>
             </div>
+            {warpMode && (
+              <LazyPart fallback={<span role="status">読み込み中…</span>}>
+                <MeshWarpOverlay key={warpMode} mode={warpMode} close={() => setWarpMode(null)} />
+              </LazyPart>
+            )}
       </Fold>
       <Fold title="整列" className="align-tools">
             <div className="align-grid">
