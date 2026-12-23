@@ -4,25 +4,20 @@
  * buffers ready for `convertLtRegion` (line art + screentone bands), with zero third-party deps.
  */
 import {
-  quatMul,
-  quatRotateVec,
+  computeMannequinBoneTransforms,
+  createMannequinProjection,
   vec3Add,
   vec3Dot,
   vec3Norm,
   vec3Scale,
   vec3Sub,
+  type BodyMorphParams,
   type MannequinScene,
-  type Quat,
   type Vec3,
 } from './mannequin';
 import type { LtGBuffer } from './lt-conversion';
 
-export interface BodyMorphParams {
-  readonly headScale?: number;
-  readonly shoulderWidth?: number;
-  readonly heightScale?: number;
-  readonly limbThickness?: number;
-}
+export type { BodyMorphParams } from './mannequin';
 
 export interface BoneGizmo2D {
   readonly id: string;
@@ -52,40 +47,11 @@ export function computeMannequinWorldBones(
   morph?: BodyMorphParams,
 ): WorldBoneSegment[] {
   const headScale = morph?.headScale ?? 1.0;
-  const shoulderW = morph?.shoulderWidth ?? 1.0;
-  const heightScale = morph?.heightScale ?? 1.0;
   const limbThick = morph?.limbThickness ?? 1.0;
-
-  const worldPos = new Map<string, Vec3>();
-  const worldRot = new Map<string, Quat>();
-  const segments: WorldBoneSegment[] = [];
-
-  for (let i = 0; i < scene.bones.length; i += 1) {
-    const b = scene.bones[i];
-    const pPos = b.parentId ? (worldPos.get(b.parentId) ?? { x: 0, y: 0, z: 0 }) : { x: 0, y: 0, z: 0 };
-    const pRot = b.parentId ? (worldRot.get(b.parentId) ?? { x: 0, y: 0, z: 0, w: 1 }) : { x: 0, y: 0, z: 0, w: 1 };
-
-    const scaledLocal: Vec3 = {
-      x: b.localPosition.x * (b.id.includes('Arm') || b.id.includes('Shoulder') ? shoulderW : 1),
-      y: b.localPosition.y * heightScale,
-      z: b.localPosition.z,
-    };
-    const start = vec3Add(pPos, quatRotateVec(pRot, scaledLocal));
-    const rot = quatMul(pRot, b.rotation);
-    const dir = b.id === 'head' || b.id === 'spine' || b.id === 'pelvis'
-      ? { x: 0, y: 1, z: 0 }
-      : { x: 0, y: -1, z: 0 };
-    const lenScale = b.id === 'head' ? headScale : heightScale;
-    const end = vec3Add(start, quatRotateVec(rot, vec3Scale(dir, b.lengthM * lenScale)));
-
-    worldPos.set(b.id, start);
-    worldRot.set(b.id, rot);
-
-    const baseRad = b.id === 'head' ? 0.11 * headScale : b.id === 'spine' || b.id === 'pelvis' ? 0.13 * limbThick : 0.055 * limbThick;
-    segments.push({ id: b.id, objectId: i + 1, start, end, radiusM: baseRad });
-  }
-
-  return segments;
+  return computeMannequinBoneTransforms(scene, morph).map(({ bone: { id }, start, end }, i) => {
+    const radiusM = id === 'head' ? 0.11 * headScale : id === 'spine' || id === 'pelvis' ? 0.13 * limbThick : 0.055 * limbThick;
+    return { id, objectId: i + 1, start, end, radiusM };
+  });
 }
 
 /** 骨の半径を差し替え、胸・鎖骨・腰を足す。補助部位は親の objectId を共有し、余分な境界線を出さない。 */
@@ -128,19 +94,10 @@ export function projectMannequinGizmos(
   morph?: BodyMorphParams,
 ): BoneGizmo2D[] {
   const segments = computeMannequinWorldBones(scene, morph);
-  const camPos = scene.camera.position;
-  const focal = (height * 0.5) / Math.tan(((scene.camera.fovYDeg * Math.PI) / 180) * 0.5);
-  const cx = width * 0.5;
-  const cy = height * 0.5;
+  const { project } = createMannequinProjection(scene.camera, width, height);
   return segments.map((seg) => {
-    const rel = vec3Sub(seg.end, camPos);
-    const z = Math.max(0.1, -rel.z);
-    return {
-      id: seg.id,
-      x: cx + (rel.x * focal) / z,
-      y: cy - (rel.y * focal) / z,
-      depth: z,
-    };
+    const { sx, sy, z } = project(seg.end);
+    return { id: seg.id, x: sx, y: sy, depth: z };
   });
 }
 
@@ -172,21 +129,8 @@ export function renderMannequinToGBuffer(
 
   const bones = computeMannequinWorldBones(scene, opts?.morph);
   const segments = opts?.radiusFor ? shapeBody(bones, opts.radiusFor) : bones;
-  const camPos = scene.camera.position;
-  const focal = (height * 0.5) / Math.tan(((scene.camera.fovYDeg * Math.PI) / 180) * 0.5);
+  const { project, focal } = createMannequinProjection(scene.camera, width, height);
   const light = vec3Norm(scene.lightDir);
-  const cx = width * 0.5;
-  const cy = height * 0.5;
-
-  const project = (p: Vec3) => {
-    const rel = vec3Sub(p, camPos);
-    const z = Math.max(0.1, -rel.z);
-    return {
-      sx: cx + (rel.x * focal) / z,
-      sy: cy - (rel.y * focal) / z,
-      z,
-    };
-  };
 
   for (const seg of segments) {
     const a = project(seg.start);

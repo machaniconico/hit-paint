@@ -57,6 +57,13 @@ export interface MannequinScene {
   readonly lightDir: Vec3;
 }
 
+export interface BodyMorphParams {
+  readonly headScale?: number;
+  readonly shoulderWidth?: number;
+  readonly heightScale?: number;
+  readonly limbThickness?: number;
+}
+
 export function vec3Add(a: Vec3, b: Vec3): Vec3 {
   return { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z };
 }
@@ -134,6 +141,47 @@ export function quatMul(a: Quat, b: Quat): Quat {
     y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
     z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
   });
+}
+
+const inverseRotation = ({ x, y, z, w }: Quat): Quat => ({ x: -x, y: -y, z: -z, w });
+
+/** Shared forward kinematics for posing and capsule rendering. Bones are ordered parent-first. */
+export function computeMannequinBoneTransforms(scene: MannequinScene, morph?: BodyMorphParams) {
+  const heightScale = morph?.heightScale ?? 1;
+  const shoulderWidth = morph?.shoulderWidth ?? 1;
+  const world = new Map<string, { start: Vec3; rotation: Quat }>();
+  return scene.bones.map((bone) => {
+    const parent = bone.parentId ? world.get(bone.parentId) : undefined;
+    const parentRotation = parent?.rotation ?? { x: 0, y: 0, z: 0, w: 1 };
+    const local = {
+      x: bone.localPosition.x * (bone.id.includes('Arm') || bone.id.includes('Shoulder') ? shoulderWidth : 1),
+      y: bone.localPosition.y * heightScale,
+      z: bone.localPosition.z,
+    };
+    const start = vec3Add(parent?.start ?? { x: 0, y: 0, z: 0 }, quatRotateVec(parentRotation, local));
+    const rotation = quatMul(parentRotation, bone.rotation);
+    const up = bone.id === 'head' || bone.id === 'spine' || bone.id === 'pelvis';
+    const length = bone.lengthM * (bone.id === 'head' ? (morph?.headScale ?? 1) : heightScale);
+    const end = vec3Add(start, quatRotateVec(rotation, { x: 0, y: up ? length : -length, z: 0 }));
+    world.set(bone.id, { start, rotation });
+    return { bone, start, end, parentRotation };
+  });
+}
+
+/** Perspective used by the software renderer, including its near-depth clamp. */
+export function createMannequinProjection({ position, fovYDeg }: MannequinScene['camera'], width: number, height: number) {
+  const focal = (height * 0.5) / Math.tan(((fovYDeg * Math.PI) / 180) * 0.5);
+  const cx = width * 0.5;
+  const cy = height * 0.5;
+  const depthAt = (worldZ: number) => Math.max(0.1, position.z - worldZ);
+  return {
+    focal,
+    project(point: Vec3) {
+      const z = depthAt(point.z);
+      return { sx: cx + ((point.x - position.x) * focal) / z, sy: cy - ((point.y - position.y) * focal) / z, z };
+    },
+    metersPerPixel: (worldZ: number) => depthAt(worldZ) / focal,
+  };
 }
 
 /**
@@ -417,21 +465,41 @@ export function mannequinBoneRadius(boneId: string, physique: MannequinPhysique)
   }
 }
 
+export type MannequinIkLimb = 'handL' | 'handR' | 'footL' | 'footR';
+
+const IK_CHAINS = [
+  ['handL', 'upperArmL', 'foreArmL', { x: -1, y: 0, z: -1 }],
+  ['handR', 'upperArmR', 'foreArmR', { x: 1, y: 0, z: -1 }],
+  ['footL', 'thighL', 'shinL', { x: 0, y: 0, z: 1 }],
+  ['footR', 'thighR', 'shinR', { x: 0, y: 0, z: 1 }],
+] as const satisfies readonly (readonly [MannequinIkLimb, string, string, Vec3])[];
+
+export function getMannequinLimbPositions(scene: MannequinScene): Partial<Record<MannequinIkLimb, Vec3>> {
+  const transforms = computeMannequinBoneTransforms(scene);
+  const positions: Partial<Record<MannequinIkLimb, Vec3>> = {};
+  for (const [limb, , lowerId] of IK_CHAINS) {
+    const lower = transforms.find(({ bone }) => bone.id === lowerId);
+    if (lower) positions[limb] = lower.end;
+  }
+  return positions;
+}
+
 export interface MannequinPose {
   readonly armLeftDeg: number;
   readonly armRightDeg: number;
   readonly headTiltDeg: number;
   readonly camDistM: number;
+  readonly ikTargets?: Partial<Record<MannequinIkLimb, Vec3>>;
 }
 
-/** 腕・頭の傾きとカメラ距離を反映する。3D プレビューと LT 変換で共有する。 */
+/** 腕・頭の傾き、IK とカメラ距離を反映する。3D プレビューと LT 変換で共有する。 */
 export function poseMannequin(scene: MannequinScene, pose: MannequinPose): MannequinScene {
   const degByBone: Record<string, number> = {
     upperArmL: pose.armLeftDeg,
     upperArmR: -pose.armRightDeg,
     head: pose.headTiltDeg,
   };
-  return {
+  const posed = {
     ...scene,
     camera: { ...scene.camera, position: { ...scene.camera.position, z: pose.camDistM } },
     bones: scene.bones.map((b) =>
@@ -439,6 +507,28 @@ export function poseMannequin(scene: MannequinScene, pose: MannequinPose): Manne
         ? { ...b, rotation: quatFromAxisAngle({ x: 0, y: 0, z: 1 }, (degByBone[b.id] * Math.PI) / 180) }
         : b,
     ),
+  };
+  if (!pose.ikTargets || Object.keys(pose.ikTargets).length === 0) return posed;
+
+  const transforms = computeMannequinBoneTransforms(posed);
+  const rotations = new Map<string, Quat>();
+  for (const [limb, upperId, lowerId, pole] of IK_CHAINS) {
+    const target = pose.ikTargets[limb];
+    if (!target || ![target.x, target.y, target.z].every(Number.isFinite)) continue;
+    const upper = transforms.find(({ bone }) => bone.id === upperId);
+    const lower = posed.bones.find((bone) => bone.id === lowerId);
+    if (!upper || !lower) continue;
+
+    const { upperRot, lowerRot } = solveTwoBoneIK(upper.start, upper.bone.lengthM, lower.lengthM, target, pole);
+    const upperLocal = quatMul(inverseRotation(upper.parentRotation), upperRot);
+    // The solver returns a world-space bend. Express it in the upper bone's local frame.
+    const lowerLocal = quatMul(inverseRotation(upperRot), quatMul(lowerRot, upperRot));
+    rotations.set(upperId, upper.bone.limit ? clampSwingTwist(upperLocal, upper.bone.limit) : upperLocal);
+    rotations.set(lowerId, lower.limit ? clampSwingTwist(lowerLocal, lower.limit) : lowerLocal);
+  }
+  return {
+    ...posed,
+    bones: posed.bones.map((bone) => ({ ...bone, rotation: rotations.get(bone.id) ?? bone.rotation })),
   };
 }
 

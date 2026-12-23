@@ -263,6 +263,16 @@ describe('AC-01 Dark Graphite form controls', () => {
     click(pressure);
   });
 
+  it('keeps mannequin IK handles at 20px while coarse-pointer dock buttons use 44px minimums', () => {
+    fixtures.innerHTML = '<aside class="ex-dock"><button class="ex-ik-handle"></button><button></button></aside>';
+    const [handle, button] = fixtures.querySelectorAll('button');
+
+    expect(computed(handle, { coarse: true })).toMatchObject({
+      width: '20px', height: '20px', 'min-width': '0', 'min-height': '0',
+    });
+    expect(computed(button, { coarse: true })).toMatchObject({ 'min-width': '44px', 'min-height': '44px' });
+  });
+
   it('AC-01: restyles selects, text, number and textarea fields for both the inspector and the EX dock', () => {
     for (const context of contexts()) {
       for (const key of ['select', 'text', 'number', 'textarea'] as const) {

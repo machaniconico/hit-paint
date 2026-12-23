@@ -2,24 +2,40 @@
  * 3D デッサン人形の性別ベース切替・2D 体型パッド・腰幅/手足長スライダーと体型プレビュー。
  * ExStudioDock(遅延ロード)からだけ読み込む。
  */
-import { useEffect, useRef, type Dispatch, type KeyboardEvent, type PointerEvent, type SetStateAction } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, type Dispatch, type KeyboardEvent, type PointerEvent, type SetStateAction } from 'react';
 import {
   applyPhysiqueToMannequin,
   createDefaultMannequin,
+  createMannequinProjection,
+  getMannequinLimbPositions,
   MANNEQUIN_GENDER_PRESETS,
   mannequinBoneRadius,
   poseMannequin,
   type MannequinGender,
+  type MannequinIkLimb,
   type MannequinPhysique,
   type MannequinPose,
+  type Vec3,
 } from '../../domain/scene3d/mannequin';
 
 type SetPhysique = Dispatch<SetStateAction<MannequinPhysique>>;
+type SetIkTargets = Dispatch<SetStateAction<Partial<Record<MannequinIkLimb, Vec3>>>>;
 
 const GENDERS: readonly (readonly [MannequinGender, string])[] = [['male', '男性'], ['female', '女性'], ['child', '子供']];
 const PREVIEW_W = 140;
 const PREVIEW_H = 180;
 const PAD_STEP = 0.1;
+const IK_HANDLE_RADIUS = 10;
+const IK_HANDLES = [['handL', '左手IK'], ['handR', '右手IK'], ['footL', '左足IK'], ['footR', '右足IK']] as const;
+const IK_DIRECTIONS: Partial<Record<string, readonly [number, number]>> = {
+  ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1],
+};
+
+interface IkDrag {
+  readonly button: HTMLButtonElement;
+  readonly pointerId: number;
+  readonly moveTo: (clientX: number, clientY: number) => void;
+}
 
 const clampAxis = (v: number) => Math.round(Math.max(-1, Math.min(1, v)) * 100) / 100;
 const signed = (v: number) => `${v > 0 ? '+' : ''}${v.toFixed(2)}`;
@@ -122,9 +138,66 @@ function PhysiquePad({ physique, onChange }: { physique: MannequinPhysique; onCh
   );
 }
 
-function PhysiquePreview({ physique, pose }: { physique: MannequinPhysique; pose: MannequinPose }) {
+function PhysiquePreview({ physique, pose, onIkTargetsChange }: {
+  physique: MannequinPhysique;
+  pose: MannequinPose;
+  onIkTargetsChange: SetIkTargets;
+}) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const { armLeftDeg, armRightDeg, headTiltDeg, camDistM } = pose;
+  const dragRef = useRef<IkDrag | null>(null);
+  const { armLeftDeg, armRightDeg, headTiltDeg, camDistM, ikTargets } = pose;
+  const base = useMemo(() => applyPhysiqueToMannequin(createDefaultMannequin('mannequin-preview'), physique), [physique]);
+  const scene = useMemo(() => poseMannequin(base, { armLeftDeg, armRightDeg, headTiltDeg, camDistM, ikTargets }),
+    [base, armLeftDeg, armRightDeg, headTiltDeg, camDistM, ikTargets]);
+  const positions = getMannequinLimbPositions(scene);
+  const projection = createMannequinProjection(scene.camera, PREVIEW_W, PREVIEW_H);
+
+  const finishDrag = () => {
+    const drag = dragRef.current;
+    dragRef.current = null;
+    if (drag?.button.hasPointerCapture(drag.pointerId)) drag.button.releasePointerCapture(drag.pointerId);
+  };
+  useLayoutEffect(() => finishDrag, []);
+
+  const setTarget = (limb: MannequinIkLimb, target: Vec3) =>
+    onIkTargetsChange((previous) => ({ ...previous, [limb]: target }));
+
+  const startDrag = (event: PointerEvent<HTMLButtonElement>, limb: MannequinIkLimb, point: Vec3) => {
+    if (event.button !== 0 || dragRef.current) return;
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return;
+    const { currentTarget: button, pointerId, clientX, clientY } = event;
+    button.setPointerCapture(pointerId);
+    button.focus({ preventScroll: true });
+    const scale = projection.metersPerPixel(point.z);
+    const scaleX = scale * PREVIEW_W / rect.width;
+    const scaleY = scale * PREVIEW_H / rect.height;
+    dragRef.current = {
+      button,
+      pointerId,
+      moveTo: (x, y) => setTarget(limb, { x: point.x + (x - clientX) * scaleX, y: point.y - (y - clientY) * scaleY, z: point.z }),
+    };
+  };
+
+  const dragFor = ({ currentTarget, pointerId }: PointerEvent<HTMLButtonElement>) => {
+    const drag = dragRef.current;
+    return drag?.button === currentTarget && drag.pointerId === pointerId ? drag : null;
+  };
+
+  const endDrag = (event: PointerEvent<HTMLButtonElement>) => {
+    if (dragFor(event)) finishDrag();
+  };
+
+  const nudge = (event: KeyboardEvent<HTMLButtonElement>, limb: MannequinIkLimb, point: Vec3) => {
+    const direction = IK_DIRECTIONS[event.key];
+    if (!direction) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (dragRef.current) return;
+    const [dx, dy] = direction;
+    const step = event.shiftKey ? 0.05 : 0.01;
+    setTarget(limb, { x: point.x + dx * step, y: point.y + dy * step, z: point.z });
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -136,10 +209,6 @@ function PhysiquePreview({ physique, pose }: { physique: MannequinPhysique; pose
       if (!ctx || typeof ctx.createImageData !== 'function') return;
       const img = ctx.createImageData(PREVIEW_W, PREVIEW_H);
       if (!img?.data) return;
-      const scene = poseMannequin(
-        applyPhysiqueToMannequin(createDefaultMannequin('mannequin-preview'), physique),
-        { armLeftDeg, armRightDeg, headTiltDeg, camDistM },
-      );
       const gbuf = renderMannequinToGBuffer(scene, PREVIEW_W, PREVIEW_H, {
         radiusFor: (id) => mannequinBoneRadius(id, physique),
       });
@@ -152,17 +221,58 @@ function PhysiquePreview({ physique, pose }: { physique: MannequinPhysique; pose
       ctx.putImageData(img, 0, 0);
     }).catch((err: unknown) => console.error(err));
     return () => { cancelled = true; };
-  }, [physique, armLeftDeg, armRightDeg, headTiltDeg, camDistM]);
+  }, [physique, scene]);
 
-  return <canvas ref={canvasRef} className="ex-physique-preview" width={PREVIEW_W} height={PREVIEW_H} role="img" aria-label="3D人形プレビュー" />;
+  return (
+    <>
+      <div className="ex-physique-preview">
+        <canvas ref={canvasRef} width={PREVIEW_W} height={PREVIEW_H} role="img" aria-label="3D人形プレビュー" />
+        {IK_HANDLES.map(([limb, label]) => {
+          const point = positions[limb];
+          if (!point) return null;
+          const { sx, sy } = projection.project(point);
+          // Keep clipped joints within reach when the preview camera is zoomed in.
+          const left = Math.max(IK_HANDLE_RADIUS, Math.min(PREVIEW_W - IK_HANDLE_RADIUS, sx));
+          const top = Math.max(IK_HANDLE_RADIUS, Math.min(PREVIEW_H - IK_HANDLE_RADIUS, sy));
+          return (
+            <button
+              key={limb}
+              type="button"
+              className="ex-ik-handle"
+              aria-label={label}
+              aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Shift+ArrowLeft Shift+ArrowRight Shift+ArrowUp Shift+ArrowDown"
+              title={label}
+              data-active={ikTargets?.[limb] !== undefined}
+              style={{ left, top }}
+              onPointerDown={(event) => startDrag(event, limb, point)}
+              onPointerMove={(event) => dragFor(event)?.moveTo(event.clientX, event.clientY)}
+              onPointerUp={endDrag}
+              onPointerCancel={endDrag}
+              onLostPointerCapture={endDrag}
+              onKeyDown={(event) => nudge(event, limb, point)}
+            />
+          );
+        })}
+      </div>
+      <button
+        type="button"
+        className="ex-btn ex-ik-reset"
+        disabled={!IK_HANDLES.some(([limb]) => ikTargets?.[limb] !== undefined)}
+        onClick={() => { finishDrag(); onIkTargetsChange({}); }}
+      >
+        IKリセット
+      </button>
+    </>
+  );
 }
 
 /** カード先頭: 性別ベース切替・体型プレビュー・2D 体型パッド。 */
-export function MannequinBodyPicker({ physique, pose, onChange, onStatus }: {
+export function MannequinBodyPicker({ physique, pose, onChange, onStatus, onIkTargetsChange }: {
   physique: MannequinPhysique;
   pose: MannequinPose;
   onChange: SetPhysique;
   onStatus(message: string): void;
+  onIkTargetsChange: SetIkTargets;
 }) {
   return (
     <>
@@ -183,7 +293,7 @@ export function MannequinBodyPicker({ physique, pose, onChange, onStatus }: {
           </button>
         ))}
       </div>
-      <PhysiquePreview physique={physique} pose={pose} />
+      <PhysiquePreview physique={physique} pose={pose} onIkTargetsChange={onIkTargetsChange} />
       <PhysiquePad physique={physique} onChange={onChange} />
     </>
   );

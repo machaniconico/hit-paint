@@ -47,7 +47,9 @@ import {
   MANNEQUIN_GENDER_PRESETS,
   mannequinBoneRadius,
   poseMannequin,
+  type MannequinIkLimb,
   type MannequinPhysique,
+  type Vec3,
 } from '../../domain/scene3d/mannequin';
 import { undoRedoWithOrder } from '../layer-groups';
 import {
@@ -326,6 +328,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   const [armRightDeg, setArmRightDeg] = useState(0);
   const [headTiltDeg, setHeadTiltDeg] = useState(0);
   const [camDistM, setCamDistM] = useState(3.0);
+  const [ikTargets, setIkTargets] = useState<Partial<Record<MannequinIkLimb, Vec3>>>({});
   const [objYawDeg, setObjYawDeg] = useState(28);
   const [objPitchDeg, setObjPitchDeg] = useState(18);
   const [cmykPdfMode, setCmykPdfMode] = useState(true);
@@ -997,7 +1000,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
     const { width, height } = useStore.getState().doc;
     const scene = poseMannequin(
       applyPhysiqueToMannequin(createDefaultMannequin('mannequin-lt'), physique),
-      { armLeftDeg, armRightDeg, headTiltDeg, camDistM },
+      { armLeftDeg, armRightDeg, headTiltDeg, camDistM, ikTargets },
     );
 
     const gbuf = renderMannequinToGBuffer(scene, width, height, {
@@ -1202,11 +1205,23 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   };
 
   const applyPosePreset = (preset: 'stand' | 'action' | 'raise' | 'lookup') => {
+    setIkTargets({});
     if (preset === 'stand') { setArmLeftDeg(0); setArmRightDeg(0); setHeadTiltDeg(0); setCamDistM(3.0); }
     else if (preset === 'action') { setArmLeftDeg(-55); setArmRightDeg(70); setHeadTiltDeg(-15); setCamDistM(2.6); }
     else if (preset === 'raise') { setArmLeftDeg(-85); setArmRightDeg(-85); setHeadTiltDeg(10); setCamDistM(3.2); }
     else { setArmLeftDeg(20); setArmRightDeg(20); setHeadTiltDeg(-30); setCamDistM(2.2); }
     setStatusMsg(`3Dポーズ適用: ${preset}`);
+  };
+
+  const setArmPose = (hand: 'handL' | 'handR', degrees: number) => {
+    const setDegrees = hand === 'handL' ? setArmLeftDeg : setArmRightDeg;
+    setDegrees(degrees);
+    setIkTargets((previous) => {
+      if (!previous[hand]) return previous;
+      const next = { ...previous };
+      delete next[hand];
+      return next;
+    });
   };
 
   const exportAnim = async (mode: 'sequence' | 'bundle' | 'browser') => {
@@ -1824,17 +1839,18 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
               <h4>3D デッサン人形ポーズ → LT 変換</h4>
               <MannequinBodyPicker
                 physique={physique}
-                pose={{ armLeftDeg, armRightDeg, headTiltDeg, camDistM }}
+                pose={{ armLeftDeg, armRightDeg, headTiltDeg, camDistM, ikTargets }}
                 onChange={setPhysique}
                 onStatus={setStatusMsg}
+                onIkTargetsChange={setIkTargets}
               />
               <label className="ex-row">
                 <span>左腕 ({armLeftDeg}°)</span>
-                <input type="range" aria-label="3D左腕" min={-90} max={90} value={armLeftDeg} onChange={(e) => setArmLeftDeg(Number(e.target.value))} />
+                <input type="range" aria-label="3D左腕" min={-90} max={90} value={armLeftDeg} onChange={(e) => setArmPose('handL', Number(e.target.value))} />
               </label>
               <label className="ex-row">
                 <span>右腕 ({armRightDeg}°)</span>
-                <input type="range" aria-label="3D右腕" min={-90} max={90} value={armRightDeg} onChange={(e) => setArmRightDeg(Number(e.target.value))} />
+                <input type="range" aria-label="3D右腕" min={-90} max={90} value={armRightDeg} onChange={(e) => setArmPose('handR', Number(e.target.value))} />
               </label>
               <label className="ex-row">
                 <span>頭傾き ({headTiltDeg}°)</span>

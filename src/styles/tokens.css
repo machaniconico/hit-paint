@@ -171,9 +171,41 @@
 /* 3D 人形の体型プレビューと 2D 体型パッド(細身↔ふくよか × 華奢↔筋肉質) */
 .ex-physique-preview {
   align-self: center;
+  position: relative;
   background: var(--studio-bg);
   border: 1px solid var(--studio-border);
 }
+.ex-physique-preview canvas { display: block; }
+.ex-ik-handle {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  transform: translate(-50%, -50%);
+  cursor: grab;
+  touch-action: none;
+}
+.ex-ik-handle::after {
+  content: '';
+  width: 9px;
+  height: 9px;
+  border: 1px solid var(--studio-text);
+  border-radius: 50%;
+  background: var(--studio-bg);
+  pointer-events: none;
+}
+.ex-ik-handle:hover::after, .ex-ik-handle[data-active='true']::after {
+  background: var(--studio-accent);
+  border-color: var(--studio-bg);
+}
+.ex-ik-handle:active { cursor: grabbing; }
+.ex-ik-handle:focus-visible { z-index: 1; outline: 2px solid var(--studio-accent); }
+.ex-ik-reset { align-self: center; }
 .ex-physique {
   display: grid;
   grid-template-columns: auto 132px auto;
