@@ -34,6 +34,10 @@ export function Canvas() {
   const strokeOverlayRef = useRef<HTMLCanvasElement | null>(null);
   const overlayModRef = useRef<typeof import('./canvas-overlays') | null>(null);
   const gpuPresenterRef = useRef<import('./canvas-overlays').ZeroReadbackViewportPresenter | null>(null);
+  const lastDirtyRectRef = useRef<{
+    rev: number;
+    rect: { x: number; y: number; width: number; height: number };
+  } | null>(null);
   const gpuReadyRef = useRef(false);
   const hoverPtRef = useRef<{ x: number; y: number } | null>(null);
   const antsPhaseRef = useRef(0);
@@ -85,7 +89,10 @@ export function Canvas() {
   // Recomposite only when actual compositor inputs change (not on selection-only doc updates).
   useEffect(() => {
     const presenter = gpuPresenterRef.current;
-    if (presenter && presenter.setDocument(doc, doc.activeLayerId)) {
+    const pending = lastDirtyRectRef.current;
+    lastDirtyRectRef.current = null;
+    const dirtyRect = pending?.rev === rev ? pending.rect : null;
+    if (presenter && presenter.setDocument(doc, doc.activeLayerId, dirtyRect)) {
       gpuReadyRef.current = true;
       return;
     }
@@ -406,7 +413,23 @@ export function Canvas() {
     if (g?.type === 'rect') Object.assign(g, g.marquee(docPoint(e), e, space.current));
     if (g?.type === 'boundary') { const p = docPoint(e); g.lastX = p.x; g.lastY = p.y; }
     if (g) { finishGesture(); }
-    else if (isStroking) endStroke();
+    else if (isStroking) {
+      const stroke = getActiveStrokeForPreview();
+      // Stabilization and post-correction can change the bounds during finishStroke.
+      const capture = () => {
+        const b = stroke && !stroke.coverageExposed && stroke.engine.width === doc.width
+          && stroke.engine.height === doc.height && stroke.engine.getBounds();
+        lastDirtyRectRef.current = b ? { rev: rev + 1, rect: { x: b.x, y: b.y, width: b.w, height: b.h } } : null;
+      };
+      capture();
+      try {
+        if (endStroke() === 'ignored:staleGesture') lastDirtyRectRef.current = null;
+        else if (lastDirtyRectRef.current) capture();
+      } catch (error) {
+        lastDirtyRectRef.current = null;
+        throw error;
+      }
+    }
     try { canvasRef.current!.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
   };
 

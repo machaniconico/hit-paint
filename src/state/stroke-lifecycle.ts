@@ -11,6 +11,8 @@ import { paintLiquifyDab } from './slices/raster-slice';
 import { scheduleSnapshotRelease, tryCopyStrokeDestination } from './snapshot-timer';
 import { matchesFrame, type FrameOwner, type GetAppState, type MaskStroke, type PageHistory, type SetAppState, type StoreStage } from './state-publication';
 
+const SNAPSHOT_COW_THRESHOLD = 1024 * 1024;
+
 export function createStrokeLifecycle(
   getRawState: GetAppState,
   getHistory: () => PageHistory,
@@ -21,7 +23,7 @@ export function createStrokeLifecycle(
     owner: FrameOwner;
     engine: StoreStrokeEngineBase;
     layerId: LayerId;
-    before: Uint8ClampedArray; // snapshot for undo
+    before: Uint8ClampedArray | null; // null borrows the live layer until commit
     pixelsAtStart: Uint8ClampedArray;
     color: RGBA;
     /**
@@ -42,13 +44,45 @@ export function createStrokeLifecycle(
 
   /** 可変なライブストローク状態を返す。呼び出し時点で現ストロークを露出済みとして扱う。 */
   const getActiveStroke = () => {
-    if (activeStroke) activeStroke.coverageExposed = true;
-    return activeStroke;
+    if (activeStroke) {
+      activeStroke.before ??= activeStroke.pixelsAtStart.slice();
+      activeStroke.coverageExposed = true;
+    }
+    return activeStroke as (StrokeContext & { before: Uint8ClampedArray }) | null;
   };
+
+  // A caller may already hold the published array and bulk-write it during
+  // a stroke. Intercept only that instance, and detach before publication.
+  // Direct index or subarray writers must call getActiveStroke first.
+  let unguard: (() => void) | undefined;
+  function guardWrites() {
+    if (!activeStroke || activeStroke.before) return;
+    const pixels = activeStroke.pixelsAtStart;
+    if (!Object.isExtensible(pixels)) return;
+    const remove: (() => void)[] = [];
+    for (const key of ['set', 'fill', 'copyWithin', 'reverse', 'sort'] as const) {
+      if (Object.getOwnPropertyDescriptor(pixels, key)) continue;
+      const original = pixels[key];
+      function write(this: Uint8ClampedArray, ...args: unknown[]) {
+        if (this === pixels && activeStroke?.pixelsAtStart === pixels) getActiveStroke();
+        return Reflect.apply(original, this, args);
+      }
+      Object.defineProperty(pixels, key, { value: write, configurable: true, writable: true });
+      remove.push(() => { if (pixels[key] === write) Reflect.deleteProperty(pixels, key); });
+    }
+    unguard = () => remove.forEach(fn => fn());
+  }
+
+  function clearActiveStrokes() {
+    unguard?.();
+    unguard = undefined;
+    activeStroke = activeLiquifyStroke = null;
+  }
+
   /** 描画プレビュー専用(読み取りのみ)。before は再利用専用で非公開のため含めない。 */
-  const getActiveStrokeForPreview = (): { engine: StrokePreview; color: RGBA } | null => {
+  const getActiveStrokeForPreview = (): { engine: StrokePreview; color: RGBA; coverageExposed: boolean } | null => {
     if (!activeStroke) return null;
-    return { engine: activeStroke.engine.preview, color: activeStroke.color };
+    return { engine: activeStroke.engine.preview, color: activeStroke.color, coverageExposed: activeStroke.coverageExposed };
   };
 
   /**
@@ -58,7 +92,6 @@ export function createStrokeLifecycle(
    * paying for a fresh `slice`. At most one unexposed buffer is kept, bounded in size,
    * and dropped after a short idle window or on page/workspace switch.
    */
-  const SNAPSHOT_PARK_LIMIT = 64 * 1024 * 1024;
   const SNAPSHOT_IDLE_MS = 750;
   let parkedSnapshot: Uint8ClampedArray | null = null;
   let cancelSnapshotRelease: (() => void) | undefined;
@@ -70,7 +103,6 @@ export function createStrokeLifecycle(
   }
 
   function parkSnapshot(buffer: Uint8ClampedArray): void {
-    if (buffer.length > SNAPSHOT_PARK_LIMIT) return;
     clearParkedSnapshot();
     parkedSnapshot = buffer;
     cancelSnapshotRelease = scheduleSnapshotRelease(() => {
@@ -84,7 +116,7 @@ export function createStrokeLifecycle(
   function captureStrokeSnapshot(pixels: Uint8ClampedArray): Uint8ClampedArray {
     const parked = parkedSnapshot;
     clearParkedSnapshot();
-    if (parked !== null && parked.length === pixels.length) {
+    if (parked?.length === pixels.length) {
       parked.set(pixels);
       return parked;
     }
@@ -111,13 +143,14 @@ export function createStrokeLifecycle(
       return;
     }
     const strokes = [activeStroke, activeLiquifyStroke] as const;
-    activeStroke = activeLiquifyStroke = null;
+    clearActiveStrokes();
     try {
       set({ ...patch, isStroking: false, previewRev: closing ? state.previewRev : state.previewRev + 1 },
         undefined, stage);
     } catch (error) {
       if (getRawState() === state) {
         [activeStroke, activeLiquifyStroke] = strokes;
+        guardWrites();
       }
       throw error;
     }
@@ -135,18 +168,18 @@ export function createStrokeLifecycle(
   ): Pick<AppState, 'beginStroke' | 'extendStroke' | 'endStroke'> {
     // Build replay separately from publication so bounded diffs retain only their changed bytes.
     function rasterStrokeCommand(
-      get: GetAppState,
-      set: SetAppState,
       owner: FrameOwner,
       layerId: LayerId,
       label: string,
       before: Uint8ClampedArray,
       after: Uint8ClampedArray,
-      reuseBefore: boolean,
+      release: typeof parkSnapshot | undefined,
+      borrowed: boolean,
+      range?: { start: number; end: number },
     ) {
       const pixelLength = after.length;
       let replayPixels: Uint8ClampedArray | undefined;
-      const command = pixelDiffCommand(label, () => replayPixels, before, after, reuseBefore ? parkSnapshot : undefined);
+      const command = pixelDiffCommand(label, () => replayPixels, before, after, release, range, borrowed);
       const replay = (apply: () => unknown) => replaceOwnedLayer(get, set, owner, layerId, (target) => {
         if (target.pixels?.length !== pixelLength) return undefined;
         replayPixels = target.pixels.slice();
@@ -183,7 +216,7 @@ export function createStrokeLifecycle(
         if (maskEditMode) {
           return paintLayerMaskDab(get, set, s.x, s.y, true);
         }
-        activeStroke = activeLiquifyStroke = null;
+        clearActiveStrokes();
         if (tool === 'liquify') {
           activeLiquifyStroke = {
             owner,
@@ -207,11 +240,12 @@ export function createStrokeLifecycle(
           owner,
           engine,
           layerId: layer.id,
-          before: captureStrokeSnapshot(layer.pixels),
+          before: layer.pixels.length < SNAPSHOT_COW_THRESHOLD ? captureStrokeSnapshot(layer.pixels) : null,
           pixelsAtStart: layer.pixels,
           color: primary,
           coverageExposed: false,
         };
+        guardWrites();
         set({ isStroking: true, previewRev: get().previewRev + 1 }, undefined, { mask: null });
       },
       extendStroke: (s) => {
@@ -254,13 +288,17 @@ export function createStrokeLifecycle(
         const layer = findLayer(doc, layerId);
         if (layer?.pixels) {
           // A bounded commit is safe while the coverage buffer stays private.
-          const before = layer.pixels === st.pixelsAtStart ? st.before : layer.pixels.slice();
+          const { before, engine, coverageExposed } = st;
+          const source = before && layer.pixels !== st.pixelsAtStart ? layer.pixels.slice() : before;
           const pixels = tryCopyStrokeDestination(layer.pixels) ?? layer.pixels.slice();
-          st.engine.finishStroke();
-          st.engine.commit(pixels, st.color, doc.selection?.mask ?? null, !st.coverageExposed);
+          engine.finishStroke();
+          engine.commit(pixels, st.color, doc.selection?.mask ?? null, !coverageExposed);
+          const b = !before && engine.width === doc.width && engine.getBounds();
+          const stride = doc.width * 4;
           const command = rasterStrokeCommand(
-            get, set, owner, layerId, st.engine.isErase() ? '消しゴム' : 'ブラシ',
-            before, pixels, !st.coverageExposed,
+            owner, layerId, engine.isErase() ? '消しゴム' : 'ブラシ',
+            source ?? layer.pixels, pixels, source && !coverageExposed ? parkSnapshot : undefined, !source,
+            b ? { start: Math.max(0, b.y) * stride, end: Math.min(doc.height, b.y + b.h) * stride } : undefined,
           );
           const publication = prepareHistoryPublication(set, pageHistory, {
             doc: withLayerPatch(doc, layer, { pixels }),
@@ -279,6 +317,6 @@ export function createStrokeLifecycle(
     getActiveStroke, getActiveStrokeForPreview, strokeBlocksEdits, setWithStrokeRecovery,
     getActiveLiquifyStroke: () => activeLiquifyStroke,
     createStrokeActions, clearParkedSnapshot,
-    clearActiveStrokes: () => { activeStroke = activeLiquifyStroke = null; },
+    clearActiveStrokes,
   };
 }

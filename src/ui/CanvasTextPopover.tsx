@@ -1,3 +1,4 @@
+import { useStore } from '../state/store';
 import { useEffect, useLayoutEffect, useRef } from 'react';
 import { CANCEL_TEXT_INPUT_EVENT } from './StudioShell';
 import { markEscapeHandled } from './menu-popover';
@@ -45,6 +46,64 @@ export function CanvasTextPopover({ left, top, onCommit, onCancel }: CanvasTextP
 
   useEffect(() => {
     inputRef.current?.focus();
+  }, []);
+
+  // ステージ外(ステータスバー等)の pointerdown でも入力を確定して閉じる。開いている間だけ登録する。
+  const commitTextRef = useRef(onCommit);
+  commitTextRef.current = onCommit;
+  useEffect(() => {
+    const commitFromInput = () => {
+      commitTextRef.current(inputRef.current?.value ?? '');
+    };
+    // ツールバー・ページバー・EX ドックのクリック完了待ち。effect 解除・次の pointerdown で止める。
+    let stopPending: (() => void) | null = null;
+    const onOutsideDown = (e: PointerEvent) => {
+      const target = e.target as Element | null;
+      if (target?.closest?.('.canvas-text-popover')) return;
+      // ステージ内はステージ側のハンドラが確定する。幅の調整(.ws-splitter)は入力を続ける。
+      if (target?.closest?.('.stage, .ws-splitter')) return;
+      // 左ツールバー・ページバー・EX ドック・浮動パレットはツール/ページを変える操作と変えない操作(色スワッチ、
+      // 選択中のツール/ページ、設定タブ等)が混在するため、クリック完了後に判定する。
+      // ツール・ページが変わっていれば useEffect 側で破棄済みなので何もしない。変わっていなければ確定する。
+      if (target?.closest?.('.toolbar, .page-bar, .ex-dock, .floating-palette')) {
+        stopPending?.();
+        const { tool, pageSession } = useStore.getState();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const check = () => {
+          stopPending?.();
+          const now = useStore.getState();
+          if (inputRef.current && now.tool === 'text' && tool === 'text' && now.pageSession === pageSession) {
+            commitFromInput();
+          }
+        };
+        const arm = (ms: number) => {
+          clearTimeout(timer);
+          timer = setTimeout(check, ms);
+        };
+        // click の後で判定する。pointerup 後に click が来ない場合の保険(click が来れば arm(0) で上書き)。
+        // pointercancel(タッチのスクロール開始等)は即判定する。強制タイマーは置かない。
+        const onClick = () => arm(0);
+        const onUp = () => arm(100);
+        const onCancel = () => arm(0);
+        window.addEventListener('click', onClick, true);
+        window.addEventListener('pointerup', onUp, true);
+        window.addEventListener('pointercancel', onCancel, true);
+        stopPending = () => {
+          clearTimeout(timer);
+          window.removeEventListener('click', onClick, true);
+          window.removeEventListener('pointerup', onUp, true);
+          window.removeEventListener('pointercancel', onCancel, true);
+          stopPending = null;
+        };
+        return;
+      }
+      commitFromInput();
+    };
+    window.addEventListener('pointerdown', onOutsideDown, true);
+    return () => {
+      window.removeEventListener('pointerdown', onOutsideDown, true);
+      stopPending?.();
+    };
   }, []);
 
   // フォーカス位置によらない Escape は StudioShell の集約ハンドラが判定し、この通知で閉じる。

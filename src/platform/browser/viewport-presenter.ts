@@ -11,13 +11,15 @@ import {
   canUseGpuPath,
 } from './gpu-compositor';
 
+type DirtyRect = { x: number; y: number; width: number; height: number };
+
 export interface ZeroReadbackViewportPresenter {
   readonly readbackCount: number;
   readonly canvas: HTMLCanvasElement;
-  setDocument(doc: PaintDocument, activeLayerId: string | null): boolean;
+  setDocument(doc: PaintDocument, activeLayerId: string | null, dirtyRect?: DirtyRect | null): boolean;
   updateActivePreview(
     pixels: Uint8ClampedArray,
-    dirtyRect?: { x: number; y: number; width: number; height: number },
+    dirtyRect?: DirtyRect,
   ): boolean;
   dispose(): void;
 }
@@ -88,10 +90,34 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): Z
   let cachedDoc: PaintDocument | null = null;
   let cachedActiveIndex = -1;
 
+  const aboveTexMap = new Map<string, { tex: WebGLTexture; pixels: Uint8ClampedArray }>();
+  const masks = new Map<Uint8ClampedArray, WebGLTexture>();
+  const clips = new Map<Uint8ClampedArray, WebGLTexture>();
+
+  // srcTex doubles as the first upper source once the backdrop is complete.
+  const pruneChain = (doc?: PaintDocument, index = -1) => {
+    const keep = new Set<string>();
+    if (doc && doc.width === width && doc.height === height && index >= 0) {
+      for (const layer of doc.layers.slice(index + 1)) if (isDrawable(layer)) keep.add(layer.id);
+    }
+    for (const [id, { tex }] of aboveTexMap) {
+      if (keep.has(id)) continue;
+      if (tex !== srcTex) gl.deleteTexture(tex);
+      aboveTexMap.delete(id);
+    }
+    for (const tex of masks.values()) if (tex !== maskTex) gl.deleteTexture(tex);
+    for (const tex of clips.values()) if (tex !== clipTex) gl.deleteTexture(tex);
+    masks.clear();
+    clips.clear();
+  };
+
   let contextLost = false;
 
   // GL ハンドルを破棄せず null に戻す(コンテキスト喪失後は旧ハンドルが無効なため)
   const resetHandles = (): void => {
+    aboveTexMap.clear();
+    masks.clear();
+    clips.clear();
     program = null;
     fbo = null;
     vbo = null;
@@ -106,6 +132,7 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): Z
   const releaseResources = (): void => {
     if (!gl.isContextLost()) {
       try {
+        pruneChain();
         for (const t of [belowTex, activeTex, tempTex, srcTex, pingTex, pongTex, maskTex, clipTex]) {
           if (t) gl.deleteTexture(t);
         }
@@ -200,10 +227,37 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): Z
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, width, height, 0, gl.RED, gl.UNSIGNED_BYTE, data);
   };
 
-  const findClipBase = (doc: PaintDocument, idx: number): Uint8ClampedArray | null => {
+  // Keep the scratch texture for the last distinct mask. Only spill to a
+  // separate texture when another pass would overwrite a cached source.
+  const auxiliary = (
+    cache: Map<Uint8ClampedArray, WebGLTexture>, scratch: WebGLTexture,
+    data: Uint8ClampedArray, chain: boolean,
+  ) => {
+    const cached = cache.get(data);
+    if (cached) return cached;
+    const upload = (tex: WebGLTexture, bytes: Uint8ClampedArray) => {
+      if (cache === masks) uploadR8(tex, bytes);
+      else uploadRGBA(gl, tex, width, height, bytes);
+    };
+    if (chain) {
+      for (const [previous, tex] of cache) {
+        if (tex !== scratch) continue;
+        const saved = gl.createTexture();
+        if (!saved) throw new Error('mask allocation failed');
+        cache.set(previous, saved);
+        upload(saved, previous);
+        break;
+      }
+      cache.set(data, scratch);
+    }
+    upload(scratch, data);
+    return scratch;
+  };
+
+  const findClipBase = (doc: PaintDocument, idx: number) => {
     for (let k = idx - 1; k >= 0; k -= 1) {
       const base = doc.layers[k];
-      if (!base.clipping && base.pixels) return base.pixels;
+      if (!base.clipping && base.pixels) return base;
     }
     return null;
   };
@@ -216,7 +270,8 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): Z
     opacity: number,
     blend: number,
     mask?: Uint8ClampedArray | null,
-    clipBase?: Uint8ClampedArray | null,
+    clipBase?: PaintDocument['layers'][number] | null,
+    chain = false,
   ): void => {
     gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
     if (targetFbo && targetTex) {
@@ -224,12 +279,11 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): Z
     }
     // マスク/クリップのアップロードはその時点のアクティブユニットへ bind するため、
     // ユニット 0..3 のバインドより前に済ませる(後から上書きされるのを防ぐ。gpu-compositor.ts と同順)。
-    const useMask = !!(mask && maskTex);
-    const useClip = !!(clipBase && clipTex);
     gl.activeTexture(gl.TEXTURE0);
-    if (useMask) uploadR8(maskTex!, mask!);
-    if (useClip) uploadRGBA(gl, clipTex!, width, height, clipBase!);
-    gl.activeTexture(gl.TEXTURE0);
+    const maskSource = mask && auxiliary(masks, maskTex!, mask, chain);
+    const clipSource = clipBase && (clipBase === cachedDoc?.layers[cachedActiveIndex]
+      ? activeTex
+      : aboveTexMap.get(clipBase.id)?.tex ?? auxiliary(clips, clipTex!, clipBase.pixels!, chain));
     gl.bindTexture(gl.TEXTURE_2D, backdrop);
     gl.uniform1i(uBackdrop, 0);
     gl.activeTexture(gl.TEXTURE1);
@@ -237,17 +291,17 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): Z
     gl.uniform1i(uSource, 1);
     gl.uniform1f(uOpacity, opacity);
     gl.uniform1i(uBlend, blend);
-    if (useMask) {
+    if (maskSource) {
       gl.activeTexture(gl.TEXTURE2);
-      gl.bindTexture(gl.TEXTURE_2D, maskTex);
+      gl.bindTexture(gl.TEXTURE_2D, maskSource);
       gl.uniform1i(uMask, 2);
       gl.uniform1i(uHasMask, 1);
     } else {
       gl.uniform1i(uHasMask, 0);
     }
-    if (useClip) {
+    if (clipSource) {
       gl.activeTexture(gl.TEXTURE3);
-      gl.bindTexture(gl.TEXTURE_2D, clipTex);
+      gl.bindTexture(gl.TEXTURE_2D, clipSource);
       gl.uniform1i(uClipMask, 3);
       gl.uniform1i(uHasClip, 1);
     } else {
@@ -269,7 +323,7 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): Z
     return -1;
   };
 
-  const presentChain = (dirtyRect?: { x: number; y: number; width: number; height: number }): void => {
+  const presentChain = (dirtyRect?: DirtyRect): void => {
     if (!program || !fbo || !vbo || !cachedDoc || !belowTex || !activeTex || !tempTex || !srcTex || !pingTex || !pongTex) return;
     gl.useProgram(program);
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
@@ -299,6 +353,7 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): Z
       activeLayer ? blendModeId(activeLayer.blendMode) : 0,
       activeLayer?.mask,
       activeLayer?.clipping ? findClipBase(cachedDoc, cachedActiveIndex) : null,
+      true,
     );
 
     if (hasAbove) {
@@ -307,18 +362,26 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): Z
       for (let i = cachedActiveIndex + 1; i <= lastAbove; i += 1) {
         const layer = cachedDoc.layers[i];
         if (!isDrawable(layer)) continue;
-        uploadRGBA(gl, srcTex, width, height, layer.pixels ?? null);
+        let entry = aboveTexMap.get(layer.id);
+        if (!dirtyRect || !entry || entry.pixels !== layer.pixels) {
+          const tex = entry?.tex ?? (aboveTexMap.size ? gl.createTexture() : srcTex);
+          if (!tex) throw new Error('layer allocation failed');
+          entry = { tex, pixels: layer.pixels! };
+          aboveTexMap.set(layer.id, entry);
+          uploadRGBA(gl, tex, width, height, entry.pixels);
+        }
         const isLast = i === lastAbove;
         const outTex = toggle ? pongTex : pingTex;
         drawPass(
           isLast ? null : fbo,
           isLast ? null : outTex,
           cur,
-          srcTex,
+          entry.tex,
           layer.opacity,
           blendModeId(layer.blendMode),
           layer.mask,
           layer.clipping ? findClipBase(cachedDoc, i) : null,
+          true,
         );
         if (!isLast) {
           cur = outTex;
@@ -330,41 +393,105 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): Z
     if (dirtyRect) gl.disable(gl.SCISSOR_TEST);
   };
 
+  const clampDirtyRect = (rect?: DirtyRect | null): DirtyRect | undefined => {
+    if (!rect || !(rect.width > 0 && rect.height > 0)) return;
+    const x = Math.max(0, Math.floor(rect.x));
+    const y = Math.max(0, Math.floor(rect.y));
+    const w = Math.min(width, Math.ceil(rect.x + rect.width)) - x;
+    const h = Math.min(height, Math.ceil(rect.y + rect.height)) - y;
+    if (w > 0 && h > 0) return { x, y, width: w, height: h };
+  };
+
+  const updateActive = (pixels: Uint8ClampedArray, dirty?: DirtyRect): boolean => {
+    if (contextLost || gl.isContextLost() || !program || !activeTex || !cachedDoc) return false;
+    try {
+      gl.bindTexture(gl.TEXTURE_2D, activeTex);
+      if (dirty) {
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        gl.pixelStorei(gl.UNPACK_ROW_LENGTH, width);
+        gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, dirty.x);
+        gl.pixelStorei(gl.UNPACK_SKIP_ROWS, dirty.y);
+      }
+      try {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, dirty?.x ?? 0, dirty?.y ?? 0,
+          dirty?.width ?? width, dirty?.height ?? height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      } finally {
+        if (dirty) {
+          gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+          gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+          gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+        }
+      }
+      presentChain(dirty);
+      if (!drainGlError() && !gl.isContextLost()) return true;
+    } catch {
+      if (dirty) gl.disable(gl.SCISSOR_TEST);
+    }
+    releaseResources();
+    return false;
+  };
+
   return {
     get readbackCount() {
       return 0;
     },
     canvas: displayCanvas,
-    setDocument(doc, activeLayerId) {
-      if (contextLost || gl.isContextLost() || !canUseGpuPath(doc)) return false;
-      if (!Number.isInteger(doc.width) || !Number.isInteger(doc.height)) return false;
-      // テクスチャ/ビューポート上限を超える文書は GPU に載せず 2D フォールバックへ
-      const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
-      if (typeof maxTex === 'number' && maxTex > 0 && (doc.width > maxTex || doc.height > maxTex)) {
+    setDocument(doc, activeLayerId, dirtyRect) {
+      if (contextLost || gl.isContextLost()) {
+        resetHandles();
+        return false;
+      }
+      if (!canUseGpuPath(doc)) {
         releaseResources();
         return false;
       }
-      const maxVp = gl.getParameter(gl.MAX_VIEWPORT_DIMS) as ArrayLike<number> | null;
-      if (maxVp && typeof maxVp.length === 'number' && maxVp.length >= 2) {
-        const vw = Number(maxVp[0]);
-        const vh = Number(maxVp[1]);
-        if ((vw > 0 && doc.width > vw) || (vh > 0 && doc.height > vh)) {
+      if (!Number.isInteger(doc.width) || !Number.isInteger(doc.height)) return false;
+      try {
+        drainGlError(); // 以前のエラーを今回の判定へ持ち込まない
+        const index = doc.layers.findIndex(l => l.id === activeLayerId);
+        const previous = cachedDoc;
+        const pixels = doc.layers[index]?.pixels;
+        // Layers can be edited in place. Only a bounded active-layer edit can reuse the backdrop.
+        const dirty = clampDirtyRect(dirtyRect);
+        if (dirty && program && belowTex && activeTex && previous && pixels && index >= 0 && index === cachedActiveIndex
+          && doc.width === width && doc.height === height && doc.layers.length === previous.layers.length
+          && doc.layers.every((layer, i) => {
+            const old = previous.layers[i];
+            return layer.id === old.id && layer.visible === old.visible && layer.opacity === old.opacity
+              && layer.blendMode === old.blendMode && layer.clipping === old.clipping && layer.mask === old.mask
+              && (i === index || layer.pixels === old.pixels);
+          })) {
+          cachedDoc = doc;
+          return updateActive(pixels, dirty);
+        }
+        // Size limits are constant for a live context. A cached document
+        // of the same dimensions already passed both driver queries.
+        // テクスチャ/ビューポート上限を超える文書は GPU に載せず 2D フォールバックへ
+        const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+        if (typeof maxTex === 'number' && maxTex > 0 && (doc.width > maxTex || doc.height > maxTex)) {
           releaseResources();
           return false;
         }
-      }
-      if (!ensureInit() || !fbo || !belowTex || !activeTex || !tempTex || !srcTex || !pingTex || !pongTex) {
-        releaseResources();
-        return false;
-      }
-      try {
-        drainGlError(); // 以前のエラーを今回の判定へ持ち込まない
+        const maxVp = gl.getParameter(gl.MAX_VIEWPORT_DIMS) as ArrayLike<number> | null;
+        if (maxVp && typeof maxVp.length === 'number' && maxVp.length >= 2) {
+          const vw = Number(maxVp[0]);
+          const vh = Number(maxVp[1]);
+          if ((vw > 0 && doc.width > vw) || (vh > 0 && doc.height > vh)) {
+            releaseResources();
+            return false;
+          }
+        }
+        if (!ensureInit() || !fbo || !belowTex || !activeTex || !tempTex || !srcTex || !pingTex || !pongTex) {
+          releaseResources();
+          return false;
+        }
+        pruneChain(doc, index);
         width = doc.width;
         height = doc.height;
         if (displayCanvas.width !== width) displayCanvas.width = width;
         if (displayCanvas.height !== height) displayCanvas.height = height;
         cachedDoc = doc;
-        cachedActiveIndex = doc.layers.findIndex((l) => l.id === activeLayerId);
+        cachedActiveIndex = index;
         uploadRGBA(gl, belowTex, width, height, null);
         uploadRGBA(gl, activeTex, width, height, null);
         uploadRGBA(gl, tempTex, width, height, null);
@@ -382,19 +509,21 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): Z
           gl.disable(gl.BLEND);
           gl.disable(gl.DEPTH_TEST);
           gl.disable(gl.SCISSOR_TEST);
+          // Preserve cached upper sources across a backdrop rebuild.
+          const lowerSource = aboveTexMap.size ? tempTex : srcTex;
           let cur = pingTex;
           let toggle = false;
           for (let i = 0; i <= lastBelow; i += 1) {
             const layer = doc.layers[i];
             if (!isDrawable(layer)) continue;
-            uploadRGBA(gl, srcTex, width, height, layer.pixels ?? null);
+            uploadRGBA(gl, lowerSource, width, height, layer.pixels ?? null);
             const isLast = i === lastBelow;
             const outTex = isLast ? belowTex : (toggle ? pingTex : pongTex);
             drawPass(
               fbo,
               outTex,
               cur,
-              srcTex,
+              lowerSource,
               layer.opacity,
               blendModeId(layer.blendMode),
               layer.mask,
@@ -420,22 +549,7 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): Z
       }
     },
     updateActivePreview(pixels, dirtyRect) {
-      if (contextLost || gl.isContextLost() || !program || !activeTex || !cachedDoc) return false;
-      if (dirtyRect) {
-        gl.bindTexture(gl.TEXTURE_2D, activeTex);
-        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-        gl.pixelStorei(gl.UNPACK_ROW_LENGTH, width);
-        gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, dirtyRect.x);
-        gl.pixelStorei(gl.UNPACK_SKIP_ROWS, dirtyRect.y);
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, dirtyRect.x, dirtyRect.y, dirtyRect.width, dirtyRect.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-        gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
-        gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
-        gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
-      } else {
-        uploadRGBA(gl, activeTex, width, height, pixels);
-      }
-      presentChain(dirtyRect);
-      return true;
+      return updateActive(pixels, clampDirtyRect(dirtyRect));
     },
     dispose() {
       displayCanvas.removeEventListener('webglcontextlost', onContextLost, false);

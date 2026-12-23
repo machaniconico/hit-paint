@@ -239,7 +239,7 @@ export function pixelSnapshotCommand(
 export type BeforeBufferRelease = (before: Uint8ClampedArray) => void;
 
 /**
- * Ownership contract: `before` must already be a snapshot the caller owns exclusively
+ * Unless cloneBeforeOnFull is set, `before` must be an exclusively owned snapshot
  * (e.g. `layer.pixels.slice()` taken before the edit) — this function never mutates it
  * and may reuse it directly instead of re-slicing. `after` is expected to be the live,
  * still-mutable pixel buffer, so any part of it we keep must be sliced out immediately,
@@ -249,7 +249,7 @@ export type BeforeBufferRelease = (before: Uint8ClampedArray) => void;
  * - a no-op (nothing retained), or
  * - a bounded diff after the changed ranges have been copied out.
  * It is never invoked for unequal lengths or a full snapshot, because those commands
- * keep `before` itself for undo.
+ * retain a full undo buffer. scanRange is a half-open byte interval containing all changes.
  */
 export function pixelDiffCommand(
   label: string,
@@ -257,37 +257,33 @@ export function pixelDiffCommand(
   before: Uint8ClampedArray,
   after: Uint8ClampedArray,
   releaseBefore?: BeforeBufferRelease,
+  scanRange?: { start: number; end: number },
+  cloneBeforeOnFull = false,
 ): Command {
-  if (before.length !== after.length) {
-    return pixelSnapshotCommand(label, getTarget, before, after.slice());
-  }
-
   const length = before.length;
-  // RGBA buffers are always a multiple of 4 bytes; comparing whole words instead of
-  // individual bytes cuts the scan to a quarter of the iterations when both views are
-  // 4-byte aligned. Misaligned buffers (slices with a non-multiple-of-4 byteOffset) fall
-  // back to the byte-by-byte scan below.
-  const canCompareWords =
-    length % 4 === 0 && before.byteOffset % 4 === 0 && after.byteOffset % 4 === 0;
-
-  const step = canCompareWords ? 4 : 1;
+  const sameSize = length === after.length;
+  // Compare aligned RGBA words where possible, preserving arbitrary byte views.
+  const { start, end: stop } = scanRange ?? { start: 0, end: length };
+  const step = (length | before.byteOffset | after.byteOffset | start | stop) & 3 ? 1 : 4;
   const count = length / step;
-  const units = (pixels: Uint8ClampedArray) => canCompareWords
-    ? new Uint32Array(pixels.buffer, pixels.byteOffset, count)
-    : pixels;
-  const beforeUnits = units(before);
-  const afterUnits = units(after);
   let first = 0;
-  while (first < count && beforeUnits[first] === afterUnits[first]) first++;
-  if (first === count) {
-    releaseBefore?.(before);
-    return { label, undo: () => {}, redo: () => {} };
-  }
-
   let end = count;
-  while (end > first + 1 && beforeUnits[end - 1] === afterUnits[end - 1]) end--;
-  if ((end - first) * 2 > count) {
-    return pixelSnapshotCommand(label, getTarget, before, after.slice());
+  if (sameSize) {
+    if (start >= 0 && start <= stop && stop <= length && Number.isInteger(start) && Number.isInteger(stop)) {
+      first = start / step;
+      end = stop / step;
+    }
+    const units = (p: Uint8ClampedArray) => step === 1 ? p : new Uint32Array(p.buffer, p.byteOffset, count);
+    const a = units(before), b = units(after);
+    while (first < end && a[first] === b[first]) first++;
+    if (first === end) {
+      releaseBefore?.(before);
+      return { label, undo: () => {}, redo: () => {} };
+    }
+    while (end > first + 1 && a[end - 1] === b[end - 1]) end--;
+  }
+  if (!sameSize || (end - first) * 2 > count) {
+    return pixelSnapshotCommand(label, getTarget, cloneBeforeOnFull ? before.slice() : before, after.slice());
   }
 
   const offset = first * step;
