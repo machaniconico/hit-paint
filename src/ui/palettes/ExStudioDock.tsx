@@ -13,9 +13,10 @@
 import { isTauriDesktop } from '../../platform/browser/tauri-bridge';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useStore } from '../../state/store';
+import { createRasterLayer, uid } from '../../core/document';
 import { notifyStudio } from '../studio-notify';
 import { blendLabel } from '../blend-mode-labels';
-import { BLEND_MODES, type BlendMode, type RGBA } from '../../types';
+import { BLEND_MODES, type BlendMode, type PaintDocument, type RGBA, type VectorLayerData } from '../../types';
 import type { ScreentoneShape } from '../../domain/manga/screentone';
 import type { PanelTemplateId, RectPanel } from '../../domain/manga/panel-auto-layout';
 import type { BalloonBodyShape, BalloonSpec, BalloonTailStyle } from '../../domain/manga/balloon';
@@ -27,9 +28,11 @@ import type { VectorEraserMode } from '../../vector/vector-eraser';
 import type { TimelapseRecorder } from '../../domain/workflow/timelapse';
 import { registerCanvasRulerBridge } from '../Canvas';
 import { downloadBlob } from '../../io/files';
+import { isValidPageSize } from '../../io/book';
 import { loadHitbookAtomic, prepareHitbookSave, savePreparedHitbookAtomic } from '../../io/opfs-storage';
 import { openBrowserHitbookStorage, type BrowserSavedHitbook } from '../../platform/browser/opfs-hitbook';
 import { SubToolPalette } from './SubToolPalette';
+import { KnifeControls, PdfPrintControls, SpreadControls, spreadRecords, type KnifeDirection } from './MangaExControls';
 import { MannequinBodyPicker, MannequinPhysiqueSliders } from './MannequinPhysiqueControls';
 import {
   applyPhysiqueToMannequin,
@@ -179,6 +182,76 @@ function reportRejection(task: Promise<unknown>): void {
   task.catch(reportImportError);
 }
 
+type BindingDirection = import('../../domain/manga/spread').BindingDirection;
+type SpreadSpec = import('../../domain/manga/spread').SpreadSpec;
+type PanelPolygon = import('../../domain/manga/panel-folder').PanelPolygon;
+
+function clampNumber(value: number, max: number, fallback = 0, min = 0): number {
+  return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
+}
+
+function panelPixels(value: string, min: number, max: number, fallback: number): number {
+  return Math.round(clampNumber(value === '' ? NaN : Number(value), max, fallback, min));
+}
+
+function printPage(page: PaintDocument): SpreadSpec['firstPage'] {
+  return { pageId: page.id, widthPx: page.width, heightPx: page.height, dpi: page.dpi || 300, bleedMm: 0, innerFrameMm: 0 };
+}
+
+function assertValidSpreadSize(spreadModule: typeof import('../../domain/manga/spread'), spec: SpreadSpec) {
+  const { spreadWidthMm, spreadHeightMm } = spreadModule.getSpreadPageTransforms(spec);
+  // Match mergePagesToSpread's output grid before allocating any pixels.
+  const dpi = Math.max(spec.firstPage.dpi, spec.secondPage.dpi);
+  const toPixels = (mm: number) => Math.max(1, Math.round(spreadModule.mmToPx(mm, dpi)));
+  if (!isValidPageSize(toPixels(spreadWidthMm), toPixels(spreadHeightMm))) {
+    throw new Error('見開きの寸法が上限を超えています。ページのサイズや解像度を確認してください。');
+  }
+}
+
+function adjacentPair(doc: PaintDocument, pages: PaintDocument[]): [PaintDocument, PaintDocument] | null {
+  const index = pages.findIndex((page) => page.id === doc.id);
+  if (index < 0 || pages.length < 2) return null;
+  const first = Math.min(index, pages.length - 2);
+  return [pages[first], pages[first + 1]];
+}
+
+function rasterPage(name: string, width: number, height: number, dpi: number, pixels: Uint8ClampedArray): PaintDocument {
+  if (!isValidPageSize(width, height)) throw new Error('ページの寸法が上限を超えています。');
+  const layer = { ...createRasterLayer(0, 0, name), pixels };
+  return { id: uid('doc'), name, width, height, dpi, layers: [layer], activeLayerId: layer.id, selection: null };
+}
+
+function panelVectors(panels: readonly PanelPolygon[]): VectorLayerData {
+  return {
+    subpaths: panels.map(({ outer, borderWidth }) => ({
+      path: { closed: true, points: outer.map(({ x, y }) => ({ x, y })) },
+      stroke: { width: borderWidth, color: { r: 0, g: 0, b: 0, a: 255 } },
+    })),
+  };
+}
+
+function panelBounds({ outer }: PanelPolygon) {
+  const xs = outer.map(({ x }) => x);
+  const ys = outer.map(({ y }) => y);
+  const x = Math.min(...xs);
+  const y = Math.min(...ys);
+  return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y };
+}
+
+function rectangularPanels(panels: PanelPolygon[]): RectPanel[] {
+  const rectangles: RectPanel[] = [];
+  for (const panel of panels) {
+    const { outer } = panel;
+    const bounds = panelBounds(panel);
+    if (outer.length !== 4 || !outer.every(({ x, y }, i) => {
+      const next = outer[(i + 1) % 4];
+      return (x === next.x) !== (y === next.y);
+    })) return [];
+    rectangles.push({ id: panel.id, borderWidth: panel.borderWidth, ...bounds });
+  }
+  return rectangles;
+}
+
 export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   // 保存済みレイアウトから初期プリセット/タブを復元(不正値は loadWorkspaceLayout が既定へ回復)
   const [workspacePreset, setWorkspacePreset] = useState<WorkspacePresetId>(() => loadWorkspaceLayout().presetId);
@@ -217,10 +290,16 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
 
   // Panel Auto-Layout, Balloon & Story Editor
   const [panelTemplate, setPanelTemplate] = useState<PanelTemplateId>('5panel');
-  const [panelGutter, setPanelGutter] = useState(16);
-  const [panelBorder, setPanelBorder] = useState(3);
-  const [currentPanels, setCurrentPanels] = useState<RectPanel[]>([]);
-  const [panelLayerId, setPanelLayerId] = useState<string | null>(null);
+  const [panelGutterInput, setPanelGutterInput] = useState('16');
+  const [panelBorderInput, setPanelBorderInput] = useState('3');
+  const panelGutter = panelPixels(panelGutterInput, 2, 80, 16);
+  const panelBorder = panelPixels(panelBorderInput, 1, 20, 3);
+  const [knifeDirection, setKnifeDirection] = useState<KnifeDirection>('horizontal');
+  const [binding, setBinding] = useState<BindingDirection>('rtl');
+  const [gutterInput, setGutterInput] = useState('0');
+  const gutterMm = clampNumber(gutterInput === '' ? NaN : Number(gutterInput), 30);
+  const mangaActionPending = useRef(false);
+  const [mangaBusy, setMangaBusy] = useState(false);
   const [balloonShape, setBalloonShape] = useState<BalloonBodyShape>('ellipse');
   const [balloonTail, setBalloonTail] = useState<BalloonTailStyle>('straight');
   const [balloonText, setBalloonText] = useState('セリフ');
@@ -230,7 +309,6 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   const draggingHandleRef = useRef<CanvasHandle | null>(null);
   const panelsRef = useRef<RectPanel[]>([]);
   const balloonRef = useRef<BalloonSpec | null>(null);
-  panelsRef.current = currentPanels;
   balloonRef.current = activeBalloon;
   const [storySearch, setStorySearch] = useState('');
   const [storyReplace, setStoryReplace] = useState('');
@@ -244,6 +322,10 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   const [objYawDeg, setObjYawDeg] = useState(28);
   const [objPitchDeg, setObjPitchDeg] = useState(18);
   const [cmykPdfMode, setCmykPdfMode] = useState(true);
+  const [bleedInput, setBleedInput] = useState('3');
+  const bleedMm = clampNumber(bleedInput === '' ? NaN : Number(bleedInput), 15, 3);
+  const [includeCropMarks, setIncludeCropMarks] = useState(true);
+  const [spreadPdfMode, setSpreadPdfMode] = useState(false);
   const [desktopRuntime, setDesktopRuntime] = useState<string | null>(null);
   const preview3dCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const preview3dDragRef = useRef<{ x: number; y: number; yaw: number; pitch: number } | null>(null);
@@ -296,6 +378,36 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   const gotoAnimFrame = useStore((s) => s.gotoAnimFrame);
 
   const activeLayer = doc.layers.find((l) => l.id === doc.activeLayerId) ?? null;
+  const panelLayer = activeLayer?.role === 'panel-folder' && activeLayer.vectorData ? activeLayer
+    : [...doc.layers].reverse().find((layer) => layer.role === 'panel-folder' && layer.vectorData);
+  const panelLayerId = panelLayer?.id;
+  const polygonPanels = useMemo((): PanelPolygon[] => {
+    const paths = panelLayer?.vectorData?.subpaths ?? [];
+    if (paths.some(({ path, stroke, fill }) => !path.closed || !stroke || fill || path.points.length < 3
+      || path.points.some((p) => p.inX !== undefined || p.inY !== undefined || p.outX !== undefined || p.outY !== undefined))) return [];
+    return paths.map(({ path, stroke }, i) => ({
+      id: String(i), outer: path.points, holes: [], borderWidth: stroke!.width, outlineRev: 1,
+    }));
+  }, [panelLayer?.vectorData]);
+  const currentPanels = useMemo(() => rectangularPanels(polygonPanels), [polygonPanels]);
+  panelsRef.current = panelLayer?.locked ? [] : currentPanels;
+  const pair = adjacentPair(doc, project.pages);
+  const canSplitSpread = doc.width >= 2 && (spreadRecords.has(`${project.id}:${doc.id}`) || doc.width > doc.height);
+
+  const runMangaAction = async (label: string, action: () => Promise<void>) => {
+    if (mangaActionPending.current) return;
+    mangaActionPending.current = true;
+    setMangaBusy(true);
+    setStatusMsg(`${label}中…`);
+    try {
+      await action();
+    } catch (error) {
+      setStatusMsg(`${label}エラー: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      mangaActionPending.current = false;
+      setMangaBusy(false);
+    }
+  };
 
   // Detect Rust / Tauri v2 desktop runtime & register lazy extended adjustments
   useEffect(() => {
@@ -472,12 +584,11 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
             if (active.kind === 'panel-gutter' && panelLayerId) {
               const nextPanels = ch.dragPanelGutterHandle(panelsRef.current, active, x, y, panelGutter);
               const layer = s.doc.layers.find((l) => l.id === panelLayerId);
-              if (layer?.pixels) {
-                layer.pixels.fill(0);
-                pal.rasterizePanelBorders(nextPanels, layer.pixels, s.doc.width, s.doc.height);
+              if (layer?.pixels && !layer.locked && s.doc.id === doc.id) {
+                const vectorData = panelVectors(nextPanels.map((panel) => pal.rectPanelToPolygon(panel)));
+                const pixels = vl.rasterizeVectorLayerWithPressure(vectorData, s.doc.width, s.doc.height);
+                s.setLayerProps(layer.id, { vectorData, pixels });
                 panelsRef.current = nextPanels;
-                setCurrentPanels(nextPanels);
-                s.bump();
               }
               return true;
             }
@@ -555,7 +666,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
       cancelled = true;
       registerCanvasRulerBridge(null);
     };
-  }, [perspSnapOn, smartFillOn, gapClosePx, areaScalingPx, vectorEraserMode, handlesVisible, panelGutter, panelLayerId, balloonLayerId]);
+  }, [perspSnapOn, smartFillOn, gapClosePx, areaScalingPx, vectorEraserMode, handlesVisible, panelGutter, panelLayerId, balloonLayerId, doc.id]);
 
   const recordMacroStep = (action: string, params?: Record<string, unknown>) => {
     if (isRecordingAction) {
@@ -691,27 +802,57 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   };
 
   // --- Wave 2: Panel Auto-Layout, Balloon, Focus/Speed Lines, Story Editor ---
-  const commitPanelsToLayer = async (panels: RectPanel[], label: string, reuseExisting: boolean) => {
-    const { rasterizePanelBorders } = await import('../../domain/manga/panel-auto-layout');
-    let targetId = reuseExisting ? panelLayerId : null;
-    let state = useStore.getState();
-    let layer = targetId ? state.doc.layers.find((l) => l.id === targetId) : undefined;
-
-    if (!layer?.pixels) {
-      addLayer();
-      state = useStore.getState();
-      layer = state.doc.layers.find((l) => l.id === state.doc.activeLayerId);
-      if (!layer?.pixels) return;
-      targetId = layer.id;
-      setPanelLayerId(targetId);
-      setLayerProps(targetId, { name: 'コマ枠', role: 'panel-folder' });
+  const commitPanelVectors = async (vectorData: VectorLayerData, label: string, reuseExisting: boolean) => {
+    const { rasterizeVectorLayerWithPressure } = await import('../../vector/pressure-vector');
+    const state = useStore.getState();
+    if (state.doc !== doc || state.isStroking) throw new Error('ページの状態が変わりました。もう一度お試しください。');
+    if (!reuseExisting) {
+      state.addVectorLayer(vectorData);
+      useStore.setState(({ doc: nextDoc, pageSession, rev }) => {
+        const inserted = nextDoc.layers.find((layer) => layer.id === nextDoc.activeLayerId);
+        if (pageSession !== state.pageSession || !inserted?.vectorData || doc.layers.some((layer) => layer.id === inserted.id)) {
+          throw new Error('コマ枠レイヤーを作成できませんでした。');
+        }
+        // Insertion owns the history entry and captures the layer's metadata on undo for redo.
+        const layers = nextDoc.layers.map((layer) => layer === inserted
+          ? { ...layer, name: 'コマ枠', role: 'panel-folder' as const }
+          : layer);
+        return { doc: { ...nextDoc, layers }, rev: rev + 1 };
+      });
+      return;
     }
+    if (!panelLayer?.pixels || !panelLayer.vectorData || panelLayer.locked) {
+      throw new Error('編集できるコマ枠レイヤーがありません。');
+    }
+    const pixels = rasterizeVectorLayerWithPressure(vectorData, doc.width, doc.height);
+    state.setLayerProps(panelLayer.id, { vectorData, pixels });
+    state.commitEdit(label, panelLayer.id, panelLayer.pixels, undefined, { vectorData: panelLayer.vectorData });
+  };
 
-    const before = layer.pixels.slice();
-    layer.pixels.fill(0);
-    rasterizePanelBorders(panels, layer.pixels, state.doc.width, state.doc.height);
-    commitEdit(label, layer.id, before);
-    setCurrentPanels(panels);
+  const commitPanelsToLayer = async (panels: RectPanel[], label: string, reuseExisting: boolean) => {
+    const { rectPanelToPolygon } = await import('../../domain/manga/panel-auto-layout');
+    await commitPanelVectors(panelVectors(panels.map((panel) => rectPanelToPolygon(panel))), label, reuseExisting);
+  };
+
+  const handleKnifeSplit = async () => {
+    const { splitPanelWithKnife } = await import('../../domain/manga/panel-folder');
+    const panels = polygonPanels.flatMap((panel) => {
+      const { x, y, w, h } = panelBounds(panel);
+      const cx = x + w / 2;
+      const cy = y + h / 2;
+      const dx = knifeDirection === 'vertical' ? 0 : 1;
+      const dy = knifeDirection === 'horizontal' ? 0 : 1;
+      const pieces = splitPanelWithKnife({ ...panel, borderWidth: panelBorder }, {
+        x1: cx, y1: cy, x2: cx + dx, y2: cy + dy, gutterWidth: panelGutter,
+      });
+      return pieces.length === 2 ? pieces : [panel];
+    });
+    if (panels.length === polygonPanels.length) {
+      setStatusMsg('分割できるコマがありません。コマ間隔や枠線幅を調整してください。');
+      return;
+    }
+    await commitPanelVectors(panelVectors(panels), 'コマのナイフ分割', true);
+    setStatusMsg(`ナイフ分割完了 (${polygonPanels.length} → ${panels.length}コマ)`);
   };
 
   const handleGeneratePanels = async () => {
@@ -1221,6 +1362,64 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
     setStatusMsg(`サブビュースポイト: rgb(${px[0]}, ${px[1]}, ${px[2]})`);
   };
 
+  const handleMergeSpread = async () => {
+    const pageSession = useStore.getState().pageSession;
+    const spreadModule = await import('../../domain/manga/spread');
+    const { composite } = await import('../../core/compositor');
+    const state = useStore.getState();
+    if (state.pageSession !== pageSession || state.isStroking) throw new Error('ページの状態が変わりました。もう一度お試しください。');
+    const book = state.project;
+    const pages = adjacentPair(state.doc, book.pages);
+    if (!pages) throw new Error('隣接するページがありません。');
+    const [first, second] = pages;
+    const spec = { id: uid('spread'), binding, gutterMm, firstPage: printPage(first), secondPage: printPage(second) };
+    assertValidSpreadSize(spreadModule, spec);
+    const { widthPx, heightPx, spreadDpi, pixels } = spreadModule.mergePagesToSpread(spec, composite(first).data, composite(second).data);
+    const spread = rasterPage(`${first.name}・${second.name}（見開き）`, widthPx, heightPx, spreadDpi, pixels);
+    spreadRecords.set(`${book.id}:${spread.id}`, { spec, width: spread.width, height: spread.height, dpi: spread.dpi });
+    useStore.setState({ project: { ...book, pages: [...book.pages, spread] } });
+    state.selectPage(spread.id);
+    setStatusMsg('見開きを作品の末尾に追加しました。');
+  };
+
+  const handleSplitSpread = async () => {
+    const pageSession = useStore.getState().pageSession;
+    const { splitSpreadToPages } = await import('../../domain/manga/spread');
+    const { composite } = await import('../../core/compositor');
+    const state = useStore.getState();
+    if (state.pageSession !== pageSession || state.isStroking) throw new Error('ページの状態が変わりました。もう一度お試しください。');
+    const { doc: spread, project: book } = state;
+    if (spread.width < 2) throw new Error('幅が2px以上のページを選択してください。');
+    const pageSpec = printPage(spread);
+    const saved = spreadRecords.get(`${book.id}:${spread.id}`);
+    let spec: SpreadSpec;
+    if (saved) {
+      if (saved.width !== spread.width || saved.height !== spread.height || saved.dpi !== spread.dpi) {
+        throw new Error('見開きの寸法が変わりました。結合時の寸法に戻してください。');
+      }
+      spec = saved.spec;
+    } else {
+      if (spread.width <= spread.height) throw new Error('横長のページを選択してください。');
+      const leftWidth = Math.floor(spread.width / 2);
+      const firstWidth = binding === 'rtl' ? spread.width - leftWidth : leftWidth;
+      spec = {
+        id: spread.id, binding, gutterMm: 0,
+        firstPage: { ...pageSpec, pageId: uid('page'), widthPx: firstWidth },
+        secondPage: { ...pageSpec, pageId: uid('page'), widthPx: spread.width - firstWidth },
+      };
+    }
+    const { firstPixels, secondPixels } = splitSpreadToPages({
+      spec, spreadDpi: pageSpec.dpi, widthPx: spread.width, heightPx: spread.height, pixels: composite(spread).data,
+    });
+    const firstName = book.pages.find((page) => page.id === spec.firstPage.pageId)?.name ?? `${spread.name}（1P）`;
+    const secondName = book.pages.find((page) => page.id === spec.secondPage.pageId)?.name ?? `${spread.name}（2P）`;
+    const first = rasterPage(firstName, spec.firstPage.widthPx, spec.firstPage.heightPx, spec.firstPage.dpi, firstPixels);
+    const second = rasterPage(secondName, spec.secondPage.widthPx, spec.secondPage.heightPx, spec.secondPage.dpi, secondPixels);
+    useStore.setState({ project: { ...book, pages: [...book.pages, first, second] } });
+    state.selectPage(first.id);
+    setStatusMsg('見開きを読順の2ページに分割し、作品の末尾に追加しました。元のページは保持しました。');
+  };
+
   // --- Book / PDF Actions (Rust/Tauri Native Save + Web Fallback) ---
   const handleSaveHitbook = async () => {
     try {
@@ -1246,39 +1445,61 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   };
 
   const handleExportPdf = async () => {
-    try {
-      const { exportStreamingPdf } = await import('../../io/pdf');
-      const { composite } = await import('../../core/compositor');
-      const { downloadBlob } = await import('../../io/files');
-      const { isTauriDesktop, getDefaultProjectsDirNative, saveBinaryFileNative } = await import('../../platform/browser/tauri-bridge');
-      const sources = project.pages.map((page) => {
-        const frame = composite(page).data;
-        return {
-          id: page.id,
-          widthPx: page.width,
-          heightPx: page.height,
-          dpi: page.dpi || 300,
-          bleedMm: 3,
-          includeCropMarks: true,
-          renderBand: (y0: number, rows: number) =>
-            frame.subarray(y0 * page.width * 4, (y0 + rows) * page.width * 4),
-        };
-      });
-      const res = exportStreamingPdf(sources, { colorSpace: cmykPdfMode ? 'cmyk' : 'rgb', maxTac: 3.0 });
-      const fileName = `${project.name || 'manga'}${cmykPdfMode ? '-cmyk' : ''}.pdf`;
-      if (isTauriDesktop()) {
-        const dir = await getDefaultProjectsDirNative();
-        if (dir) {
-          const bytes = await saveBinaryFileNative(`${dir}/${fileName}`, res.bytes);
-          setStatusMsg(`Rust PDF書出完了: ${fileName} (${res.pageCount}P / ${bytes} B)`);
-          return;
+    const { exportStreamingPdf } = await import('../../io/pdf');
+    const { composite } = await import('../../core/compositor');
+    const { downloadBlob } = await import('../../io/files');
+    const { isTauriDesktop, getDefaultProjectsDirNative, saveBinaryFileNative } = await import('../../platform/browser/tauri-bridge');
+    const spreadModule = spreadPdfMode ? await import('../../domain/manga/spread') : null;
+    const book = useStore.getState().project;
+    type PdfRaster = { widthPx: number; heightPx: number; dpi: number; pixels: Uint8ClampedArray };
+    let cached: { pageId: string; raster: PdfRaster } | undefined;
+    const step = spreadModule ? 2 : 1;
+    const sources = book.pages.filter((_, index) => index % step === 0).map((first, index) => {
+      const second = step === 2 ? book.pages[index * step + 1] : undefined;
+      const id = first.id;
+      const rasterize = (): PdfRaster => {
+        if (spreadModule && second) {
+          const spec = { id, binding, gutterMm, firstPage: printPage(first), secondPage: printPage(second) };
+          assertValidSpreadSize(spreadModule, spec);
+          const spread = spreadModule.mergePagesToSpread(spec, composite(first).data, composite(second).data);
+          return { ...spread, dpi: spread.spreadDpi };
         }
+        return { ...printPage(first), pixels: composite(first).data };
+      };
+      // The writer visits each source in order. Hold only the current raster across bands.
+      const getRaster = () => {
+        if (cached?.pageId !== id) {
+          cached = undefined;
+          cached = { pageId: id, raster: rasterize() };
+        }
+        return cached.raster;
+      };
+      return {
+        id,
+        get widthPx() { return getRaster().widthPx; },
+        get heightPx() { return getRaster().heightPx; },
+        get dpi() { return getRaster().dpi; },
+        bleedMm,
+        includeCropMarks,
+        renderBand: (y0: number, rows: number) => {
+          const { pixels, widthPx } = getRaster();
+          return pixels.subarray(y0 * widthPx * 4, (y0 + rows) * widthPx * 4);
+        },
+      };
+    });
+    const res = exportStreamingPdf(sources, { colorSpace: cmykPdfMode ? 'cmyk' : 'rgb', maxTac: 3.0 });
+    cached = undefined;
+    const fileName = `${book.name || 'manga'}${cmykPdfMode ? '-cmyk' : ''}.pdf`;
+    if (isTauriDesktop()) {
+      const dir = await getDefaultProjectsDirNative();
+      if (dir) {
+        const bytes = await saveBinaryFileNative(`${dir}/${fileName}`, res.bytes);
+        setStatusMsg(`Rust PDF書出完了: ${fileName} (${res.pageCount}P / ${bytes} B)`);
+        return;
       }
-      downloadBlob(new Blob([res.bytes.buffer as ArrayBuffer], { type: 'application/pdf' }), fileName);
-      setStatusMsg(`PDF 書出完了 (${res.pageCount}P / ${cmykPdfMode ? 'DeviceCMYK' : 'DeviceRGB'})`);
-    } catch (err) {
-      setStatusMsg(`PDFエラー: ${err instanceof Error ? err.message : String(err)}`);
     }
+    downloadBlob(new Blob([res.bytes.buffer as ArrayBuffer], { type: 'application/pdf' }), fileName);
+    setStatusMsg(`PDF 書出完了 (${res.pageCount}P / ${cmykPdfMode ? 'DeviceCMYK' : 'DeviceRGB'})`);
   };
 
   const mixGrid = useMemo(() => {
@@ -1697,6 +1918,12 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
 
         {activeTab === 'pages' && (
           <>
+            <SpreadControls binding={binding} onBindingChange={setBinding}
+              gutter={{ value: gutterInput, normalized: gutterMm, onChange: setGutterInput }}
+              canMerge={!mangaBusy && !!pair} canSplit={!mangaBusy && canSplitSpread}
+              onMerge={() => void runMangaAction('見開き結合', handleMergeSpread)}
+              onSplit={() => void runMangaAction('見開き分割', handleSplitSpread)} />
+
             <div className="ex-card">
               <h4>コマ割り自動調整</h4>
               <label className="ex-row">
@@ -1714,19 +1941,24 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
               </label>
               <label className="ex-row">
                 <span>コマ間隔 (px)</span>
-                <input type="number" aria-label="コマ間隔" className="tabular-nums" value={panelGutter} min={2} max={80} onChange={(e) => setPanelGutter(Number(e.target.value))} />
+                <input type="number" aria-label="コマ間隔" className="tabular-nums" min={2} max={80} value={panelGutterInput}
+                  onChange={(event) => setPanelGutterInput(event.target.value)} onBlur={() => setPanelGutterInput(String(panelGutter))} />
               </label>
               <label className="ex-row">
                 <span>枠線幅 (px)</span>
-                <input type="number" aria-label="枠線幅" className="tabular-nums" value={panelBorder} min={1} max={20} onChange={(e) => setPanelBorder(Number(e.target.value))} />
+                <input type="number" aria-label="枠線幅" className="tabular-nums" min={1} max={20} value={panelBorderInput}
+                  onChange={(event) => setPanelBorderInput(event.target.value)} onBlur={() => setPanelBorderInput(String(panelBorder))} />
               </label>
-              <button type="button" className="ex-btn primary" onClick={() => reportRejection(handleGeneratePanels())}>コマ枠を自動生成</button>
+              <button type="button" className="ex-btn primary" disabled={mangaBusy} onClick={() => void runMangaAction('コマ枠生成', handleGeneratePanels)}>コマ枠を自動生成</button>
               <div className="ex-row">
-                <button type="button" className="ex-btn" disabled={currentPanels.length < 2} onClick={() => reportRejection(handleShiftGutter(-12))}>境界 ↑</button>
-                <button type="button" className="ex-btn" disabled={currentPanels.length < 2} onClick={() => reportRejection(handleShiftGutter(12))}>境界 ↓</button>
-                <button type="button" className="ex-btn" disabled={currentPanels.length < 2} onClick={() => reportRejection(handleEqualizePanels())}>均等整列</button>
+                <button type="button" className="ex-btn" disabled={mangaBusy || panelLayer?.locked || currentPanels.length < 2} onClick={() => void runMangaAction('境界調整', () => handleShiftGutter(-12))}>境界 ↑</button>
+                <button type="button" className="ex-btn" disabled={mangaBusy || panelLayer?.locked || currentPanels.length < 2} onClick={() => void runMangaAction('境界調整', () => handleShiftGutter(12))}>境界 ↓</button>
+                <button type="button" className="ex-btn" disabled={mangaBusy || panelLayer?.locked || currentPanels.length < 2} onClick={() => void runMangaAction('均等整列', handleEqualizePanels)}>均等整列</button>
               </div>
-              <button type="button" className="ex-btn" disabled={currentPanels.length === 0} onClick={() => reportRejection(handleBleedFirstPanel())}>1コマ目を断ち切り</button>
+              <button type="button" className="ex-btn" disabled={mangaBusy || panelLayer?.locked || currentPanels.length === 0} onClick={() => void runMangaAction('断ち切り延長', handleBleedFirstPanel)}>1コマ目を断ち切り</button>
+              <KnifeControls direction={knifeDirection} onDirectionChange={setKnifeDirection}
+                canSplit={!mangaBusy && !panelLayer?.locked && polygonPanels.length > 0}
+                onSplit={() => void runMangaAction('ナイフ分割', handleKnifeSplit)} />
               <label className="ex-row">
                 <span>直接ハンドル表示</span>
                 <input type="checkbox" aria-label="直接ハンドル表示" checked={handlesVisible} onChange={(e) => setHandlesVisible(e.target.checked)} />
@@ -1777,10 +2009,13 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
                 <span>PDF 色空間 (CMYK TAC300%)</span>
                 <input type="checkbox" aria-label="CMYK PDF" checked={cmykPdfMode} onChange={(e) => setCmykPdfMode(e.target.checked)} />
               </label>
+              <PdfPrintControls bleed={{ value: bleedInput, normalized: bleedMm, onChange: setBleedInput }}
+                includeCropMarks={includeCropMarks} onCropMarksChange={setIncludeCropMarks}
+                spreadMode={spreadPdfMode} onSpreadModeChange={setSpreadPdfMode} />
               <button type="button" className="ex-btn" onClick={() => reportRejection(handleSoftProofCmyk())}>CMYKソフトプルーフ</button>
               {!isTauriDesktop() && <HitbookBrowserControls announce={setStatusMsg} />}
               <button type="button" className="ex-btn" onClick={() => reportRejection(handleSaveHitbook())}>.hitbook (ZIP64) 保存</button>
-              <button type="button" className="ex-btn primary" onClick={() => reportRejection(handleExportPdf())}>印刷PDF ({cmykPdfMode ? 'CMYK' : 'RGB'}) 書出</button>
+              <button type="button" className="ex-btn primary" disabled={mangaBusy} onClick={() => void runMangaAction('PDF書出', handleExportPdf)}>印刷PDF ({cmykPdfMode ? 'CMYK' : 'RGB'}) 書出</button>
             </div>
           </>
         )}

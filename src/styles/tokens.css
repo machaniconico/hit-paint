@@ -141,9 +141,12 @@
   cursor: pointer;
 }
 
-.ex-btn:hover {
+.ex-btn:not(:disabled):hover {
   border-color: var(--studio-accent);
 }
+
+.ex-btn:disabled { opacity: 0.45; cursor: default; }
+.ex-btn:focus-visible { outline: 2px solid var(--studio-accent); outline-offset: 1px; }
 
 .ex-btn.primary {
   background: var(--studio-accent-strong);
