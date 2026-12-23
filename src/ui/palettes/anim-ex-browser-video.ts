@@ -13,18 +13,18 @@ export async function createWebCodecsAdapter(
     AudioSample, AudioSampleSource, BufferTarget, Output, VideoSample, VideoSampleSource, WebMOutputFormat,
     canEncodeAudio, canEncodeVideo,
   } = await import('mediabunny');
-  const { width, height, rate, signal } = req;
+  const { width, height, rate, includeAudio, signal } = req;
   const frameRate = rate.num / rate.den;
   const videoConfig = { codec: 'vp8', bitrate: 4_000_000 } as const;
   const audioConfig = { codec: 'opus', bitrate: 96_000 } as const;
   if (!await canEncodeVideo(videoConfig.codec, { width, height, frameRate })
-    || !await canEncodeAudio(audioConfig.codec, { numberOfChannels: 1, sampleRate })) return;
+    || (includeAudio && !await canEncodeAudio(audioConfig.codec, { numberOfChannels: 1, sampleRate }))) return;
   assertNotAborted(signal);
   const output = new Output({ format: new WebMOutputFormat(), target: new BufferTarget() });
   const video = new VideoSampleSource(videoConfig);
-  const audio = new AudioSampleSource(audioConfig);
+  const audio = includeAudio ? new AudioSampleSource(audioConfig) : undefined;
   output.addVideoTrack(video, { frameRate });
-  output.addAudioTrack(audio);
+  if (audio) output.addAudioTrack(audio);
   try {
     await output.start();
   } catch (error) {
@@ -41,7 +41,7 @@ export async function createWebCodecsAdapter(
       });
       try { await video.add(sample); } finally { sample.close(); }
     },
-    async encodeAudioPcm(pcm, rateHz) {
+    encodeAudioPcm: audio ? async (pcm, rateHz) => {
       const chunkSize = rateHz;
       for (let offset = 0; offset < pcm.length; offset += chunkSize) {
         assertNotAborted(signal);
@@ -51,7 +51,7 @@ export async function createWebCodecsAdapter(
         });
         try { await audio.add(sample); } finally { sample.close(); }
       }
-    },
+    } : undefined,
     async flush() {
       await output.finalize();
       if (!output.target.buffer?.byteLength) throw new Error('WebCodecsの動画データが空です');

@@ -277,7 +277,7 @@ describe('AC-01 Dark Graphite form controls', () => {
     }
   });
 
-  it('AC-01: ExStudioDock keeps its 39 aria-labels and uses no hard-coded chrome colours', () => {
+  it('AC-01: ExStudioDock keeps its aria-labels and uses no hard-coded chrome colours', () => {
     const source = readFileSync('src/ui/palettes/ExStudioDock.tsx', 'utf8');
     const LABELS = [
       'EX Studio Dock', 'EX Studio を閉じる', 'EX Palettes', '手ブレ補正', '後補正', '水彩混色', 'スマート塗り有効',
@@ -289,8 +289,8 @@ describe('AC-01 Dark Graphite form controls', () => {
     ];
     for (const label of LABELS) expect(source, label).toContain(`aria-label="${label}"`);
     expect(source).toContain('aria-label={`混色 ${idx + 1}`}');
-    expect(source.match(/aria-label=/g)).toHaveLength(39);
-    expect(source.match(/<input\b/g)).toHaveLength(29);
+    expect(source.match(/aria-label=/g)).toHaveLength(LABELS.length + 1);
+    expect(source.match(/<input\b/g)).toHaveLength(30);
     expect(source.match(/<select\b/g)).toHaveLength(10);
 
     const hardCoded = source.match(

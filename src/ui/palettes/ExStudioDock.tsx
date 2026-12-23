@@ -13,6 +13,7 @@
 import { isTauriDesktop } from '../../platform/browser/tauri-bridge';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useStore } from '../../state/store';
+import { cloneLayerSnapshots } from '../../state/layer-snapshots';
 import { createRasterLayer, uid } from '../../core/document';
 import { notifyStudio } from '../studio-notify';
 import { blendLabel } from '../blend-mode-labels';
@@ -349,6 +350,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
 
   // Animation EX controls
   const [animFpsChoice, setAnimFpsChoice] = useState<keyof typeof ANIM_RATES>('24');
+  const [insertCueAudio, setInsertCueAudio] = useState(false);
   const [animExportBusy, setAnimExportBusy] = useState(false);
   const animExport = useRef<AbortController>();
   useEffect(() => () => animExport.current?.abort(), []);
@@ -1216,9 +1218,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
     try {
       const { doc: exportDoc, timeline: exportTimeline } = useStore.getState();
       const { frames, currentIndex } = exportTimeline;
-      const liveLayers = exportDoc.layers.map((layer) => ({
-        ...layer, pixels: layer.pixels?.slice(), mask: layer.mask?.slice(),
-      }));
+      const liveLayers = cloneLayerSnapshots(exportDoc.layers);
       const { width, height, name } = exportDoc;
       const { keyframes, audio } = getAnimSession(exportDoc.id);
       const clip = getAnimAudioClip(audio);
@@ -1231,10 +1231,11 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
       ]);
       const { signal } = controller;
       if (signal.aborted) return;
-      const audioPcm = clip ? renderMixedAudioTimeline([clip], duration)
-        : synthesizeCueAudioTrack(duration, AUDIO_SAMPLE_RATE, [0, duration * 0.5]);
+      let audioPcm: Float32Array | undefined;
+      if (clip) audioPcm = renderMixedAudioTimeline([clip], duration);
+      else if (insertCueAudio) audioPcm = synthesizeCueAudioTrack(duration, AUDIO_SAMPLE_RATE, [0, duration * 0.5]);
       const request: VideoExportRequest = {
-        width, height, rate, totalFrames: frames.length, includeAudio: true, signal,
+        width, height, rate, totalFrames: frames.length, includeAudio: audioPcm !== undefined, signal,
         requireStrictCfr: mode !== 'browser',
         renderFrame(frameIndex) {
           const layers = frameIndex === currentIndex ? liveLayers : frames[frameIndex].layers;
@@ -1248,7 +1249,9 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
         ),
       };
       if (mode === 'bundle') {
-        const result = exportSyncedMovieBundle(request, audioPcm, AUDIO_SAMPLE_RATE);
+        // The bundle's encoder script requires a WAV spanning the timeline.
+        const bundlePcm = audioPcm ?? renderMixedAudioTimeline([], duration);
+        const result = exportSyncedMovieBundle(request, bundlePcm, AUDIO_SAMPLE_RATE);
         downloadBlob(new Blob([result.archiveBytes as Uint8Array<ArrayBuffer>], { type: 'application/zip' }),
           `${name || 'movie'}-synced-bundle.zip`);
         setStatusMsg(`音声同期動画バンドル書出 (${result.frameCount}コマ + WAV ${result.wavBytes}B)`);
@@ -1257,11 +1260,11 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
 
       const caps = {
         webCodecsVideo: mode === 'browser' && typeof VideoEncoder === 'function',
-        webCodecsAudio: mode === 'browser' && typeof AudioEncoder === 'function',
+        webCodecsAudio: mode === 'browser' && request.includeAudio === true && typeof AudioEncoder === 'function',
         mediaRecorder: mode === 'browser' && typeof MediaRecorder === 'function',
       };
       const browserVideo = caps.webCodecsVideo || caps.mediaRecorder ? await import('./anim-ex-browser-video') : undefined;
-      const adapter = caps.webCodecsVideo && caps.webCodecsAudio && typeof VideoFrame === 'function'
+      const adapter = caps.webCodecsVideo && (!request.includeAudio || caps.webCodecsAudio) && typeof VideoFrame === 'function'
         ? await browserVideo?.createWebCodecsAdapter(request, AUDIO_SAMPLE_RATE) : undefined;
       try {
         const result = await exportAnimationVideo(
@@ -1935,6 +1938,11 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
             <AnimExControls key={doc.id} docId={doc.id} rate={ANIM_RATES[animFpsChoice]} onStatus={setStatusMsg} />
             <div className="ex-card" aria-busy={animExportBusy}>
               <h4>書出</h4>
+              <label className="ex-row">
+                <span>WAV未読込時にガイド音(キュー)を挿入</span>
+                <input type="checkbox" checked={insertCueAudio}
+                  disabled={animExportBusy} onChange={(event) => setInsertCueAudio(event.target.checked)} />
+              </label>
               <button type="button" className="ex-btn primary" disabled={animExportBusy}
                 onClick={() => void handleExportAnimSequence()}>連番ZIP64書出</button>
               <button type="button" className="ex-btn" disabled={animExportBusy}

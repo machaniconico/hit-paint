@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AudioSyncController, type AudioClipSpec, type AudioClockHost } from '../../domain/anim/audio-sync';
 import { cameraPoseToMatrix, evaluateCamera2D, invertMat2D, type CameraEasing, type CameraKeyframe, type CameraPose } from '../../domain/anim/camera2d';
 import { frameToSeconds, type RationalRate } from '../../domain/anim/cel-bank';
 import { decodePcm16Wav } from '../../io/audio-wav';
 import { pickFile } from '../../io/files';
 import { useStore } from '../../state/store';
+import type { Viewport } from '../../types';
 
 interface AudioDraft {
   offset: string;
@@ -231,6 +232,48 @@ function useAnimPlayback(docId: string, rate: RationalRate, onStatus: (message: 
   return { play, playing, stop };
 }
 
+function useCameraPreview(docId: string, active: boolean, pose: CameraPose) {
+  const baseline = useRef<Viewport>();
+
+  useLayoutEffect(() => {
+    const { doc, viewport, setViewport } = useStore.getState();
+    if (!active || doc.id !== docId) return;
+    const saved = { ...viewport };
+    baseline.current = saved;
+    return () => {
+      baseline.current = undefined;
+      setViewport(saved);
+    };
+  }, [active, docId]);
+
+  useLayoutEffect(() => {
+    const base = baseline.current;
+    if (!base) return;
+    const { doc, setViewport } = useStore.getState();
+    const stage = document.querySelector('.stage');
+    const stageWidth = stage?.clientWidth ?? 0;
+    const stageHeight = stage?.clientHeight ?? 0;
+    const centerX = doc.width / 2;
+    const centerY = doc.height / 2;
+    const baseCos = Math.cos(base.rotation);
+    const baseSin = Math.sin(base.rotation);
+    const hasStageSize = stageWidth > 0 && stageHeight > 0;
+    const cx = hasStageSize ? stageWidth / 2 : base.panX + (centerX * baseCos - centerY * baseSin) * base.zoom;
+    const cy = hasStageSize ? stageHeight / 2 : base.panY + (centerX * baseSin + centerY * baseCos) * base.zoom;
+    const zoom = Math.min(32, Math.max(0.05, base.zoom * pose.zoom));
+    const rotation = base.rotation - (pose.rotationDeg * Math.PI) / 180;
+    const cos = Math.cos(rotation);
+    const sin = Math.sin(rotation);
+    const targetX = centerX + pose.x;
+    const targetY = centerY + pose.y;
+    setViewport({
+      zoom, rotation,
+      panX: cx - (targetX * cos - targetY * sin) * zoom,
+      panY: cy - (targetX * sin + targetY * cos) * zoom,
+    });
+  }, [active, docId, pose]);
+}
+
 function NumberDraft({ label, value, min, max, onChange, onBlur }: {
   label: string;
   value: string;
@@ -251,7 +294,7 @@ function NumberDraft({ label, value, min, max, onChange, onBlur }: {
 const cameraFields = [
   { id: 'x', label: 'パン X', min: -1_000_000, max: 1_000_000 },
   { id: 'y', label: 'パン Y', min: -1_000_000, max: 1_000_000 },
-  { id: 'zoom', label: 'Zoom', min: 0.25, max: 4 },
+  { id: 'zoom', label: 'ズーム', min: 0.25, max: 4 },
   { id: 'rotationDeg', label: '回転 (°)', min: -180, max: 180 },
 ] as const;
 
@@ -309,6 +352,7 @@ export function AnimExControls({ docId, rate, onStatus }: {
   const frameCount = useStore((state) => state.timeline.frames.length);
   const gotoAnimFrame = useStore((state) => state.gotoAnimFrame);
   const [session, setSession] = useState(() => getAnimSession(docId));
+  const [previewDocId, setPreviewDocId] = useState<string>();
   const [loading, setLoading] = useState(false);
   const pendingLoad = useRef<symbol>();
   const { play, playing, stop } = useAnimPlayback(docId, rate, onStatus);
@@ -322,7 +366,8 @@ export function AnimExControls({ docId, rate, onStatus }: {
     setSession(next);
   };
   const { keyframes, audio } = session;
-  const pose = evaluateCamera2D(keyframes, frame);
+  const pose = useMemo(() => evaluateCamera2D(keyframes, frame), [keyframes, frame]);
+  useCameraPreview(docId, previewDocId === docId && keyframes.length > 0, pose);
   const current = keyframes.find((keyframe) => keyframe.frame === frame);
   const setKey = (next?: CameraKeyframe) => {
     const others = getAnimSession(docId).keyframes.filter((keyframe) => keyframe.frame !== frame);
@@ -370,6 +415,11 @@ export function AnimExControls({ docId, rate, onStatus }: {
     <>
       <div className="ex-card">
         <h4>2Dカメラ</h4>
+        <label className="ex-row">
+          <span>カメラプレビュー</span>
+          <input type="checkbox" aria-label="カメラプレビュー" checked={previewDocId === docId}
+            onChange={(event) => setPreviewDocId(event.target.checked ? docId : undefined)} />
+        </label>
         <CameraEditor key={`${frame}:${Boolean(current)}`} pose={pose} current={current}
           onSave={(value, easing) => setKey({ ...value, frame, easing })} onDelete={() => setKey()} />
         {keyframes.length > 0 && (
