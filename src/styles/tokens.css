@@ -99,7 +99,8 @@
 .ex-dock-body {
   flex: 1;
   overflow-y: auto;
-  padding: 8px;
+  scrollbar-gutter: stable;
+  padding: 8px 8px 20px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -130,6 +131,12 @@
   gap: 6px;
 }
 
+.ex-row > select,
+.ex-row > input[type="text"] {
+  min-width: 0;
+  flex: 1;
+}
+
 .ex-btn {
   background: var(--studio-panel-2);
   color: var(--studio-text);
@@ -138,6 +145,8 @@
   padding: 4px 8px;
   min-height: 24px;
   font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 
