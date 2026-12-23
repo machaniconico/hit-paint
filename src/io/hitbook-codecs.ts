@@ -31,7 +31,11 @@ export function crc32(data: Uint8Array): number {
 }
 
 export function inflateExact(bytes: Uint8Array, expected: number, raw: boolean): Uint8Array {
-  if (!Number.isSafeInteger(expected) || expected < 0 || expected > MAX_TILE_BYTES + L2_TILE_SIZE) {
+  return inflateBounded(bytes, expected, raw, MAX_TILE_BYTES + L2_TILE_SIZE);
+}
+
+function inflateBounded(bytes: Uint8Array, expected: number, raw: boolean, limit: number): Uint8Array {
+  if (!Number.isSafeInteger(expected) || expected < 0 || expected > limit) {
     throw new Error('Invalid compressed tile size');
   }
   const out = new Uint8Array(expected);
@@ -56,8 +60,14 @@ export function inflateExact(bytes: Uint8Array, expected: number, raw: boolean):
 
 const PNG_SIGNATURE = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
 const IHDR = 0x49484452;
+const PLTE = 0x504c5445;
 const IDAT = 0x49444154;
 const IEND = 0x49454e44;
+const TRNS = 0x74524e53;
+const MAX_PREVIEW_SIDE = 4096;
+const MAX_PREVIEW_PIXELS = 8 * 1024 * 1024;
+const MAX_PREVIEW_SCANLINES = MAX_PREVIEW_PIXELS * 4 + MAX_PREVIEW_SIDE;
+const PNG_CHANNELS = [1, 0, 3, 1, 2, 0, 4];
 
 function concat(parts: readonly Uint8Array[]): Uint8Array {
   const result = new Uint8Array(parts.reduce((size, part) => size + part.length, 0));
@@ -103,43 +113,68 @@ function paeth(left: number, up: number, upperLeft: number): number {
 }
 
 export function decodeTilePng(bytes: Uint8Array): Uint8Array {
-  if (bytes.length < 45 || bytes.length > 2 * MAX_TILE_BYTES
-    || !PNG_SIGNATURE.every((value, index) => bytes[index] === value)) throw new Error('Invalid PNG tile');
+  return decodePng(bytes, true).samples;
+}
+
+function decodePng(bytes: Uint8Array, tile: boolean) {
+  const maxBytes = tile ? 2 * MAX_TILE_BYTES : 40 * 1024 * 1024;
+  if (bytes.length < 45 || bytes.length > maxBytes
+    || !PNG_SIGNATURE.every((value, index) => bytes[index] === value)) throw new Error('Invalid PNG');
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const width = view.getUint32(16), height = view.getUint32(20);
-  const channels = bytes[25] === 6 ? 4 : bytes[25] === 0 ? 1 : 0;
+  const depth = bytes[24], colorType = bytes[25];
+  const channels = PNG_CHANNELS[colorType];
+  const maxSide = tile ? L2_TILE_SIZE : MAX_PREVIEW_SIDE;
+  const packed = !tile && (colorType === 0 || colorType === 3) && (depth === 1 || depth === 2 || depth === 4);
   if (view.getUint32(8) !== 13 || view.getUint32(12) !== IHDR
-    || width === 0 || height === 0 || width > L2_TILE_SIZE || height > L2_TILE_SIZE
-    || bytes[24] !== 8 || !channels || bytes[26] !== 0 || bytes[27] !== 0 || bytes[28] !== 0) {
-    throw new Error('Unsupported PNG tile layout');
+    || width === 0 || height === 0 || width > maxSide || height > maxSide
+    || (!tile && width * height > MAX_PREVIEW_PIXELS) || (tile && colorType !== 0 && colorType !== 6)
+    || (depth !== 8 && !packed) || !channels || bytes[26] !== 0 || bytes[27] !== 0 || bytes[28] !== 0) {
+    throw new Error('Unsupported PNG layout');
   }
 
   const compressed: Uint8Array[] = [];
+  let palette: Uint8Array | undefined;
+  let transparency: Uint8Array | undefined;
   let endFound = false;
   for (let offset = 8; offset + 12 <= bytes.length;) {
     const length = view.getUint32(offset), type = view.getUint32(offset + 4);
     const end = offset + 8 + length;
     if (end > bytes.length - 4 || crc32(bytes.subarray(offset + 4, end)) !== view.getUint32(end)) {
-      throw new Error('Invalid PNG tile chunk');
+      throw new Error('Invalid PNG chunk');
     }
     if (type === IDAT) compressed.push(bytes.subarray(offset + 8, end));
     else if (type === IEND && length === 0 && end + 4 === bytes.length) {
       endFound = true;
       break;
+    } else if (!tile && type === PLTE) {
+      const entries = length / 3;
+      if (palette || transparency || compressed.length || colorType === 0 || colorType === 4
+        || length % 3 !== 0 || entries === 0 || entries > (colorType === 3 ? 2 ** depth : 256)) {
+        throw new Error('Invalid PNG palette');
+      }
+      palette = bytes.subarray(offset + 8, end);
+    } else if (!tile && type === TRNS) {
+      const expected = colorType === 0 ? 2 : colorType === 2 ? 6 : 0;
+      if (transparency || compressed.length || (colorType === 3
+        ? !palette || length === 0 || length > palette.length / 3
+        : !expected || length !== expected)) throw new Error('Invalid PNG transparency');
+      transparency = bytes.subarray(offset + 8, end);
     } else if (offset !== 8 && (bytes[offset + 4] & 32) === 0) {
-      throw new Error('Unsupported PNG tile chunk');
+      throw new Error('Unsupported PNG chunk');
     }
     offset = end + 4;
   }
-  if (!endFound || !compressed.length) throw new Error('Incomplete PNG tile');
+  if (!endFound || !compressed.length || (colorType === 3 && !palette)) throw new Error('Incomplete PNG');
 
-  const stride = width * channels;
-  const scanlines = inflateExact(concat(compressed), (stride + 1) * height, false);
+  const stride = Math.ceil(width * channels * depth / 8);
+  const scanlines = inflateBounded(concat(compressed), (stride + 1) * height, false,
+    tile ? MAX_TILE_BYTES + L2_TILE_SIZE : MAX_PREVIEW_SCANLINES);
   const out = new Uint8Array(stride * height);
   for (let row = 0; row < height; row++) {
     const start = row * stride, source = row * (stride + 1);
     const filter = scanlines[source];
-    if (filter > 4) throw new Error('Invalid PNG tile filter');
+    if (filter > 4) throw new Error('Invalid PNG filter');
     for (let column = 0; column < stride; column++) {
       const index = start + column;
       const left = column >= channels ? out[index - channels] : 0;
@@ -150,5 +185,44 @@ export function decodeTilePng(bytes: Uint8Array): Uint8Array {
       out[index] = scanlines[source + 1 + column] + prediction;
     }
   }
-  return out;
+  return { width, height, depth, colorType, channels, stride, samples: out, palette, transparency };
+}
+
+/** Decode a bounded, non-interlaced preview into 8-bit RGBA. */
+export function decodePreviewPng(bytes: Uint8Array): { width: number; height: number; pixels: Uint8Array } {
+  const { width, height, depth, colorType, channels, stride, samples, palette, transparency } = decodePng(bytes, false);
+  if (colorType === 6) return { width, height, pixels: samples };
+
+  const pixels = new Uint8Array(width * height * 4);
+  const maxSample = (1 << depth) - 1;
+  const transparent = transparency && new DataView(transparency.buffer, transparency.byteOffset, transparency.byteLength);
+  const transparentRed = colorType !== 3 ? transparent?.getUint16(0) : undefined;
+  const transparentGreen = colorType === 2 ? transparent?.getUint16(2) : undefined;
+  const transparentBlue = colorType === 2 ? transparent?.getUint16(4) : undefined;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const source = y * stride + Math.floor(x * depth / 8) * channels;
+      const dest = (y * width + x) * 4;
+      const sample = (samples[source] >> (8 - depth - (x * depth) % 8)) & maxSample;
+      if (palette && colorType === 3) {
+        const index = sample * 3;
+        if (index >= palette.length) throw new Error('Invalid PNG palette index');
+        pixels[dest] = palette[index];
+        pixels[dest + 1] = palette[index + 1];
+        pixels[dest + 2] = palette[index + 2];
+        pixels[dest + 3] = transparency?.[sample] ?? 255;
+      } else if (colorType === 2) {
+        const green = samples[source + 1], blue = samples[source + 2];
+        pixels[dest] = sample;
+        pixels[dest + 1] = green;
+        pixels[dest + 2] = blue;
+        pixels[dest + 3] = sample === transparentRed && green === transparentGreen && blue === transparentBlue ? 0 : 255;
+      } else {
+        const gray = sample * 255 / maxSample;
+        pixels[dest] = pixels[dest + 1] = pixels[dest + 2] = gray;
+        pixels[dest + 3] = colorType === 4 ? samples[source + 1] : sample === transparentRed ? 0 : 255;
+      }
+    }
+  }
+  return { width, height, pixels };
 }

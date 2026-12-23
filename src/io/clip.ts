@@ -1,7 +1,7 @@
 /**
  * CLIP STUDIO (.clip) import / export.
  *
- * A .clip file is, physically, a SQLite 3 database with a large, proprietary,
+ * A genuine .clip file wraps a SQLite 3 database with a large, proprietary,
  * undocumented internal layout (tiled bitmaps, an offscreen image bank, vector
  * objects, etc.). Authoring a genuine .clip that CLIP STUDIO PAINT can re-open
  * is far out of scope for this app.
@@ -43,7 +43,8 @@ import type {
 } from '../vector/vector-layer';
 import { BLEND_MODES } from '../types';
 
-import { validStrokeStyle } from './book';
+import { isValidPageSize, validStrokeStyle } from './book';
+import { decodePreviewPng } from './hitbook-codecs';
 import { getSQL } from './sqlite';
 import { validTextOptions } from './text-data';
 
@@ -641,27 +642,83 @@ function firstBlob(db: Database, sql: string): Uint8Array | null {
   return null;
 }
 
-/** True if the bytes look like a PNG file (8-byte signature). */
-function isPng(bytes: Uint8Array): boolean {
-  return (
-    bytes.length >= 8 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 && // P
-    bytes[2] === 0x4e && // N
-    bytes[3] === 0x47 && // G
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a
-  );
+function readCanvasDpi(db: Database): number {
+  for (const column of ['CanvasResolution', 'Resolution', 'Dpi']) {
+    const dpi = firstNumber(db, `SELECT ${column} FROM Canvas LIMIT 1;`);
+    if (dpi !== null && Number.isFinite(dpi) && dpi > 0) return Math.min(2400, Math.max(1, dpi));
+  }
+  return 72;
 }
+
+function readCspLayerWarning(db: Database): string | null {
+  const count = firstNumber(db, 'SELECT COUNT(*) FROM Layer;');
+  if (count === null) return null;
+
+  // Bound both the number and length of names shown in the import warning.
+  let names: string[] = [];
+  for (const column of ['LayerName', 'Name']) {
+    try {
+      const rows = db.exec(`SELECT substr(${column}, 1, 60) FROM Layer
+        WHERE typeof(${column}) = 'text' AND trim(${column}) <> '' LIMIT 5;`)[0]?.values ?? [];
+      names = rows.flatMap(([value]) => typeof value === 'string' && value.trim()
+        ? [value.trim().replace(/\s+/g, ' ')] : []);
+      if (names.length) break;
+    } catch {
+      // This CSP version may use a different name column.
+    }
+  }
+  const details = names.length ? `（${names.join('、')}${count > names.length ? ' ほか' : ''}）` : '';
+  return `元のCSPファイルでレイヤーを ${count} 件検出しました${details}。`;
+}
+
+function writeCspPreview(
+  preview: ReturnType<typeof decodePreviewPng>, target: Uint8ClampedArray, width: number, height: number,
+): void {
+  const { width: sourceWidth, height: sourceHeight, pixels } = preview;
+  if (sourceWidth === width && sourceHeight === height) {
+    target.set(pixels);
+    return;
+  }
+  const scaleX = sourceWidth / width, scaleY = sourceHeight / height;
+  for (let y = 0; y < height; y++) {
+    const sy = Math.max(0, Math.min(sourceHeight - 1, (y + 0.5) * scaleY - 0.5));
+    const y0 = Math.floor(sy), y1 = Math.min(y0 + 1, sourceHeight - 1);
+    const ty = sy - y0;
+    const top = y0 * sourceWidth, bottom = y1 * sourceWidth;
+    for (let x = 0; x < width; x++) {
+      const sx = Math.max(0, Math.min(sourceWidth - 1, (x + 0.5) * scaleX - 0.5));
+      const x0 = Math.floor(sx), x1 = Math.min(x0 + 1, sourceWidth - 1);
+      const tx = sx - x0;
+      const topLeft = (top + x0) * 4, topRight = (top + x1) * 4;
+      const bottomLeft = (bottom + x0) * 4, bottomRight = (bottom + x1) * 4;
+      // Weight RGB by alpha so transparent pixels do not leave color fringes.
+      const topLeftWeight = (1 - tx) * (1 - ty) * pixels[topLeft + 3];
+      const topRightWeight = tx * (1 - ty) * pixels[topRight + 3];
+      const bottomLeftWeight = (1 - tx) * ty * pixels[bottomLeft + 3];
+      const bottomRightWeight = tx * ty * pixels[bottomRight + 3];
+      const alpha = topLeftWeight + topRightWeight + bottomLeftWeight + bottomRightWeight;
+      const dest = (y * width + x) * 4;
+      target[dest + 3] = alpha;
+      if (target[dest + 3] === 0) continue;
+      for (let channel = 0; channel < 3; channel++) {
+        target[dest + channel] = (pixels[topLeft + channel] * topLeftWeight
+          + pixels[topRight + channel] * topRightWeight
+          + pixels[bottomLeft + channel] * bottomLeftWeight
+          + pixels[bottomRight + channel] * bottomRightWeight) / alpha;
+      }
+    }
+  }
+}
+
+// Match the new-document side limit and cap a single RGBA raster at 256 MiB.
+const MAX_CSP_CANVAS_SIDE = 8192;
 
 /**
  * Best-effort read of a genuine CLIP STUDIO PAINT .clip file.
  *
  * CSP's schema is undocumented and version-dependent, so this only attempts to
- * recover the canvas dimensions and the flattened preview bitmap. Layer
- * structure, blend modes, masks, vectors, etc. are not recoverable here.
+ * recover canvas metadata and the flattened preview bitmap. Original layer
+ * counts and names can be reported when the database provides them.
  */
 function importGenuineCsp(db: Database, tables: Set<string>): ImportResult {
   const warnings: string[] = [];
@@ -669,7 +726,9 @@ function importGenuineCsp(db: Database, tables: Set<string>): ImportResult {
   // Canvas size: column names vary between CSP versions.
   let width = 0;
   let height = 0;
-  if (tables.has('Canvas')) {
+  let dpi = 72;
+  const cspTables = new Set([...tables].map((table) => table.toLowerCase()));
+  if (cspTables.has('canvas')) {
     width =
       firstNumber(db, 'SELECT CanvasWidth FROM Canvas LIMIT 1;') ??
       firstNumber(db, 'SELECT Width FROM Canvas LIMIT 1;') ??
@@ -678,54 +737,138 @@ function importGenuineCsp(db: Database, tables: Set<string>): ImportResult {
       firstNumber(db, 'SELECT CanvasHeight FROM Canvas LIMIT 1;') ??
       firstNumber(db, 'SELECT Height FROM Canvas LIMIT 1;') ??
       0;
+    dpi = readCanvasDpi(db);
   }
-  if (width <= 0 || height <= 0) {
-    width = 1280;
-    height = 720;
-    warnings.push('キャンバスサイズを特定できなかったため、既定のサイズを使用しました。');
-  }
-
   // Flattened preview BLOB (column name varies).
-  let preview: Uint8Array | null = null;
-  if (tables.has('CanvasPreview')) {
-    preview =
+  const preview = cspTables.has('canvaspreview')
+    ? (
       firstBlob(db, 'SELECT ImageData FROM CanvasPreview LIMIT 1;') ??
-      firstBlob(db, 'SELECT image FROM CanvasPreview LIMIT 1;');
-  }
-
-  warnings.push(
-    'CSP独自フォーマットのため、レイヤー構造の完全な復元には未対応です（プレビュー画像のみ読み込み）',
-  );
-
-  // Build a single flattened raster layer.
-  const doc = createDocument(width, height, 'CLIP STUDIO 読み込み', 72);
-  // Replace the default two-layer setup with a single flattened layer.
-  const layer = createRasterLayer(width, height, '統合プレビュー');
-
-  if (preview && isPng(preview)) {
-    // Actual PNG decode requires a real DOM/canvas (createImageBitmap), which is
-    // unavailable in the test environment. Guard so tests stay pure.
-    if (typeof document !== 'undefined') {
-      // In a real browser the UI layer is responsible for decoding the PNG and
-      // filling `layer.pixels`; we leave the (blank) buffer in place here and let
-      // the caller hydrate it. Surfacing this as a warning keeps behaviour honest.
-      warnings.push('プレビューPNGを検出しました。実行環境でデコードして読み込みます。');
-    } else {
-      warnings.push('プレビューPNGを検出しましたが、現在の環境ではデコードできません。');
+      firstBlob(db, 'SELECT image FROM CanvasPreview LIMIT 1;')
+    )
+    : null;
+  let decoded: ReturnType<typeof decodePreviewPng> | undefined;
+  if (preview) {
+    try {
+      decoded = decodePreviewPng(preview);
+    } catch {
+      warnings.push('プレビューPNGが破損しているか、対応していない形式のため読み込めませんでした。');
     }
-  } else if (preview) {
-    warnings.push('プレビュー画像を検出しましたが、対応していない形式のため読み込めませんでした。');
   } else {
     warnings.push('読み込み可能なプレビュー画像が見つかりませんでした。');
   }
 
-  doc.layers = [layer];
-  doc.activeLayerId = layer.id;
+  if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
+    width = decoded?.width ?? 1280;
+    height = decoded?.height ?? 720;
+    warnings.push(decoded
+      ? 'キャンバスサイズが不明または無効なため、プレビュー画像のサイズを使用しました。'
+      : 'キャンバスサイズが不明または無効なため、既定のサイズを使用しました。');
+  }
+  const longestSide = Math.max(width, height);
+  if (longestSide > MAX_CSP_CANVAS_SIDE) {
+    const originalSize = `${width}×${height}`;
+    // Divide first so even huge metadata values cannot overflow the calculation.
+    width = Math.max(1, Math.round((width / longestSide) * MAX_CSP_CANVAS_SIDE));
+    height = Math.max(1, Math.round((height / longestSide) * MAX_CSP_CANVAS_SIDE));
+    warnings.push(`キャンバスサイズ（${originalSize}）が上限を超えているため、${width}×${height} に縮小しました。`);
+  }
+
+  warnings.push('CSPのレイヤー構造は復元できません。');
+  if (cspTables.has('layer')) {
+    const layerWarning = readCspLayerWarning(db);
+    if (layerWarning) warnings.push(layerWarning);
+  }
+
+  const layer = createRasterLayer(width, height, '統合プレビュー');
+  if (decoded) {
+    writeCspPreview(decoded, layer.pixels!, width, height);
+    warnings.push(decoded.width === width && decoded.height === height
+      ? '統合プレビュー画像を読み込みました。'
+      : `統合プレビュー画像（${decoded.width}×${decoded.height}）をキャンバスサイズに拡縮して読み込みました。`);
+  }
+
+  const doc: PaintDocument = {
+    id: uid('doc'),
+    name: 'CLIP STUDIO 読み込み',
+    width, height, dpi,
+    layers: [layer],
+    activeLayerId: layer.id,
+    selection: null,
+  };
   return { doc, warnings };
 }
 
+const SQLITE_MAGIC = 'SQLite format 3\0';
+const CSP_HEADER_SIZE = 24;
+const CSP_CHUNK_HEADER_SIZE = 16;
+const CSP_SQLITE_TAG = 'CHNKSQLi';
+
+function hasAscii(bytes: Uint8Array, offset: number, value: string): boolean {
+  if (offset > bytes.length - value.length) return false;
+  for (let i = 0; i < value.length; i++) {
+    if (bytes[offset + i] !== value.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function extractClipDatabase(buffer: ArrayBuffer): Uint8Array {
+  const bytes = new Uint8Array(buffer);
+  if (hasAscii(bytes, 0, SQLITE_MAGIC)) return bytes;
+  if (bytes.length < CSP_HEADER_SIZE || !hasAscii(bytes, 0, 'CSFCHUNK')) {
+    throw new Error('Invalid .clip header');
+  }
+
+  const header = new DataView(buffer);
+  const totalSize = header.getBigUint64(8);
+  if (totalSize < BigInt(CSP_HEADER_SIZE) || totalSize > BigInt(bytes.length)) {
+    throw new Error('Invalid CSFCHUNK size');
+  }
+  const end = Number(totalSize);
+  const lastChunkOffset = end - CSP_CHUNK_HEADER_SIZE;
+  const firstChunkOffset = header.getBigUint64(16);
+
+  // Compare 64-bit fields against the available bytes before converting to numbers.
+  function payloadEnd(chunkOffset: number): number | null {
+    const start = chunkOffset + CSP_CHUNK_HEADER_SIZE;
+    const length = header.getBigUint64(chunkOffset + 8);
+    return length <= BigInt(end - start) ? start + Number(length) : null;
+  }
+
+  function sqlitePayload(chunkOffset: number, finish: number): Uint8Array | null {
+    const start = chunkOffset + CSP_CHUNK_HEADER_SIZE;
+    if (finish - start < SQLITE_MAGIC.length || !hasAscii(bytes, start, SQLITE_MAGIC)) return null;
+    return bytes.subarray(start, finish);
+  }
+
+  if (firstChunkOffset >= BigInt(CSP_HEADER_SIZE) && firstChunkOffset <= BigInt(lastChunkOffset)) {
+    for (let offset = Number(firstChunkOffset); offset <= lastChunkOffset;) {
+      const finish = payloadEnd(offset);
+      if (finish === null) break;
+      if (hasAscii(bytes, offset, CSP_SQLITE_TAG)) {
+        const sqlite = sqlitePayload(offset, finish);
+        if (sqlite) return sqlite;
+      }
+      offset = finish;
+    }
+  }
+
+  // Some containers' header offsets do not point to a usable chunk sequence.
+  const tagStart = CSP_SQLITE_TAG.charCodeAt(0);
+  const container = bytes.subarray(0, end);
+  for (let offset = container.indexOf(tagStart, CSP_HEADER_SIZE);
+    offset !== -1 && offset <= lastChunkOffset;
+    offset = container.indexOf(tagStart, offset + 1)) {
+    if (!hasAscii(bytes, offset, CSP_SQLITE_TAG)) continue;
+    const finish = payloadEnd(offset);
+    if (finish === null) continue;
+    const sqlite = sqlitePayload(offset, finish);
+    if (sqlite) return sqlite;
+  }
+  throw new Error('CSFCHUNK has no valid CHNKSQLi payload');
+}
+
 /**
- * Import a .clip (SQLite) file.
+ * Import a bare SQLite or CSFCHUNK .clip file.
  *
  * - If it carries HIT Paint's own schema, restore the document losslessly.
  * - Otherwise do a best-effort read of a genuine CSP file (size + preview).
@@ -733,9 +876,10 @@ function importGenuineCsp(db: Database, tables: Set<string>): ImportResult {
  */
 export async function importCLIP(buffer: ArrayBuffer): Promise<ImportResult> {
   const SQL = await getSQL();
-  const db: Database = new SQL.Database(new Uint8Array(buffer));
+  let db: Database | undefined;
 
   try {
+    db = new SQL.Database(extractClipDatabase(buffer));
     const tables = listTables(db);
     if (tables.has('hitpaint_layers')) {
       return importHitPaint(db);
@@ -749,6 +893,6 @@ export async function importCLIP(buffer: ArrayBuffer): Promise<ImportResult> {
       warnings: [`.clipファイルを読み込めませんでした（${message}）。空のドキュメントを生成しました。`],
     };
   } finally {
-    db.close();
+    db?.close();
   }
 }

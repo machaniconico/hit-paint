@@ -1,5 +1,8 @@
+// @vitest-environment node
+
 import { describe, expect, it } from 'vitest';
 import path from 'node:path';
+import { deflateSync } from 'node:zlib';
 import initSqlJs from 'sql.js';
 
 import {
@@ -10,10 +13,237 @@ import {
 } from '../src/core/document';
 import { createTextLayer } from '../src/domain/layer-factories';
 import { exportCLIP, importCLIP } from '../src/io/clip';
+import { crc32, encodeTilePng } from '../src/io/hitbook-codecs';
 import { createTextLayerData } from '../src/text/text-layer';
 
 /** SQLite file header magic: "SQLite format 3\0" (16 bytes). */
 const SQLITE_MAGIC = 'SQLite format 3\x00';
+
+async function createCspClip({
+  width = 2,
+  height = 2,
+  dpi = 350,
+  dpiColumn = 'CanvasResolution',
+  preview,
+  names,
+  nameColumn = 'LayerName',
+}: {
+  width?: number | null;
+  height?: number | null;
+  dpi?: number | null;
+  dpiColumn?: 'CanvasResolution' | 'Resolution' | 'Dpi';
+  preview?: Uint8Array;
+  names?: string[];
+  nameColumn?: 'LayerName' | 'Name' | 'Other';
+} = {}): Promise<ArrayBuffer> {
+  const SQL = await initSqlJs({
+    locateFile: () => path.join(process.cwd(), 'node_modules/sql.js/dist/sql-wasm.wasm'),
+  });
+  const db = new SQL.Database();
+  try {
+    db.run(`CREATE TABLE Canvas (CanvasWidth INT, CanvasHeight INT, ${dpiColumn} REAL);`);
+    db.run('INSERT INTO Canvas VALUES (?, ?, ?);', [width, height, dpi]);
+    if (preview) {
+      db.run('CREATE TABLE CanvasPreview (ImageData BLOB);');
+      db.run('INSERT INTO CanvasPreview VALUES (?);', [preview]);
+    }
+    if (names) {
+      db.run(`CREATE TABLE Layer (${nameColumn} TEXT);`);
+      for (const name of names) db.run('INSERT INTO Layer VALUES (?);', [name]);
+    }
+    return db.export().buffer as ArrayBuffer;
+  } finally {
+    db.close();
+  }
+}
+
+function wrapCspClip(database: ArrayBuffer): ArrayBuffer {
+  const firstChunk = 24;
+  const sqliteChunk = 43;
+  const bytes = Buffer.alloc(sqliteChunk + 16 + database.byteLength + 16);
+  bytes.write('CSFCHUNK', 0, 'ascii');
+  bytes.writeBigUInt64BE(BigInt(bytes.length), 8);
+  bytes.writeBigUInt64BE(BigInt(firstChunk), 16);
+  bytes.write('CHNKHead', firstChunk, 'ascii');
+  bytes.writeBigUInt64BE(BigInt(sqliteChunk - firstChunk - 16), firstChunk + 8);
+  bytes.write('CHNKSQLi', sqliteChunk, 'ascii');
+  bytes.writeBigUInt64BE(BigInt(database.byteLength), sqliteChunk + 8);
+  bytes.set(new Uint8Array(database), sqliteChunk + 16);
+  bytes.write('CHNKFoot', bytes.length - 16, 'ascii');
+  return bytes.buffer as ArrayBuffer;
+}
+
+function makePreviewPng(colorType: number, depth: number, samples: number[], extraChunks: [string, number[]][] = []) {
+  function chunk(type: string, data: Uint8Array): Buffer {
+    const output = Buffer.alloc(data.length + 12);
+    output.writeUInt32BE(data.length, 0);
+    output.write(type, 4, 'ascii');
+    output.set(data, 8);
+    output.writeUInt32BE(crc32(output.subarray(4, -4)), output.length - 4);
+    return output;
+  }
+
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(2, 0);
+  header.writeUInt32BE(1, 4);
+  header[8] = depth;
+  header[9] = colorType;
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', header),
+    ...extraChunks.map(([type, data]) => chunk(type, Uint8Array.from(data))),
+    chunk('IDAT', deflateSync(Uint8Array.from([0, ...samples]))),
+    chunk('IEND', new Uint8Array()),
+  ]);
+}
+
+describe('genuine CSP SQLite .clip import', () => {
+  it('imports exact flattened RGBA pixels and CanvasResolution headlessly', async () => {
+    const pixels = Uint8Array.from([10, 20, 30, 40, 50, 60, 70, 255, 80, 90, 100, 0, 110, 120, 130, 72]);
+    const preview = encodeTilePng(pixels, { width: 2, height: 2, channels: 4 });
+    const { doc, warnings } = await importCLIP(await createCspClip({ preview }));
+    expect(doc).toMatchObject({ width: 2, height: 2, dpi: 350 });
+    expect(doc.layers).toHaveLength(1);
+    expect(doc.activeLayerId).toBe(doc.layers[0].id);
+    expect(doc.layers[0].pixels).toEqual(new Uint8ClampedArray(pixels));
+    expect(warnings).toContain('統合プレビュー画像を読み込みました。');
+  });
+
+  it('bilinearly scales a 4×4 flattened preview into an 8×8 canvas', async () => {
+    const pixels = new Uint8Array(4 * 4 * 4);
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 4; x++) pixels.set([x * 80, y * 80, 25, 255], (y * 4 + x) * 4);
+    }
+    const preview = encodeTilePng(pixels, { width: 4, height: 4, channels: 4 });
+    const { doc, warnings } = await importCLIP(await createCspClip({ width: 8, height: 8, preview }));
+    const scaled = doc.layers[0].pixels!;
+    const pixel = (x: number, y: number) => [...scaled.subarray((y * 8 + x) * 4, (y * 8 + x) * 4 + 4)];
+    expect(scaled).toHaveLength(8 * 8 * 4);
+    expect(pixel(0, 0)).toEqual([0, 0, 25, 255]);
+    expect(pixel(1, 2)).toEqual([20, 60, 25, 255]);
+    expect(pixel(7, 7)).toEqual([240, 240, 25, 255]);
+    expect(warnings).toContain('統合プレビュー画像（4×4）をキャンバスサイズに拡縮して読み込みました。');
+  });
+
+  it('scales a one-row preview without blending hidden RGB into visible pixels', async () => {
+    const pixels = Uint8Array.from([255, 0, 0, 255, 0, 0, 255, 0]);
+    const preview = encodeTilePng(pixels, { width: 2, height: 1, channels: 4 });
+    const { doc } = await importCLIP(await createCspClip({ width: 4, height: 2, preview }));
+    expect([...doc.layers[0].pixels!.subarray(4, 8)]).toEqual([255, 0, 0, 191]);
+    expect(doc.layers[0].pixels!.subarray(0, 16)).toEqual(doc.layers[0].pixels!.subarray(16));
+  });
+
+  it('loads previews larger than the tile decoder’s 256 px limit', async () => {
+    const pixels = new Uint8Array(300 * 300 * 4).fill(180);
+    const preview = encodeTilePng(pixels, { width: 300, height: 300, channels: 4 });
+    const { doc } = await importCLIP(await createCspClip({ width: 300, height: 300, preview }));
+    expect(doc.layers[0].pixels).toEqual(new Uint8ClampedArray(pixels));
+  });
+
+  it.each([
+    ['RGB', makePreviewPng(2, 8, [10, 20, 30, 40, 50, 60]), [10, 20, 30, 255, 40, 50, 60, 255]],
+    ['grayscale', makePreviewPng(0, 8, [19, 123]), [19, 19, 19, 255, 123, 123, 123, 255]],
+    ['grayscale with transparency', makePreviewPng(0, 4, [0x5f], [['tRNS', [0, 5]]]),
+      [85, 85, 85, 0, 255, 255, 255, 255]],
+    ['grayscale+alpha', makePreviewPng(4, 8, [19, 135, 123, 211]), [19, 19, 19, 135, 123, 123, 123, 211]],
+    ['indexed with transparency', makePreviewPng(3, 1, [0x40], [
+      ['PLTE', [1, 2, 3, 4, 5, 6]], ['tRNS', [170]],
+    ]), [1, 2, 3, 170, 4, 5, 6, 255]],
+  ] as const)('converts %s previews to RGBA', async (_, preview, expected) => {
+    const { doc } = await importCLIP(await createCspClip({ height: 1, preview }));
+    expect([...doc.layers[0].pixels!]).toEqual(expected);
+  });
+
+  it.each(['LayerName', 'Name'] as const)('reports detected layers and their %s values', async (nameColumn) => {
+    const { doc, warnings } = await importCLIP(await createCspClip({ nameColumn, names: ['線画', '背景'] }));
+    expect(doc.layers).toHaveLength(1);
+    expect(warnings).toContain('元のCSPファイルでレイヤーを 2 件検出しました（線画、背景）。');
+  });
+
+  it('reports layer count when the name column is unrecognized', async () => {
+    const { warnings } = await importCLIP(await createCspClip({ nameColumn: 'Other', names: ['線画'] }));
+    expect(warnings).toContain('元のCSPファイルでレイヤーを 1 件検出しました。');
+  });
+
+  it.each([
+    ['CanvasResolution', null, 72],
+    ['CanvasResolution', -100, 72],
+    ['CanvasResolution', Infinity, 72],
+    ['Resolution', 125, 125],
+    ['Dpi', 0.5, 1],
+    ['Dpi', 4200, 2400],
+  ] as const)('normalizes %s DPI of %s to %s', async (dpiColumn, dpi, expected) => {
+    const { doc } = await importCLIP(await createCspClip({ dpiColumn, dpi }));
+    expect(doc.dpi).toBe(expected);
+  });
+
+  it.each([
+    ['corrupt', makePreviewPng(2, 8, [1, 2, 3, 4, 5, 6]).subarray(0, -1)],
+    ['unsupported', makePreviewPng(6, 16, new Array(16).fill(0))],
+  ] as const)('keeps a blank layer and warns about a %s preview PNG', async (_, preview) => {
+    const { doc, warnings } = await importCLIP(await createCspClip({ preview }));
+    expect(doc.layers[0].pixels).toEqual(new Uint8ClampedArray(16));
+    expect(warnings).toContain('プレビューPNGが破損しているか、対応していない形式のため読み込めませんでした。');
+  });
+
+  it.each([
+    ['A4 at 600 DPI', 4961, 7016],
+    ['maximum square', 8192, 8192],
+  ])('opens %s at its native size', async (_, width, height) => {
+    const { doc } = await importCLIP(await createCspClip({ width, height, dpi: 600 }));
+    expect(doc).toMatchObject({ width, height, dpi: 600 });
+    expect(doc.layers[0].pixels).toHaveLength(width * height * 4);
+  });
+
+  it.each([
+    [16_000, 8_000, 8192, 4096],
+    [6071, 8598, 5784, 8192], // JIS B4 at 600 DPI
+    [1_000_000_000, 500_000_000, 8192, 4096],
+    [16_384, 2, 8192, 1], // Exceeds only the side limit.
+  ])('scales %i×%i to %i×%i', async (width, height, scaledWidth, scaledHeight) => {
+    const { doc, warnings } = await importCLIP(await createCspClip({ width, height, dpi: 600 }));
+    expect(doc).toMatchObject({ width: scaledWidth, height: scaledHeight, dpi: 600 });
+    expect(doc.layers[0].pixels).toHaveLength(scaledWidth * scaledHeight * 4);
+    expect(warnings).toContainEqual(expect.stringContaining('上限を超えている'));
+  });
+
+  it.each([[null, null], [0, 0], [2, -3]])('uses a portrait preview with Canvas dimensions %s×%s', async (width, height) => {
+    const pixels = Uint8Array.from({ length: 24 }, (_, index) => index + 10);
+    const preview = encodeTilePng(pixels, { width: 2, height: 3, channels: 4 });
+    const { doc } = await importCLIP(await createCspClip({ width, height, preview }));
+    expect(doc).toMatchObject({ width: 2, height: 3, dpi: 350 });
+    expect(doc.layers[0].pixels).toEqual(new Uint8ClampedArray(pixels));
+  });
+
+  it('uses the default canvas when dimensions and preview are unusable', async () => {
+    const { doc } = await importCLIP(await createCspClip({ width: 0, height: 0, preview: Uint8Array.of(1) }));
+    expect(doc).toMatchObject({ width: 1280, height: 720, dpi: 350 });
+  });
+
+  it.each([24n, 29n, 0xffff_ffff_ffff_ffffn])('extracts a CSFCHUNK database with header offset %s', async (offset) => {
+    const pixels = Uint8Array.from([10, 20, 30, 40, 50, 60, 70, 255]);
+    const preview = encodeTilePng(pixels, { width: 2, height: 1, channels: 4 });
+    const container = wrapCspClip(await createCspClip({ height: 1, dpi: 600, preview }));
+    new DataView(container).setBigUint64(16, offset);
+    const { doc, warnings } = await importCLIP(container);
+    expect(doc).toMatchObject({ width: 2, height: 1, dpi: 600 });
+    expect(doc.layers[0].pixels).toEqual(new Uint8ClampedArray(pixels));
+    expect(warnings).toContain('統合プレビュー画像を読み込みました。');
+  });
+
+  it.each(['overflowing chunk length', 'chunk outside declared size', 'invalid SQLite header'])(
+    'rejects a CSFCHUNK with an %s', async (defect) => {
+      const container = wrapCspClip(await createCspClip());
+      const view = new DataView(container);
+      const sqliteChunk = 43;
+      if (defect === 'overflowing chunk length') view.setBigUint64(sqliteChunk + 8, 0xffff_ffff_ffff_ffffn);
+      if (defect === 'chunk outside declared size') view.setBigUint64(8, BigInt(container.byteLength - 17));
+      if (defect === 'invalid SQLite header') view.setUint8(sqliteChunk + 16, 0);
+      const { warnings } = await importCLIP(container);
+      expect(warnings).toContainEqual(expect.stringContaining('CSFCHUNK has no valid CHNKSQLi payload'));
+    },
+  );
+});
 
 async function createLegacyClipWithoutKindOrAdjustment(): Promise<ArrayBuffer> {
   const SQL = await initSqlJs({
