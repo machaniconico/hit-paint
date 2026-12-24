@@ -11,7 +11,7 @@
  * - Color History & Intermediate Color Mixer, Auto Action Recorder/Player, Auto Timelapse + ZIP64 Export
  */
 import { isTauriDesktop } from '../../platform/browser/tauri-bridge';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useStore } from '../../state/store';
 import { cloneLayerSnapshots } from '../../state/layer-snapshots';
 import { createRasterLayer, uid } from '../../core/document';
@@ -354,6 +354,8 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   // Animation EX controls
   const [animFpsChoice, setAnimFpsChoice] = useState<keyof typeof ANIM_RATES>('24');
   const [insertCueAudio, setInsertCueAudio] = useState(false);
+  const cueAudioLabelId = useId();
+  const cueAudioLabel = 'WAV未読込時にガイド音(キュー)を挿入';
   const [animExportBusy, setAnimExportBusy] = useState(false);
   const animExport = useRef<AbortController>();
   useEffect(() => () => animExport.current?.abort(), []);
@@ -1954,11 +1956,14 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
             <AnimExControls key={doc.id} docId={doc.id} rate={ANIM_RATES[animFpsChoice]} onStatus={setStatusMsg} />
             <div className="ex-card" aria-busy={animExportBusy}>
               <h4>書出</h4>
-              <label className="ex-row">
-                <span>WAV未読込時にガイド音(キュー)を挿入</span>
-                <input type="checkbox" checked={insertCueAudio}
-                  disabled={animExportBusy} onChange={(event) => setInsertCueAudio(event.target.checked)} />
-              </label>
+              <div className="ex-cue-audio">
+                <span title={cueAudioLabel} aria-hidden="true">無音時ガイド音挿入</span>
+                <label className="ex-row" title={cueAudioLabel}>
+                  <span id={cueAudioLabelId} hidden>{cueAudioLabel}</span>
+                  <input type="checkbox" aria-labelledby={cueAudioLabelId} checked={insertCueAudio}
+                    disabled={animExportBusy} onChange={(event) => setInsertCueAudio(event.target.checked)} />
+                </label>
+              </div>
               <button type="button" className="ex-btn primary" disabled={animExportBusy}
                 onClick={() => void handleExportAnimSequence()}>連番ZIP64書出</button>
               <button type="button" className="ex-btn" disabled={animExportBusy}

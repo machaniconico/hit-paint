@@ -119,6 +119,11 @@ select option { background-color: var(--studio-surface); color: var(--studio-tex
   min-height: 24px; display: flex; align-items: center; gap: 6px;
 }
 
+.ex-cue-audio { display: grid; }
+.ex-cue-audio > * { grid-area: 1 / 1; }
+.ex-cue-audio > span { align-self: center; pointer-events: none; white-space: nowrap; }
+.ex-cue-audio > label { justify-content: flex-end; }
+
 /* ---- タッチ: パネル・EX ドック・カラーチップの操作対象を 44px 以上に揃える(NF-04) ---- */
 @media (pointer: coarse) {
   .panel label.sut-load, .fold > summary, .panel label.check, .panel label.text-edit-toggle, .panel label:has(input[type="checkbox"]) { min-height: 44px; }

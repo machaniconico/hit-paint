@@ -43,7 +43,7 @@ import type {
 } from '../vector/vector-layer';
 import { BLEND_MODES } from '../types';
 
-import { isValidPageSize, validStrokeStyle } from './book';
+import { validStrokeStyle } from './book';
 import { decodePreviewPng } from './hitbook-codecs';
 import { getSQL } from './sqlite';
 import { validTextOptions } from './text-data';
@@ -712,6 +712,12 @@ function writeCspPreview(
 
 // Match the new-document side limit and cap a single RGBA raster at 256 MiB.
 const MAX_CSP_CANVAS_SIDE = 8192;
+const CSP_UNITS_PER_INCH: Partial<Record<number, number>> = {
+  1: 2.54, // cm
+  2: 25.4, // mm
+  3: 1, // in
+  5: 72, // pt
+};
 
 /**
  * Best-effort read of a genuine CLIP STUDIO PAINT .clip file.
@@ -738,6 +744,12 @@ function importGenuineCsp(db: Database, tables: Set<string>): ImportResult {
       firstNumber(db, 'SELECT Height FROM Canvas LIMIT 1;') ??
       0;
     dpi = readCanvasDpi(db);
+    const unit = firstNumber(db, 'SELECT CanvasUnit FROM Canvas LIMIT 1;') ?? 0;
+    const unitsPerInch = CSP_UNITS_PER_INCH[unit];
+    if (unitsPerInch !== undefined) {
+      width = Math.round(width * dpi / unitsPerInch);
+      height = Math.round(height * dpi / unitsPerInch);
+    }
   }
   // Flattened preview BLOB (column name varies).
   const preview = cspTables.has('canvaspreview')

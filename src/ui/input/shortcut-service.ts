@@ -3,6 +3,8 @@
  * automatic IME composition disable, and JSON customization.
  */
 import type { ToolId } from '../../types';
+import { useStore } from '../../state/store';
+import { isEscapeHandled, isModalOpen } from '../menu-popover';
 
 export const TEMP_TOOL_HOLD_MS = 250;
 
@@ -132,4 +134,32 @@ export class ShortcutService {
     }
     this.map = next;
   }
+}
+
+export function bindToolShortcuts(getWorkspace: () => HTMLElement | null): () => void {
+  const shortcuts = new ShortcutService(
+    () => useStore.getState().tool,
+    (tool) => useStore.getState().setTool(tool),
+  );
+  const isBlocked = () => getWorkspace()?.closest('[inert]') || isModalOpen();
+
+  const onDown = (event: KeyboardEvent) => {
+    const target = event.target as HTMLElement | null;
+    if (event.key === 'Escape' && (isEscapeHandled(event) || event.defaultPrevented)) return;
+    if (isBlocked()) return;
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) return;
+    shortcuts.handleKeyDown(event);
+  };
+  const onUp = (event: KeyboardEvent) => {
+    // 背面の操作が無効な間は、押下中の一時切替も捨てて元へ戻さない。
+    if (isBlocked()) shortcuts.cancelHold();
+    else shortcuts.handleKeyUp(event);
+  };
+
+  window.addEventListener('keydown', onDown);
+  window.addEventListener('keyup', onUp);
+  return () => {
+    window.removeEventListener('keydown', onDown);
+    window.removeEventListener('keyup', onUp);
+  };
 }

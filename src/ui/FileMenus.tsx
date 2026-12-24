@@ -6,7 +6,7 @@ import { ModifyDialog, modifiers, runCommand, type Modify } from './selection-mo
 import { lazy, useEffect, useState, type ButtonHTMLAttributes, type KeyboardEvent, type ReactNode } from 'react';
 import { useStore } from '../state/store';
 import { exportPNG } from '../io/png';
-import { downloadBlob } from '../io/files';
+import { downloadBlob, pickFile } from '../io/files';
 import { hexToRgba } from '../color/color';
 import type { PaintDocument } from '../types';
 import { notifyStudio } from './studio-notify';
@@ -24,6 +24,25 @@ const NewDocumentDialog = lazy(() => import('./NewDocumentDialog'));
 const LayerConvertDialog = lazy(() => import('./LayerConvertDialog'));
 
 let psdModule: typeof import('../io/psd') | null = null;
+
+async function openFile(): Promise<void> {
+  try {
+    const pendingImport = pickFile('.hitbook,.hitproj,.json,.psd,.clip,.png,.jpg,.jpeg,.webp,.gif,image/*').then(async (picked) => {
+      if (!picked) return null;
+      return (await import('./decode-file')).decodeFile(picked);
+    });
+    const applied = await useStore.getState().loadDocumentAsync(pendingImport.then((result) =>
+      result ? ('book' in result ? result.book : 'json' in result ? result.json : result.doc) ?? null : null,
+    ));
+    if (!applied) return;
+    const result = await pendingImport;
+    if (result?.warnings.length) {
+      notifyStudio('読み込み時の注意:\n' + result.warnings.join('\n'), 'warn');
+    }
+  } catch (err) {
+    notifyStudio('読み込みに失敗しました: ' + (err instanceof Error ? err.message : String(err)), 'error');
+  }
+}
 
 function snapshotDocForPsd(doc: ReturnType<typeof useStore.getState>['doc']) {
   return {
@@ -401,7 +420,7 @@ export interface FileMenusProps {
   readonly inspectorOpen?: boolean;
   /** 未指定ならインスペクタの項目は無効(表示できる列が無い幅でも使う)。 */
   readonly onToggleInspector?: () => void;
-  readonly onResetPanelWidths?: () => void;
+  readonly onResetPanelWidths?: () => void | Promise<void>;
   readonly onRedockAll?: () => void;
   readonly floatingCount?: number;
 }
@@ -411,13 +430,17 @@ function WindowMenu({
   onResetPanelWidths, onRedockAll, floatingCount,
 }: FileMenusProps) {
   const exDock = useExDock();
+  const resetPanelWidths = () => {
+    const pending = onResetPanelWidths?.();
+    if (pending) void pending.catch(() => notifyStudio('パネル幅のリセットに失敗しました。', 'error'));
+  };
   return (
     <Menu label="ウィンドウ">
       <Item label="ツール設定" checked={toolPropsOpen} onClick={onToggleToolProps} />
       <Item label="インスペクタ" checked={inspectorOpen} disabled={!onToggleInspector} onClick={onToggleInspector} />
       <Item label="EX Studio" checked={exDock.open} onClick={exDock.toggle} />
       <Sep />
-      <Item label="パネル幅をリセット" checked={null} onClick={onResetPanelWidths} />
+      <Item label="パネル幅をリセット" checked={null} onClick={resetPanelWidths} />
       {onRedockAll && !!floatingCount && (
         <Item label="パレットをすべてドックに戻す" checked={null} onClick={onRedockAll} />
       )}
@@ -489,7 +512,7 @@ function handleShortcut(e: globalThis.KeyboardEvent, open: OpenModify['open'], o
 }
 
 export function FileMenus(props: FileMenusProps = {}) {
-  const { onOpenFile } = props;
+  const { onOpenFile = openFile } = props;
   // ダイアログはメニューの外に置く。<details> 内だとダイアログ内のクリックでメニュー側の処理が走る。
   const [modify, setModify] = useState<Modify | null>(null);
   const [newDocOpen, setNewDocOpen] = useState(false);
@@ -513,7 +536,7 @@ export function FileMenus(props: FileMenusProps = {}) {
 
   return (
     <>
-      <FileMenu onNew={() => setNewDocOpen(true)} onOpenFile={props.onOpenFile} />
+      <FileMenu onNew={() => setNewDocOpen(true)} onOpenFile={onOpenFile} />
       <EditMenu open={setModify} />
       <LayerMenu onConvert={setConvertTarget} />
       <SelectionMenu open={setModify} />

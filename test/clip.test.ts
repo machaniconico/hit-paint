@@ -24,6 +24,7 @@ async function createCspClip({
   height = 2,
   dpi = 350,
   dpiColumn = 'CanvasResolution',
+  unit,
   preview,
   names,
   nameColumn = 'LayerName',
@@ -32,6 +33,7 @@ async function createCspClip({
   height?: number | null;
   dpi?: number | null;
   dpiColumn?: 'CanvasResolution' | 'Resolution' | 'Dpi';
+  unit?: number | string | null;
   preview?: Uint8Array;
   names?: string[];
   nameColumn?: 'LayerName' | 'Name' | 'Other';
@@ -43,6 +45,10 @@ async function createCspClip({
   try {
     db.run(`CREATE TABLE Canvas (CanvasWidth INT, CanvasHeight INT, ${dpiColumn} REAL);`);
     db.run('INSERT INTO Canvas VALUES (?, ?, ?);', [width, height, dpi]);
+    if (unit !== undefined) {
+      db.run('ALTER TABLE Canvas ADD COLUMN CanvasUnit INTEGER;');
+      db.run('UPDATE Canvas SET CanvasUnit = ?;', [unit]);
+    }
     if (preview) {
       db.run('CREATE TABLE CanvasPreview (ImageData BLOB);');
       db.run('INSERT INTO CanvasPreview VALUES (?);', [preview]);
@@ -107,6 +113,33 @@ describe('genuine CSP SQLite .clip import', () => {
     expect(doc.activeLayerId).toBe(doc.layers[0].id);
     expect(doc.layers[0].pixels).toEqual(new Uint8ClampedArray(pixels));
     expect(warnings).toContain('統合プレビュー画像を読み込みました。');
+  });
+
+  it.each([
+    [0, 10, 20, 300, 10, 20],
+    [1, 2.55, 5.08, 100, 100, 200],
+    [2, 210, 297, 600, 4961, 7016],
+    [3, 1.25, 2.5, 90, 113, 225],
+    [5, 10.5, 20.25, 144, 21, 41],
+    [4, 10, 20, 300, 10, 20],
+    ['bad', 10, 20, 300, 10, 20],
+    [null, 10, 20, 300, 10, 20],
+    [undefined, 10, 20, 300, 10, 20],
+  ] as const)('imports CanvasUnit %s, %s×%s at %s DPI as %s×%s px', async (unit, width, height, dpi, w, h) => {
+    const { doc } = await importCLIP(await createCspClip({ unit, width, height, dpi }));
+    expect(doc).toMatchObject({ width: w, height: h, dpi });
+  });
+
+  it.each([-2, 0, 0.001, Infinity])('uses the preview when an inch width of %s is unusable', async (width) => {
+    const preview = makePreviewPng(2, 8, [10, 20, 30, 40, 50, 60]);
+    const { doc } = await importCLIP(await createCspClip({ unit: 3, width, height: 2, dpi: 100, preview }));
+    expect(doc).toMatchObject({ width: 2, height: 1 });
+  });
+
+  it('applies the canvas side limit after converting inches to pixels', async () => {
+    const { doc, warnings } = await importCLIP(await createCspClip({ unit: 3, width: 100, height: 1, dpi: 100 }));
+    expect(doc).toMatchObject({ width: 8192, height: 82 });
+    expect(warnings).toContainEqual(expect.stringContaining('10000×100'));
   });
 
   it('bilinearly scales a 4×4 flattened preview into an 8×8 canvas', async () => {

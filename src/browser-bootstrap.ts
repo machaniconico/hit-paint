@@ -1,6 +1,6 @@
 import { registerBrowserCompositor } from './core/gpu-compositor';
 import { registerFileServices } from './io/files';
-import { registerRasterImageCodecs } from './io/png';
+import { registerRasterImageCodecLoader } from './io/raster-image-codecs';
 import { createCanvasImageData } from './platform/browser/image-data';
 import { rasterizeNativeGlyph } from './platform/browser/native-glyph';
 import * as fileServices from './platform/browser/services';
@@ -15,47 +15,13 @@ export function installBrowserCapabilities(): void {
     composite: () => null,
     createImageData: createCanvasImageData,
   });
-  void import('./platform/browser/gpu-compositor')
-    .then(({ createGpuComposite, isBrowserWebGLAvailable }) => {
-      registerBrowserCompositor({
-        isAvailable: isBrowserWebGLAvailable,
-        composite: createGpuComposite,
-        createImageData: createCanvasImageData,
-      });
-    })
+  let allowWorker = typeof Worker === 'function';
+  if (allowWorker) addEventListener('pagehide', () => { allowWorker = false; }, { once: true });
+  void import('./platform/browser/render-accelerators')
+    .then(({ installRenderAccelerators }) => installRenderAccelerators(useStore, registerStrokeDestination, () => allowWorker))
     .catch(() => {});
   registerNativeGlyphRasterizer(rasterizeNativeGlyph);
   registerFileServices(fileServices);
-  registerRasterImageCodecs({
-    async encodePng(frame) {
-      const { encodePng } = await import('./platform/browser/canvas-io');
-      return encodePng(frame);
-    },
-    async decodeImage(buffer, mime) {
-      const { decodeImage } = await import('./platform/browser/canvas-io');
-      return decodeImage(buffer, mime);
-    },
-  });
+  registerRasterImageCodecLoader(() => import('./platform/browser/canvas-io'));
   registerSnapshotTimer(scheduleIdleRelease);
-  if (typeof Worker === 'function') {
-    const start = ({ doc }: ReturnType<typeof useStore.getState>) => {
-      const bytes = doc.width * doc.height * 4;
-      if (bytes < 16 * 1024 * 1024 || bytes > 64 * 1024 * 1024) return;
-      unsubscribe();
-      let hidden = false;
-      addEventListener('pagehide', () => { hidden = true; }, { once: true });
-      const load = () => {
-        if (hidden) return;
-        void import('./platform/browser/stroke-destination')
-          .then(({ connectStrokeDestination }) => {
-            if (!hidden) connectStrokeDestination(() => useStore.getState().doc, registerStrokeDestination);
-          })
-          .catch(() => {});
-      };
-      if (typeof requestIdleCallback === 'function') requestIdleCallback(load);
-      else setTimeout(load, 0);
-    };
-    const unsubscribe = useStore.subscribe(start);
-    start(useStore.getState());
-  }
 }

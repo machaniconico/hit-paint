@@ -10,16 +10,13 @@ import { lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { gestureMode, marqueeDrag, movesBoundary, useDragSpace } from './ui/selection-gesture-helpers';
 import { useStore } from './state/store';
 import type { SelectionCombineMode } from './tools/selection';
-import { notifyStudio } from './ui/studio-notify';
-import { ExStudioToggle, PanelSplitter, StudioShell, useExDockOpen, useHandedLayout } from './ui/StudioShell';
+import { ExStudioToggle, PanelSplitter, resetLoadedPanelWidths, StudioShell, useExDockOpen, useHandedLayout } from './ui/StudioShell';
 import { useMediaQuery, useUiState } from './ui/use-ui-state';
 import { LazyPart } from './ui/LazyPart';
 import { useFloatingPalettes } from './ui/floating-palettes';
 import { screenToDoc } from './ui/screen-to-doc';
-import { addBesideActive, undoRedoWithOrder } from './ui/layer-groups';
-import { resetAllPanelWidths } from './ui/panel-widths';
 import { toHex } from './color/swatches';
-import { pickFile } from './io/files';
+import { addBesideActive, undoRedoWithOrder } from './ui/layer-groups';
 
 export { normalizeDeg } from './ui/brush-angle';
 
@@ -98,29 +95,12 @@ function Workspace() {
   const textDraftRef = useRef<TextDraft | null>(null);
   textDraftRef.current = textDraft;
   const activeLayer = s.doc.layers.find((l) => l.id === s.doc.activeLayerId);
+
   // active layer ref: layer selection/content, doc id/size and rev: in-place edits + undo/redo.
   const layerSwatches = useMemo(
     () => s.activeLayerSwatches(),
     [activeLayer, s.doc.id, s.doc.width, s.doc.height, s.rev, s.activeLayerSwatches],
   );
-  const openFile = async () => {
-    try {
-      const pendingImport = pickFile('.hitbook,.hitproj,.json,.psd,.clip,.png,.jpg,.jpeg,.webp,.gif,image/*').then(async (picked) => {
-        if (!picked) return null;
-        return (await import('./ui/decode-file')).decodeFile(picked);
-      });
-      const applied = await s.loadDocumentAsync(pendingImport.then((result) =>
-        result ? ('book' in result ? result.book : 'json' in result ? result.json : result.doc) ?? null : null,
-      ));
-      if (!applied) return;
-      const result = await pendingImport;
-      if (result?.warnings.length) {
-        notifyStudio('読み込み時の注意:\n' + result.warnings.join('\n'), 'warn');
-      }
-    } catch (err) {
-      notifyStudio('読み込みに失敗しました: ' + (err instanceof Error ? err.message : String(err)), 'error');
-    }
-  };
 
   const stagePoint = (e: React.PointerEvent<HTMLElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -210,12 +190,17 @@ function Workspace() {
         <span className="brand">HIT&nbsp;Paint</span>
         <LazyPart fallback={null}>
           <FileMenus
-            onOpenFile={openFile}
             toolPropsOpen={toolPropsOpen}
             onToggleToolProps={toggleToolProps}
             inspectorOpen={inspectorOpen && !inspectorReplaced}
             onToggleInspector={inspectorReplaced ? undefined : () => setInspectorOpen((v) => !v)}
-            onResetPanelWidths={resetAllPanelWidths}
+            onResetPanelWidths={() => {
+              if (resetLoadedPanelWidths) {
+                resetLoadedPanelWidths();
+                return;
+              }
+              return import('./ui/panel-widths').then(({ resetAllPanelWidths }) => resetAllPanelWidths());
+            }}
             onRedockAll={redockAll}
             floatingCount={floatingCount}
           />

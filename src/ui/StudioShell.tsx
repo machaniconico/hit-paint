@@ -3,7 +3,6 @@
  * and the lazy-loaded 12-Palette ExStudioDock.
  */
 import { createContext, lazy, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
-import { useStore } from '../state/store';
 import { LazyPart } from './LazyPart';
 import { StudioToasts } from './StudioToasts';
 import { notifyStudio } from './studio-notify';
@@ -16,7 +15,13 @@ const ExStudioDock = lazy(() =>
   import('./palettes/ExStudioDock').then((m) => ({ default: m.ExStudioDock })),
 );
 
-const Splitter = lazy(() => import('./WorkspaceSplitter'));
+// Once the splitter is visible, resets update its stored width and DOM in the same event.
+export let resetLoadedPanelWidths: (() => void) | undefined;
+const Splitter = lazy(async () => {
+  const module = await import('./WorkspaceSplitter');
+  resetLoadedPanelWidths = module.resetAllPanelWidths;
+  return module;
+});
 const HandedContext = createContext({ leftHanded: false, toggleHanded: () => {} });
 const HANDED_STORAGE_KEY = 'hitpaint.handed.v1';
 
@@ -152,34 +157,8 @@ export function StudioShell({ children, showExDockByDefault = false }: StudioShe
   useEffect(() => {
     let cleanup: (() => void) | undefined;
     let cancelled = false;
-    void import('./input/shortcut-service').then(({ ShortcutService }) => {
-      if (cancelled) return;
-      const shortcuts = new ShortcutService(
-        () => useStore.getState().tool,
-        (t) => useStore.getState().setTool(t),
-      );
-      const onDown = (e: KeyboardEvent) => {
-        const t = e.target as HTMLElement | null;
-        if (e.key === 'Escape' && (isEscapeHandled(e) || e.defaultPrevented)) return;
-        // 祖先(.studio-shell など)の inert も拾うため closest で見る(onUp と同じ)。
-        if (mainColumn.current?.closest('[inert]') || isModalOpen()) return;
-        if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
-        shortcuts.handleKeyDown(e);
-      };
-      const onUp = (e: KeyboardEvent) => {
-        // 背面が inert(重ね表示のドックが開いている)間は、押下中の一時切替も捨てて元へ戻さない。
-        if (mainColumn.current?.closest('[inert]') || isModalOpen()) {
-          shortcuts.cancelHold();
-          return;
-        }
-        shortcuts.handleKeyUp(e);
-      };
-      window.addEventListener('keydown', onDown);
-      window.addEventListener('keyup', onUp);
-      cleanup = () => {
-        window.removeEventListener('keydown', onDown);
-        window.removeEventListener('keyup', onUp);
-      };
+    void import('./input/shortcut-service').then(({ bindToolShortcuts }) => {
+      if (!cancelled) cleanup = bindToolShortcuts(() => mainColumn.current);
     }).catch((err: unknown) => {
       notifyStudio('ショートカットの読み込みに失敗しました: ' + (err instanceof Error ? err.message : String(err)), 'error');
     });

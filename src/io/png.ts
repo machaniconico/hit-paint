@@ -6,20 +6,12 @@
  * facade used by the frozen UI.
  */
 
-import type { BlobPayload, ImportResult, PaintDocument, PixelFrame } from '../types';
+import type { BlobPayload, ImportResult, PaintDocument } from '../types';
 import { composite, flattenToRGBA } from '../core/compositor';
 import { createDocument, createRasterLayer } from '../core/document';
+import { getRasterImageCodecLoader } from './raster-image-codecs';
 
-interface RasterImageCodecs {
-  encodePng(frame: PixelFrame): Promise<BlobPayload>;
-  decodeImage(buffer: ArrayBuffer, mime: string): Promise<PixelFrame>;
-}
-
-let imageCodecs: RasterImageCodecs | undefined;
-
-export function registerRasterImageCodecs(codecs: RasterImageCodecs): void {
-  imageCodecs = codecs;
-}
+export { registerRasterImageCodecs } from './raster-image-codecs';
 
 export function flattenRGBA(doc: PaintDocument): {
   data: Uint8ClampedArray;
@@ -38,8 +30,10 @@ export function flattenRGBA(doc: PaintDocument): {
  * the pixel frame to the browser canvas adapter for encoding.
  */
 export async function exportPNG(doc: PaintDocument): Promise<BlobPayload> {
-  if (!imageCodecs) throw new Error('exportPNG はブラウザ環境でのみ使用できます (document が存在しません)。');
-  return imageCodecs.encodePng(composite(doc));
+  const loadCodecs = getRasterImageCodecLoader();
+  if (!loadCodecs) throw new Error('exportPNG はブラウザ環境でのみ使用できます (document が存在しません)。');
+  const frame = composite(doc);
+  return (await loadCodecs()).encodePng(frame);
 }
 
 /**
@@ -52,7 +46,9 @@ export async function importImageFile(
   name: string,
 ): Promise<ImportResult> {
   const warnings: string[] = [];
-  if (!imageCodecs) throw new Error('画像のインポートはブラウザ環境でのみ使用できます。');
+  const loadCodecs = getRasterImageCodecLoader();
+  if (!loadCodecs) throw new Error('画像のインポートはブラウザ環境でのみ使用できます。');
+  const imageCodecs = await loadCodecs();
   const decoded = await imageCodecs.decodeImage(buffer, mime);
   const { width, height } = decoded;
 

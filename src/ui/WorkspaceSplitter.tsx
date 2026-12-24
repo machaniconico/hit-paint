@@ -18,6 +18,8 @@ import {
   type PanelWidths,
 } from './panel-widths';
 
+export { resetAllPanelWidths } from './panel-widths';
+
 export interface WorkspaceSplitterProps {
   readonly label: string;
   readonly value: number;
