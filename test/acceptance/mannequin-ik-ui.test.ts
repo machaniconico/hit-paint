@@ -325,6 +325,17 @@ describe('Ex Studio mannequin IK controls', () => {
   const cameraValues = () => ['3D水平回転', '3D上下角度', '3D視野角', '3Dカメラ距離'].map((label) => Number(field(label).value));
   const preview = () => container.querySelector<HTMLCanvasElement>('canvas[aria-label="3D人形プレビュー"]')!;
 
+  it('marks the look-up preset as pressed only when the head pitch also matches', () => {
+    click('立ち');
+    change(field('3D左腕'), '20');
+    change(field('3D右腕'), '20');
+    change(field('3D頭傾き'), '-10');
+    expect(button('見上げ').getAttribute('aria-pressed')).toBe('false');
+
+    click('見上げ');
+    expect(button('見上げ').getAttribute('aria-pressed')).toBe('true');
+  });
+
   it('applies the five built-in poses and saves, reloads, applies and deletes a custom pose', async () => {
     const baseline = latestPreview();
     expect(MANNEQUIN_BUILTIN_POSE_PRESETS).toHaveLength(5);

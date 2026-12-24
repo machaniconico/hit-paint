@@ -128,7 +128,7 @@ function PhysiquePad({ physique, onChange }: { physique: MannequinPhysique; onCh
 
   const left = `${(physique.weight + 1) * 50}%`;
   const top = `${(1 - physique.muscle) * 50}%`;
-  const line = { position: 'absolute', background: 'var(--studio-border)', pointerEvents: 'none' } as const;
+  const line = { position: 'absolute', background: 'var(--studio-control-border)', pointerEvents: 'none' } as const;
 
   return (
     <div className="ex-physique">
@@ -357,6 +357,7 @@ function PhysiquePreview({ physique, pose, groundShadow = true, onIkTargetsChang
       >
         IKリセット
       </button>
+      <span className="ex-status">ドラッグで回転・ホイールでズーム</span>
     </>
   );
 }
@@ -506,6 +507,19 @@ function readSavedPoses(): MannequinPosePreset[] {
   }
 }
 
+/** 腕・頭の傾きと IK 目標が一致するか。カメラは比較しない(カメラアングル側の状態)。 */
+function isSameBodyPose(a: MannequinPose, b: MannequinPose): boolean {
+  return a.armLeftDeg === b.armLeftDeg
+    && a.armRightDeg === b.armRightDeg
+    && a.headTiltDeg === b.headTiltDeg
+    && (a.headPitchDeg ?? 0) === (b.headPitchDeg ?? 0)
+    && IK_HANDLES.every(([limb]) => {
+      const p = a.ikTargets?.[limb];
+      const q = b.ikTargets?.[limb];
+      return p?.x === q?.x && p?.y === q?.y && p?.z === q?.z;
+    });
+}
+
 export function MannequinPosePresets({ pose, onApply, onStatus }: {
   pose: MannequinPose;
   onApply(pose: MannequinPose): void;
@@ -533,7 +547,15 @@ export function MannequinPosePresets({ pose, onApply, onStatus }: {
     onStatus(message);
   };
   const presetButton = (preset: MannequinPosePreset, message?: string) => (
-    <button key={preset.id} type="button" className="ex-btn" onClick={() => apply(preset, message)}>{preset.name}</button>
+    <button
+      key={preset.id}
+      type="button"
+      className="ex-btn"
+      aria-pressed={isSameBodyPose(pose, preset.pose)}
+      onClick={() => apply(preset, message)}
+    >
+      {preset.name}
+    </button>
   );
   const writePresets = (next: MannequinPosePreset[]) => {
     window.localStorage.setItem(MANNEQUIN_POSE_STORAGE_KEY, JSON.stringify(next));

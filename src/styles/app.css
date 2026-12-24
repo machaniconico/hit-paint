@@ -2,6 +2,8 @@
 
 * { box-sizing: border-box; }
 html, body, #root { height: 100%; margin: 0; }
+/* .studio-shell をビューポート高に拘束し、長いドックは中身だけがスクロールする。 */
+#root { display: flex; flex-direction: column; overflow: hidden; }
 body {
   font-family: -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif;
   background: var(--bg); color: var(--text); overflow: hidden;

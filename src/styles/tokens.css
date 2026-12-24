@@ -98,13 +98,16 @@
 
 .ex-dock-body {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  scrollbar-width: thin;
   scrollbar-gutter: stable;
   padding: 8px 8px 20px;
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
+.ex-dock-body > * { flex-shrink: 0; }
 
 .ex-card {
   background: var(--studio-panel);
@@ -205,7 +208,7 @@
 .ex-mannequin-controls label { white-space: nowrap; }
 .ex-mannequin-controls .ex-row-value {
   display: grid;
-  grid-template-columns: 5em minmax(0, 1fr) 5ch;
+  grid-template-columns: 5.5em minmax(0, 1fr) 4.8ch;
 }
 .ex-mannequin-controls :is(select, input[type="text"]) {
   width: 100%;
@@ -220,7 +223,7 @@
   outline-offset: 1px;
 }
 .ex-mannequin-controls [role="alert"] { color: var(--studio-danger); }
-.ex-mannequin-presets { display: flex; flex-wrap: wrap; gap: 4px; }
+.ex-mannequin-presets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
 @media (pointer: coarse) {
   .ex-mannequin-controls :is(.ex-btn, input, select) { min-height: 44px; }
   .ex-mannequin-controls :is(select, input[type="text"]) { min-height: 44px; }
@@ -265,6 +268,7 @@
 .ex-ik-handle:active::after { width: 18px; height: 18px; }
 .ex-ik-handle:focus-visible { z-index: 1; outline: 2px solid var(--studio-accent); outline-offset: 2px; }
 .ex-ik-reset { align-self: center; }
+.ex-ik-reset + .ex-status { align-self: center; }
 .ex-physique {
   display: grid;
   grid-template-columns: auto 132px auto;
@@ -289,7 +293,7 @@
   width: 132px;
   height: 132px;
   background: var(--studio-bg);
-  border: 1px solid var(--studio-control-border);
+  border: 1px solid var(--studio-muted);
   border-radius: 4px;
   cursor: crosshair;
   touch-action: none;
