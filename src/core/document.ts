@@ -13,6 +13,19 @@ export function uid(prefix = 'id'): string {
   return `${prefix}_${Date.now().toString(36)}_${_counter}`;
 }
 
+function createLayer(kind: Layer['kind'], name: string, idPrefix: string): Layer {
+  return {
+    id: uid(idPrefix),
+    name,
+    kind,
+    visible: true,
+    opacity: 1,
+    blendMode: 'normal',
+    locked: false,
+    clipping: false,
+  };
+}
+
 export function createRasterLayer(
   width: number,
   height: number,
@@ -28,17 +41,9 @@ export function createRasterLayer(
       pixels[i + 3] = fill.a;
     }
   }
-  return {
-    id: uid('layer'),
-    name,
-    kind: 'raster',
-    visible: true,
-    opacity: 1,
-    blendMode: 'normal',
-    locked: false,
-    clipping: false,
-    pixels,
-  };
+  const layer = createLayer('raster', name, 'layer');
+  layer.pixels = pixels;
+  return layer;
 }
 
 export function createLayerMask(width: number, height: number, fill = 255): Uint8ClampedArray {
@@ -48,17 +53,9 @@ export function createLayerMask(width: number, height: number, fill = 255): Uint
 }
 
 export function createGroupLayer(name = 'グループ', children: LayerId[] = []): Layer {
-  return {
-    id: uid('group'),
-    name,
-    kind: 'group',
-    visible: true,
-    opacity: 1,
-    blendMode: 'normal',
-    locked: false,
-    clipping: false,
-    children,
-  };
+  const layer = createLayer('group', name, 'group');
+  layer.children = children;
+  return layer;
 }
 
 export function createAdjustmentLayer(
@@ -66,17 +63,9 @@ export function createAdjustmentLayer(
   opts?: Record<string, number>,
   name = '調整レイヤー',
 ): Layer {
-  return {
-    id: uid('adjustment'),
-    name,
-    kind: 'adjustment',
-    visible: true,
-    opacity: 1,
-    blendMode: 'normal',
-    locked: false,
-    clipping: false,
-    adjustment: { type, opts },
-  };
+  const layer = createLayer('adjustment', name, 'adjustment');
+  layer.adjustment = { type, opts };
+  return layer;
 }
 
 export function createDocument(

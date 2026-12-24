@@ -1,10 +1,11 @@
 // @vitest-environment node
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import path from 'node:path';
 import { deflateSync } from 'node:zlib';
 import initSqlJs from 'sql.js';
 
+import * as documentFactories from '../src/core/document';
 import {
   createAdjustmentLayer,
   createDocument,
@@ -78,6 +79,293 @@ function wrapCspClip(database: ArrayBuffer): ArrayBuffer {
   bytes.write('CHNKFoot', bytes.length - 16, 'ascii');
   return bytes.buffer as ArrayBuffer;
 }
+
+function cspTag(name: string): Buffer {
+  const tag = Buffer.alloc(4 + name.length * 2);
+  tag.writeUInt32BE(name.length);
+  for (let i = 0; i < name.length; i++) tag.writeUInt16BE(name.charCodeAt(i), 4 + i * 2);
+  return tag;
+}
+
+function cspTile(index: number, pixels?: Uint8Array): Buffer {
+  const begin = cspTag('BlockDataBeginChunk');
+  const end = cspTag('BlockDataEndChunk');
+  const compressed = pixels ? deflateSync(pixels) : null;
+  const header = Buffer.alloc(compressed ? 28 : 20);
+  header.writeUInt32BE(index);
+  header.writeUInt32BE(pixels?.length ?? 0, 4);
+  header.writeUInt32BE(256, 8);
+  header.writeUInt32BE(256, 12);
+  if (compressed) {
+    header.writeUInt32BE(1, 16);
+    header.writeUInt32BE(compressed.length + 4, 20);
+    header.writeUInt32LE(compressed.length, 24);
+  }
+  const size = Buffer.alloc(4);
+  size.writeUInt32BE(size.length + begin.length + header.length + (compressed?.length ?? 0) + end.length);
+  return Buffer.concat([size, begin, header, ...(compressed ? [compressed] : []), end]);
+}
+
+function cspTrailer(name: string, count: number): Buffer {
+  const header = Buffer.alloc(12 + count * 4);
+  header.writeUInt32BE(12);
+  header.writeUInt32BE(count, 4);
+  header.writeUInt32BE(4, 8);
+  return Buffer.concat([cspTag(name), header]);
+}
+
+function cspExternal(id: string, data: Buffer, native = false): Buffer {
+  const nameLength = Buffer.alloc(8);
+  nameLength.writeBigUInt64BE(BigInt(id.length));
+  const dataLength = Buffer.alloc(8);
+  dataLength.writeBigUInt64BE(BigInt(data.length));
+  return Buffer.concat([nameLength, Buffer.from(id, 'ascii'), ...(native ? [dataLength] : []), data]);
+}
+
+function cspChunk(name: string, data: Uint8Array): Buffer {
+  const header = Buffer.alloc(16);
+  header.write(name, 'ascii');
+  header.writeBigUInt64BE(BigInt(data.length), 8);
+  return Buffer.concat([header, data]);
+}
+
+function cspOffscreenAttribute(width: number, height: number): Buffer {
+  const attribute = Buffer.alloc(118);
+  attribute.writeUInt32BE(16);
+  attribute.writeUInt32BE(102, 4);
+  cspTag('Parameter').copy(attribute, 16);
+  attribute.writeUInt32BE(width, 38);
+  attribute.writeUInt32BE(height, 42);
+  attribute.writeUInt32BE(Math.ceil(width / 256), 46);
+  attribute.writeUInt32BE(Math.ceil(height / 256), 50);
+  attribute.writeUInt32BE(33, 54);
+  attribute.writeUInt32BE(4, 62);
+  attribute.writeUInt32BE(5, 66);
+  return attribute;
+}
+
+type LayeredCspVariant = 'native' | 'gap' | 'scale' | 'unlinked' | 'partial' | 'corrupt tile' | 'corrupt external length'
+  | 'corrupt name length' | 'cycle' | 'unknown BlockData' | 'bare SQLite' | 'raster attempt budget'
+  | 'empty tiles and vector' | 'paper with empty tiles' | 'paper without block';
+
+async function createLayeredCsp(variant?: LayeredCspVariant, { keepVector = false } = {}): Promise<ArrayBuffer> {
+  const hasPaper = variant === 'paper with empty tiles' || variant === 'paper without block';
+  const SQL = await initSqlJs({
+    locateFile: () => path.join(process.cwd(), 'node_modules/sql.js/dist/sql-wasm.wasm'),
+  });
+  const db = new SQL.Database();
+  let sqlite: Uint8Array;
+  try {
+    const levelTable = variant === 'native' ? 'MipmapInfo' : 'MipmapStoring';
+    const baseLevel = variant === 'native' ? 'BaseMipmapInfo' : 'BaseMipmapStoring';
+    db.run(`
+      CREATE TABLE Canvas (CanvasWidth INT, CanvasHeight INT, CanvasRootFolder INT);
+      CREATE TABLE CanvasPreview (ImageData BLOB);
+      CREATE TABLE Layer (MainId INT, LayerName TEXT, LayerType INT, LayerFolder INT,
+        LayerFirstChildIndex INT, LayerNextIndex INT, LayerRenderMipmap INT, LayerOpacity INT,
+        LayerVisibility INT, LayerComposite INT, LayerClip INT, LayerLock INT,
+        LayerOffsetX INT, LayerRenderOffscrOffsetX INT, LayerMainColor INT);
+      CREATE TABLE Mipmap (MainId INT, ${baseLevel} INT);
+      CREATE TABLE ${levelTable} (MainId INT, Offscreen INT);
+      CREATE TABLE Offscreen (MainId INT, BlockData BLOB, Attribute BLOB, PixelFormat TEXT);
+      INSERT INTO Layer VALUES
+        (10,'ルート',256,1,90,0,0,256,1,0,0,0,0,0,0),
+        (20,'フォルダ',0,17,30,0,0,192,1,30,0,0,0,0,0),
+        (30,'線画',1,0,0,40,102,128,0,2,1,16,-1,2,0),
+        (40,'内側',0,1,50,0,0,256,1,0,0,0,0,0,0),
+        (50,'単色',1,0,0,60,103,256,1,999,0,0,0,0,0x123456),
+        (60,'グレー',1,0,0,70,104,256,1,8,0,0,0,0,0),
+        (70,'ベクター',8,0,0,0,102,256,1,0,0,0,0,0,0),
+        (90,'背景',1,0,0,20,101,256,1,0,0,0,0,0,0);
+      INSERT INTO Mipmap VALUES (101,201), (102,202), (103,203), (104,204);
+      INSERT INTO ${levelTable} VALUES (201,301), (202,302), (203,303), (204,304);
+    `);
+    db.run('INSERT INTO Canvas VALUES (?, 2, 10)', [variant === 'scale' ? 16384 : 515]);
+    const preview = encodeTilePng(Uint8Array.of(17, 34, 51, 255), { width: 1, height: 1, channels: 4 });
+    db.run('INSERT INTO CanvasPreview VALUES (?)', [preview]);
+    db.run('INSERT INTO Offscreen VALUES (301, ?, NULL, ?), (302, ?, ?, NULL), (303, ?, NULL, ?), (304, ?, NULL, ?)', [
+      'bottom', variant === 'native' ? 'RGBA' : 'BGRA', Buffer.from('linework', 'ascii'), cspOffscreenAttribute(2, 2),
+      'alpha', 'alpha', 'gray', 'grayscale',
+    ]);
+    if (variant === 'cycle') db.run('UPDATE Layer SET LayerNextIndex = 90 WHERE MainId = 20');
+    if (variant === 'unknown BlockData') db.run("UPDATE Offscreen SET BlockData = 'missing'");
+    if (variant === 'unlinked') {
+      db.run('ALTER TABLE Layer DROP COLUMN LayerFirstChildIndex; ALTER TABLE Layer DROP COLUMN LayerNextIndex');
+      db.run('ALTER TABLE Layer RENAME COLUMN LayerName TO Name');
+    }
+    if (variant === 'raster attempt budget' || variant === 'empty tiles and vector' || hasPaper) {
+      db.run('UPDATE Canvas SET CanvasRootFolder = 0; DELETE FROM Layer WHERE MainId NOT IN (70, 90);');
+      db.run('UPDATE Layer SET LayerNextIndex = 0;');
+    }
+    if (variant === 'raster attempt budget') {
+      db.run('UPDATE Canvas SET CanvasWidth = 8192, CanvasHeight = 8192; DELETE FROM Layer WHERE MainId = 70;');
+      for (let id = 100; id < 132; id++) {
+        db.run('INSERT INTO Layer (MainId, LayerName, LayerType, LayerRenderMipmap) VALUES (?, ?, 1, 102)', [id, `破損 ${id}`]);
+      }
+    }
+    if (hasPaper) {
+      const attribute = Buffer.alloc(152);
+      cspOffscreenAttribute(515, 2).copy(attribute);
+      cspTag('InitColor').copy(attribute, 118);
+      attribute.writeUInt32BE(1, 144);
+      attribute.writeUInt32BE(0xc0d0e0ff, 148);
+      if (!keepVector) db.run('DELETE FROM Layer WHERE MainId = 70;');
+      db.run('UPDATE Layer SET LayerType = 1584 WHERE MainId = 90;');
+      db.run('UPDATE Offscreen SET Attribute = ?, BlockData = ? WHERE MainId = 301', [
+        attribute, variant === 'paper without block' ? null : 'bottom',
+      ]);
+    }
+    sqlite = db.export();
+  } finally {
+    db.close();
+  }
+  if (variant === 'bare SQLite') return sqlite.buffer as ArrayBuffer;
+
+  const tilePixels = 256 ** 2;
+  const bg0 = new Uint8Array(tilePixels * 4);
+  const bg1 = new Uint8Array(tilePixels * 4);
+  const line = new Uint8Array(tilePixels * 5);
+  const alpha = new Uint8Array(tilePixels);
+  const gray = new Uint8Array(tilePixels);
+  bg0.set([30, 20, 10, 255, 33, 22, 11, 255]);
+  bg0.set([36, 24, 12, 255], (256 + 1) * 4);
+  bg1.set([90, 80, 70, 200, 99, 88, 77, 200]);
+  bg1.set([96, 86, 76, 200], (256 + 1) * 4);
+  if (variant === 'native') {
+    bg0.set([10, 20, 30, 255, 11, 22, 33, 255]);
+    bg1.set([70, 80, 90, 200]);
+  }
+  line[0] = 111;
+  line.set([60, 50, 40, 222], tilePixels);
+  alpha[0] = 99;
+  gray[0] = 150;
+  const blocks = [
+    cspExternal('bottom', Buffer.concat([cspTile(0, bg0), cspTile(1, bg1), cspTile(2)])),
+    cspExternal('linework', Buffer.concat([cspTile(0, line), cspTrailer('BlockStatus', 1), cspTrailer('BlockCheckSum', 1)]), true),
+    cspExternal('alpha', cspTile(0, alpha)),
+    cspExternal('gray', cspTile(0, gray)),
+  ];
+  if (variant === 'raster attempt budget') {
+    // The first tile decodes and allocates a raster before the invalid trailer fails.
+    blocks[1] = cspExternal('linework', Buffer.concat([cspTile(0, line), cspTrailer('BlockStatus', 0)]));
+  }
+  if (variant === 'empty tiles and vector' || hasPaper) blocks[0] = cspExternal('bottom', cspTile(0));
+  for (const [i, id] of ['bottom', 'linework', 'alpha', 'gray'].entries()) {
+    if (variant !== 'corrupt tile' && !(variant === 'partial' && id === 'alpha')) continue;
+    const brokenTile = cspTile(0, alpha);
+    brokenTile[74] = 0; // First byte of the zlib header.
+    blocks[i] = cspExternal(id, brokenTile);
+  }
+  if (variant === 'corrupt name length') {
+    for (const block of blocks) block.writeBigUInt64BE(0xffff_ffff_ffff_ffffn);
+  }
+  const externals = blocks.map((block) => cspChunk('CHNKExta', block));
+  if (variant === 'corrupt external length') {
+    for (const external of externals) external.writeBigUInt64BE(0xffff_ffff_ffff_ffffn, 8);
+  }
+  // Exercise external chunks on both sides of the SQLite chunk.
+  const body = Buffer.concat([
+    ...(variant === 'gap' ? [Buffer.alloc(5)] : []),
+    externals[0], externals[1], cspChunk('CHNKSQLi', sqlite), ...externals.slice(2),
+  ]);
+  const bytes = Buffer.alloc(24 + body.length);
+  bytes.write('CSFCHUNK', 'ascii');
+  bytes.writeBigUInt64BE(BigInt(bytes.length), 8);
+  bytes.writeBigUInt64BE(variant === 'gap' ? 29n : 24n, 16);
+  body.copy(bytes, 24);
+  return bytes.buffer as ArrayBuffer;
+}
+
+describe('CLIP STUDIO PAINT external raster layers', () => {
+  it.each([undefined, 'native', 'gap'] as const)('restores the layer tree and the original pixels (%s)', async (variant) => {
+    const { doc, warnings } = await importCLIP(await createLayeredCsp(variant));
+    expect(doc.layers.map((layer) => layer.name)).toEqual(['背景', '線画', '単色', 'グレー', '内側', 'フォルダ']);
+    const [bottom, line, alpha, gray, inner, folder] = doc.layers;
+    expect(line).toMatchObject({ kind: 'raster', visible: false, opacity: 0.5, blendMode: 'multiply', clipping: true, locked: true });
+    expect(bottom).toMatchObject({ visible: true, opacity: 1, blendMode: 'normal', clipping: false, locked: false });
+    expect(inner).toMatchObject({ kind: 'group', children: [alpha.id, gray.id] });
+    expect(folder).toMatchObject({ kind: 'group', children: [line.id, inner.id], opacity: 0.75, blendMode: 'pass-through' });
+    expect(alpha.blendMode).toBe('normal');
+    expect(gray.blendMode).toBe('screen');
+    expect([...bottom.pixels!.slice(0, 8)]).toEqual([10, 20, 30, 255, 11, 22, 33, 255]);
+    expect([...bottom.pixels!.slice(256 * 4, 256 * 4 + 4)]).toEqual([70, 80, 90, 200]);
+    expect([...bottom.pixels!.slice(512 * 4, 512 * 4 + 4)]).toEqual([0, 0, 0, 0]);
+    expect([...line.pixels!.slice(0, 8)]).toEqual([0, 0, 0, 0, 40, 50, 60, 111]);
+    expect([...alpha.pixels!.slice(0, 4)]).toEqual([18, 52, 86, 99]);
+    expect([...gray.pixels!.slice(0, 4)]).toEqual([150, 150, 150, 255]);
+    expect(warnings).toEqual([expect.stringContaining('ベクター')]);
+  });
+
+  it('samples neighboring external tiles in the resized canvas coordinate space', async () => {
+    const { doc, warnings } = await importCLIP(await createLayeredCsp('scale'));
+    expect(doc).toMatchObject({ width: 8192, height: 1 });
+    const pixels = doc.layers[0].pixels!;
+    expect([...pixels.slice(0, 4)]).toEqual([12, 24, 36, 255]);
+    expect([...pixels.slice(128 * 4, 128 * 4 + 4)]).toEqual([76, 86, 96, 200]);
+    expect(warnings).toContainEqual(expect.stringContaining('上限を超えている'));
+  });
+
+  it('uses MainId order and the Name column without layer links', async () => {
+    const { doc } = await importCLIP(await createLayeredCsp('unlinked'));
+    expect(doc.layers.map((layer) => layer.name)).toEqual(['フォルダ', '線画', '内側', '単色', 'グレー', '背景']);
+  });
+
+  it('keeps intact layers in their folders when one raster stream is corrupt', async () => {
+    const { doc, warnings } = await importCLIP(await createLayeredCsp('partial'));
+    expect(doc.layers.map((layer) => layer.name)).toEqual(['背景', '線画', 'グレー', '内側', 'フォルダ']);
+    expect(doc.layers[3].children).toEqual([doc.layers[2].id]);
+    expect(warnings).toContainEqual(expect.stringContaining('単色'));
+  });
+
+  it('bounds raster allocation attempts across many corrupt layers', async () => {
+    const clip = await createLayeredCsp('raster attempt budget');
+    const allocate = createRasterLayer;
+    // Observe full-canvas allocation requests without reserving 256 MiB each.
+    const createRaster = vi.spyOn(documentFactories, 'createRasterLayer')
+      .mockImplementation((_width, _height, name, fill) => allocate(1, 1, name, fill));
+    try {
+      const { doc } = await importCLIP(clip);
+      expect(doc).toMatchObject({ width: 8192, height: 8192 });
+      expect(doc.layers.map((layer) => layer.name)).toEqual(['背景']);
+      expect(createRaster.mock.calls.map(([width, height, name]) => [width, height, name])).toEqual([
+        [8192, 8192, '背景'], [8192, 8192, '破損 100'], [8192, 8192, '破損 101'], [8192, 8192, '破損 102'],
+      ]);
+    } finally {
+      createRaster.mockRestore();
+    }
+  });
+
+  it('falls back to the merged preview when only empty tiles and a vector layer are present', async () => {
+    const { doc, warnings } = await importCLIP(await createLayeredCsp('empty tiles and vector'));
+    expect(doc.layers.map((layer) => layer.name)).toEqual(['統合プレビュー']);
+    expect([...doc.layers[0].pixels!.slice(0, 4)]).toEqual([17, 34, 51, 255]);
+    expect(warnings).toContain('CSPのレイヤー構造は復元できません。');
+  });
+
+  it.each(['paper with empty tiles', 'paper without block'] as const)(
+    'falls back to the merged preview for %s and an unsupported vector layer', async (variant) => {
+      const { doc } = await importCLIP(await createLayeredCsp(variant, { keepVector: true }));
+      expect(doc.layers.map((layer) => layer.name)).toEqual(['統合プレビュー']);
+      expect([...doc.layers[0].pixels!.slice(0, 4)]).toEqual([17, 34, 51, 255]);
+    },
+  );
+
+  it.each(['paper with empty tiles', 'paper without block'] as const)('restores the initial color for %s', async (variant) => {
+    const { doc, warnings } = await importCLIP(await createLayeredCsp(variant));
+    expect(doc.layers.map((layer) => layer.name)).toEqual(['背景']);
+    expect([...doc.layers[0].pixels!.slice(0, 4)]).toEqual([192, 208, 224, 255]);
+    expect(warnings).toEqual([]);
+  });
+
+  it.each([
+    'corrupt tile', 'corrupt external length', 'corrupt name length', 'cycle', 'unknown BlockData', 'bare SQLite',
+  ] as const)('falls back to the merged preview for %s', async (variant) => {
+    const { doc, warnings } = await importCLIP(await createLayeredCsp(variant));
+    expect(doc.layers.map((layer) => layer.name)).toEqual(['統合プレビュー']);
+    expect([...doc.layers[0].pixels!.slice(0, 4)]).toEqual([17, 34, 51, 255]);
+    expect(warnings).toContain('CSPのレイヤー構造は復元できません。');
+  });
+});
 
 function makePreviewPng(colorType: number, depth: number, samples: number[], extraChunks: [string, number[]][] = []) {
   function chunk(type: string, data: Uint8Array): Buffer {

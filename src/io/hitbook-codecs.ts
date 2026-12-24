@@ -30,8 +30,10 @@ export function crc32(data: Uint8Array): number {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-export function inflateExact(bytes: Uint8Array, expected: number, raw: boolean): Uint8Array {
-  return inflateBounded(bytes, expected, raw, MAX_TILE_BYTES + L2_TILE_SIZE);
+export function inflateExact(
+  bytes: Uint8Array, expected: number, raw: boolean, limit = MAX_TILE_BYTES + L2_TILE_SIZE,
+): Uint8Array {
+  return inflateBounded(bytes, expected, raw, limit);
 }
 
 function inflateBounded(bytes: Uint8Array, expected: number, raw: boolean, limit: number): Uint8Array {
