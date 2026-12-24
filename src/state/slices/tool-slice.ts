@@ -1,0 +1,165 @@
+import { normalizePostCorrection } from '../../domain/stroke-post-correction';
+import type { SutBrushReadOptions } from '../../io/sut';
+import type {
+  BrushSettings, PaintDocument, RGBA, ToolId, Viewport,
+} from '../../types';
+import { DEFAULT_BRUSH, IDENTITY_VIEWPORT } from '../../types';
+import { BLACK, WHITE } from '../../color/color';
+import { activeLayer } from '../../core/document';
+import {
+  addSwatch,
+  harmony,
+  moveSwatch,
+  removeSwatch,
+  type HarmonyScheme,
+} from '../../color/palette';
+import { extractPalette, type Swatch } from '../../color/swatches';
+import {
+  addPreset,
+  createPresetLibrary,
+  type BrushPreset,
+  type BrushPresetLibrary,
+} from '../../engine/brush-presets';
+import type { SymmetryConfig } from '../../engine/symmetry';
+import type { DynamicsConfig } from '../../engine/brush-dynamics';
+
+export type LiquifyMode = 'push' | 'bloat' | 'pinch';
+
+export function defaultSymmetry(width: number, height: number): SymmetryConfig {
+  return {
+    mode: 'none',
+    centerX: width / 2,
+    centerY: height / 2,
+    slices: 6,
+  };
+}
+
+function defaultDynamics(): DynamicsConfig {
+  return {
+    sizeJitter: 0,
+    opacityJitter: 0,
+    scatter: 0,
+    seed: 0,
+  };
+}
+
+export interface ToolSlice {
+  viewport: Viewport;
+  tool: ToolId;
+  brush: BrushSettings;
+  brushPresets: BrushPresetLibrary;
+  symmetry: SymmetryConfig;
+  dynamics: DynamicsConfig;
+  primary: RGBA;
+  secondary: RGBA;
+  liquifyMode: LiquifyMode;
+  swatches: RGBA[];
+
+  // tool & brush & color
+  setTool: (t: ToolId) => void;
+  setBrush: (patch: Partial<BrushSettings>) => void;
+  importSutBrush: (
+    bytes: Uint8Array,
+    opts?: SutBrushReadOptions,
+  ) => Promise<void>;
+  applyBrushPreset: (id: string) => void;
+  setSymmetry: (patch: Partial<SymmetryConfig>) => void;
+  setDynamics: (patch: Partial<DynamicsConfig>) => void;
+  setPrimary: (c: RGBA) => void;
+  setSecondary: (c: RGBA) => void;
+  setLiquifyMode: (mode: LiquifyMode) => void;
+  swapColors: () => void;
+  addSwatchAction: () => void;
+  removeSwatchAction: (index: number) => void;
+  moveSwatchAction: (from: number, to: number) => void;
+  selectSwatch: (index: number) => void;
+  generateHarmony: (scheme: HarmonyScheme) => void;
+  activeLayerSwatches: (count?: number) => Swatch[];
+
+  // viewport
+  setViewport: (patch: Partial<Viewport>) => void;
+  resetViewport: () => void;
+}
+
+type ToolState = ToolSlice & { doc: PaintDocument };
+type ToolSet = (
+  update:
+    | Partial<ToolSlice>
+    | ((state: ToolState) => Partial<ToolSlice>),
+) => void;
+type ToolGet = () => ToolState;
+
+export const createToolSlice = (set: ToolSet, get: ToolGet): ToolSlice => ({
+  viewport: { ...IDENTITY_VIEWPORT },
+  tool: 'brush',
+  brush: { ...DEFAULT_BRUSH },
+  brushPresets: createPresetLibrary(),
+  symmetry: defaultSymmetry(1280, 720),
+  dynamics: defaultDynamics(),
+  primary: { ...BLACK },
+  secondary: { ...WHITE },
+  liquifyMode: 'push',
+  swatches: [],
+
+  setTool: (t) => set({ tool: t }),
+  setBrush: (patch) => {
+    const brush = { ...get().brush, ...patch };
+    if ('postCorrection' in brush) brush.postCorrection = normalizePostCorrection(brush.postCorrection);
+    set({ brush });
+  },
+  importSutBrush: async (bytes, opts) => {
+    const { readSutBrushSettings } = await import('../../io/sut');
+    const { settings, name } = await readSutBrushSettings(bytes, opts);
+
+    set((state) => {
+      const merged: BrushSettings = { ...state.brush, ...settings };
+      // 省略された taper は継承しない(前回インポート/プリセットの値を残さない)。
+      if (settings.taper === undefined) delete merged.taper;
+      if (settings.waterColor !== true) delete merged.waterColor;
+      return {
+        brush: merged,
+        brushPresets: addPreset(state.brushPresets, {
+          name: name || 'Imported SUT Brush',
+          settings,
+        }),
+      };
+    });
+  },
+  applyBrushPreset: (id) => {
+    const preset: BrushPreset | undefined = get().brushPresets.presets.find((item) => item.id === id);
+    if (!preset) return;
+    set((state) => {
+      const merged: BrushSettings = { ...state.brush, ...preset.settings };
+      // プリセットが taper を持たない場合は現在の taper を消す(レガシー復元)。
+      if (preset.settings.taper === undefined) delete merged.taper;
+      if (preset.settings.waterColor !== true) delete merged.waterColor;
+      return { brush: merged };
+    });
+  },
+  setSymmetry: (patch) => set({ symmetry: { ...get().symmetry, ...patch } }),
+  setDynamics: (patch) => set({ dynamics: { ...get().dynamics, ...patch } }),
+  setPrimary: (c) => set({ primary: c }),
+  setSecondary: (c) => set({ secondary: c }),
+  setLiquifyMode: (mode) => set({ liquifyMode: mode }),
+  swapColors: () => set({ primary: get().secondary, secondary: get().primary }),
+  addSwatchAction: () => set({ swatches: addSwatch(get().swatches, get().primary) }),
+  removeSwatchAction: (index) => set({ swatches: removeSwatch(get().swatches, index) }),
+  moveSwatchAction: (from, to) => set({ swatches: moveSwatch(get().swatches, from, to) }),
+  selectSwatch: (index) => {
+    const color = get().swatches[index];
+    if (color) set({ primary: { ...color } });
+  },
+  generateHarmony: (scheme) => {
+    const colors = harmony(get().primary, scheme);
+    set({ swatches: colors.reduce((list, color) => addSwatch(list, color), get().swatches) });
+  },
+  activeLayerSwatches: (count) => {
+    const { doc } = get();
+    const layer = activeLayer(doc);
+    if (!layer?.pixels || layer.kind !== 'raster') return [];
+    return extractPalette(layer.pixels, doc.width, doc.height, count ?? 8);
+  },
+
+  setViewport: (patch) => set({ viewport: { ...get().viewport, ...patch } }),
+  resetViewport: () => set({ viewport: { ...IDENTITY_VIEWPORT } }),
+});

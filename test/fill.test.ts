@@ -3,8 +3,9 @@
  * jsdom 環境; canvas は使用しない (純粋な配列操作のみ)
  */
 
-import { describe, it, expect } from 'vitest';
+import { beforeEach, describe, it, expect, vi } from 'vitest';
 import { floodFill, fillRegion } from '../src/tools/fill';
+import { useStore } from '../src/state/store';
 import type { RGBA } from '../src/types';
 
 // ---------------------------------------------------------------------------
@@ -118,6 +119,38 @@ describe('floodFill', () => {
     expect(getPixel(pixels, 2, 0, W)).toEqual({ r: 230, g: 0, b: 0, a: 255 });
   });
 
+  it('上下のスパンをたどり、斜め接触の領域へは広がらない', () => {
+    const width = 5;
+    const height = 4;
+    const pixels = transparentBuffer(width, height);
+    const mask = new Uint8ClampedArray([
+      1, 255,   0,  64, 255,
+      0,  64,   0, 255,   0,
+      0, 255, 128,   1,   0,
+      255, 0,   0,   0, 255,
+    ]);
+    const expected = [
+      1, 1, 0, 1, 1,
+      0, 1, 0, 1, 0,
+      0, 1, 1, 1, 0,
+      0, 0, 0, 0, 0,
+    ];
+
+    expect(floodFill(pixels, width, height, 0, 0, RED, 0, mask)).toBe(true);
+    for (const [index, filled] of expected.entries()) {
+      expect(getPixel(pixels, index % width, Math.floor(index / width), width))
+        .toEqual(filled ? RED : TRANSPARENT);
+    }
+  });
+
+  it('NaN tolerance では従来の距離除外判定を保つ', () => {
+    const pixels = new Uint8ClampedArray([0, 0, 0, 0, BLUE.r, BLUE.g, BLUE.b, BLUE.a]);
+
+    expect(floodFill(pixels, 2, 1, 0, 0, RED, NaN)).toBe(true);
+    expect(getPixel(pixels, 0, 0, 2)).toEqual(RED);
+    expect(getPixel(pixels, 1, 0, 2)).toEqual(RED);
+  });
+
   it('選択マスクが指定された場合、mask=0 の領域は塗りつぶさない', () => {
     const W = 4, H = 1;
     const pixels = transparentBuffer(W, H);
@@ -130,6 +163,61 @@ describe('floodFill', () => {
     expect(getPixel(pixels, 1, 0, W)).toEqual(TRANSPARENT); // 選択外 → 変わらない
     // (2,0) はシードと同じ透明色だが連続していないため到達しない (mask=255 でも (1) が壁)
     expect(getPixel(pixels, 2, 0, W)).toEqual(TRANSPARENT);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 非有限座標の回帰テスト (1x1 バッファで旧実装が即座に失敗するようにする)
+// ---------------------------------------------------------------------------
+
+const INVALID_COORDS: ReadonlyArray<readonly [string, number, number]> = [
+  ['NaN x', NaN, 0],
+  ['NaN y', 0, NaN],
+  ['Infinity x', Infinity, 0],
+  ['Infinity y', 0, Infinity],
+  ['-Infinity x', -Infinity, 0],
+  ['-Infinity y', 0, -Infinity],
+];
+
+describe('floodFill non-finite coordinates', () => {
+  it.each(INVALID_COORDS)('rejects %s on a 1x1 buffer without writing', (_label, sx, sy) => {
+    const before = new Uint8ClampedArray([10, 20, 30, 40]);
+    const pixels = before.slice();
+
+    expect(floodFill(pixels, 1, 1, sx, sy, RED, 0)).toBe(false);
+    expect(Array.from(pixels)).toEqual(Array.from(before));
+  });
+});
+
+describe('floodFillAt non-finite coordinates (public store)', () => {
+  beforeEach(() => {
+    useStore.getState().newDocument(1, 1, 'fill-coordinate');
+  });
+
+  it.each(INVALID_COORDS)('rejects %s without publishing or recording history', (_label, x, y) => {
+    const state = useStore.getState();
+    const pixels = state.doc.layers.find((layer) => layer.id === state.doc.activeLayerId)?.pixels;
+    if (!pixels) throw new Error('Test requires an active raster layer');
+    const pixelsBefore = pixels.slice();
+    const copy = vi.spyOn(pixels, 'slice');
+    const docBefore = state.doc;
+    const canUndoBefore = state.canUndo;
+
+    let emissions = 0;
+    const unsubscribe = useStore.subscribe(() => { emissions += 1; });
+    try {
+      useStore.getState().floodFillAt(x, y);
+      expect(copy).not.toHaveBeenCalled();
+    } finally {
+      copy.mockRestore();
+      unsubscribe();
+    }
+
+    const after = useStore.getState();
+    expect(emissions).toBe(0);
+    expect(after.doc).toBe(docBefore);
+    expect(pixels).toEqual(pixelsBefore);
+    expect(after.canUndo).toBe(canUndoBefore);
   });
 });
 

@@ -5,10 +5,6 @@
  * dependency-free so it can be the single source of truth for the data model.
  */
 
-import type { TextLayerData } from '../text/text-layer';
-import type { ShapeData } from '../vector/shape';
-import type { VectorLayerData } from '../vector/vector-layer';
-
 // ---------------------------------------------------------------------------
 // Color
 // ---------------------------------------------------------------------------
@@ -29,10 +25,152 @@ export interface HSV {
 }
 
 // ---------------------------------------------------------------------------
+// Geometry / text / brush port types (canonical; domain modules re-export)
+// ---------------------------------------------------------------------------
+
+export interface PathPoint {
+  x: number;
+  y: number;
+  outX?: number;
+  outY?: number;
+  inX?: number;
+  inY?: number;
+  /** Optional per-control-point pen pressure (0..1) for CSP-style pressure vector strokes. */
+  pressure?: number;
+  /** Optional per-control-point opacity multiplier (0..1). */
+  opacity?: number;
+}
+
+export interface VectorPath {
+  points: PathPoint[];
+  closed: boolean;
+}
+
+export type TextAlign = 'left' | 'center' | 'right' | 'justify';
+
+export type TextPathInput = VectorPath | PathPoint[];
+
+export interface TextLayerData {
+  text: string;
+  x: number;
+  y: number;
+  color: RGBA;
+  /** Typography metadata for editable text exchanged with PSD. */
+  fontFamily?: string;
+  fontSize?: number;
+  lineHeight?: number;
+  bold?: boolean;
+  italic?: boolean;
+  scale?: number;
+  letterSpacing?: number;
+  align?: TextAlign;
+  maxWidth?: number;
+  vertical?: boolean;
+  pathPoints?: TextPathInput;
+}
+
+export type ShapeKind = 'rect' | 'rounded-rect' | 'ellipse' | 'polygon' | 'star' | 'line';
+
+export interface ShapeStyle {
+  fill?: RGBA | null;
+  stroke?: { color: RGBA; width: number } | null;
+}
+
+export interface ShapeData {
+  shape: ShapeKind;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  cornerRadius?: number;
+  sides?: number;
+  innerRatio?: number;
+  style: ShapeStyle;
+}
+
+export type VectorLineCap = 'butt' | 'round' | 'square';
+export type VectorLineJoin = 'miter' | 'round' | 'bevel';
+export type VectorBrushTip = 'round' | 'flat' | 'calligraphy' | 'chalk' | 'ink';
+
+export interface VectorStroke {
+  lineCap?: VectorLineCap;
+  lineJoin?: VectorLineJoin;
+  brushTip?: VectorBrushTip;
+  color: RGBA;
+  width: number;
+  dash?: number[];
+  dashArray?: number[];
+  dashOffset?: number;
+}
+
+export interface VectorSubpath {
+  path: VectorPath;
+  fill?: RGBA | null;
+  stroke?: VectorStroke | null;
+}
+
+export interface VectorLayerData {
+  subpaths: VectorSubpath[];
+}
+
+export interface TipAlpha {
+  width: number;
+  height: number;
+  data: Float32Array;
+}
+
+export interface PressureCurve {
+  points: number[];
+}
+
+export interface ColorDynamicsConfig {
+  hueJitter: number;
+  satJitter: number;
+  valueJitter: number;
+  fgBgJitter: number;
+}
+
+export type DualBlendMode = 'multiply' | 'subtract' | 'min' | 'screen';
+
+export interface NativeGlyphBitmap {
+  /** 論理セル幅(呼び出し側が要求した targetWidth。スクラッチ解像度とは独立)。 */
+  width: number;
+  /** 論理セル高さ(呼び出し側が要求した targetHeight)。 */
+  height: number;
+  /**
+   * 論理セル座標 (0 <= x < width, 0 <= y < height) のカバレッジ(0..255)を返す。
+   * 通常サイズではスクラッチ=論理セルの等倍参照、上限超過時はスクラッチへの
+   * 最近傍サンプリングになる。
+   */
+  sampleAlpha(x: number, y: number): number;
+}
+
+/** The common fields of a binary download, including native Blob objects. */
+export interface BlobPayload {
+  readonly type: string;
+  readonly size: number;
+  arrayBuffer(): Promise<ArrayBuffer>;
+}
+
+export interface PickedFile {
+  buffer: ArrayBuffer;
+  name: string;
+}
+
+/** DOM-free RGBA frame returned by headless compositors. */
+export interface PixelFrame {
+  readonly data: Uint8ClampedArray<ArrayBuffer>;
+  readonly width: number;
+  readonly height: number;
+  readonly colorSpace: 'srgb' | 'display-p3';
+}
+
+// ---------------------------------------------------------------------------
 // Blend modes (names align with PSD / CLIP conventions)
 // ---------------------------------------------------------------------------
 
-export type BlendMode =
+/** Blend modes supported by the current CPU compositor and exposed by the UI. */
+export type ActiveBlendMode =
   | 'normal'
   | 'multiply'
   | 'screen'
@@ -48,11 +186,45 @@ export type BlendMode =
   | 'add'
   | 'subtract';
 
+/**
+ * Full blueprint blend-mode vocabulary (28 per-layer modes plus the group-only
+ * pass-through). Only ActiveBlendMode entries are rendered until Phase 2.
+ */
+export type BlendMode =
+  | ActiveBlendMode
+  | 'linear-burn'
+  | 'darker-color'
+  | 'glow-dodge'
+  | 'add-glow'
+  | 'lighter-color'
+  | 'vivid-light'
+  | 'linear-light'
+  | 'pin-light'
+  | 'hard-mix'
+  | 'divide'
+  | 'hue'
+  | 'saturation'
+  | 'color'
+  | 'luminosity'
+  | 'pass-through';
+
 export const BLEND_MODES: BlendMode[] = [
-  'normal', 'multiply', 'screen', 'overlay', 'darken', 'lighten',
-  'color-dodge', 'color-burn', 'hard-light', 'soft-light',
-  'difference', 'exclusion', 'add', 'subtract',
+  'normal', 'darken', 'multiply', 'color-burn', 'linear-burn', 'darker-color',
+  'lighten', 'screen', 'color-dodge', 'glow-dodge', 'add', 'add-glow', 'lighter-color',
+  'overlay', 'soft-light', 'hard-light', 'vivid-light', 'linear-light', 'pin-light', 'hard-mix',
+  'difference', 'exclusion', 'subtract', 'divide',
+  'hue', 'saturation', 'color', 'luminosity',
+  'pass-through',
 ];
+
+export type LayerRole =
+  | 'standard'
+  | 'panel-folder'
+  | 'balloon'
+  | 'screentone'
+  | 'scene3d'
+  | 'cel-folder'
+  | 'camera-folder';
 
 // ---------------------------------------------------------------------------
 // Layers & Document
@@ -68,9 +240,27 @@ export type LayerKind = 'raster' | 'group' | 'adjustment';
  * opts stores filter-specific numeric controls such as brightness/contrast,
  * hue/saturation, or levels input/output/gamma values.
  */
+export interface GradientMapStop {
+  pos: number;
+  r: number;
+  g: number;
+  b: number;
+}
+
 export interface AdjustmentSpec {
-  type: 'brightness-contrast' | 'invert' | 'grayscale' | 'hue-saturation' | 'levels';
+  type:
+    | 'brightness-contrast'
+    | 'invert'
+    | 'grayscale'
+    | 'hue-saturation'
+    | 'levels'
+    | 'tone-curve'
+    | 'gradient-map';
   opts?: Record<string, number>;
+  /** Control points [in 0..255, out 0..255] for 'tone-curve'. */
+  curvePoints?: Array<[number, number]>;
+  /** Color stops for 'gradient-map'. */
+  gradientStops?: GradientMapStop[];
 }
 
 /**
@@ -101,6 +291,18 @@ export interface Layer {
   adjustment?: AdjustmentSpec;
   /** 8-bit visibility mask, length = width*height (0 = hide, 255 = show). */
   mask?: Uint8ClampedArray;
+  /** Optional EX semantic role (maintains backward compatibility with 3 LayerKind values). */
+  role?: LayerRole;
+  /** Reference layer flag for cross-layer smart fill (CLIP STUDIO PAINT 参照レイヤー). */
+  isReference?: boolean;
+  /** Non-destructive expression color mode (カラー / グレー / モノクロ). */
+  expressionColor?: 'color' | 'gray' | 'monochrome';
+  /** Non-destructive border effect (境界効果・フチ取り). */
+  borderEffect?: {
+    enabled: boolean;
+    width: number;
+    color: RGBA;
+  };
   /** child layer ids, for kind==='group' */
   children?: LayerId[];
 }
@@ -110,6 +312,32 @@ export interface Selection {
   mask: Uint8ClampedArray;
   width: number;
   height: number;
+}
+
+export type MarqueeStyle = 'normal' | 'fixed-ratio' | 'fixed-size';
+
+export interface SelectionToolOptions {
+  mode: 'replace' | 'add' | 'subtract' | 'intersect';
+  feather: number;
+  antiAlias: boolean;
+  marqueeStyle: MarqueeStyle;
+  fixedWidth: number;
+  fixedHeight: number;
+  ratioWidth: number;
+  ratioHeight: number;
+  wandTolerance: number;
+  wandContiguous: boolean;
+  wandSampleAllLayers: boolean;
+  quickSize: number;
+  magneticWidth: number;
+  magneticContrast: number;
+  magneticInterval: number;
+  wandSampleSize: 1 | 3 | 5;
+}
+
+export interface SavedSelection extends Selection {
+  id: string;
+  name: string;
 }
 
 export interface PaintDocument {
@@ -123,6 +351,31 @@ export interface PaintDocument {
   layers: Layer[];
   activeLayerId: LayerId | null;
   selection: Selection | null;
+  savedSelections?: SavedSelection[];
+}
+
+export interface PaintBook {
+  version: 2;
+  id: string;
+  name: string;
+  pages: PaintDocument[];
+  activePageId: string;
+}
+
+// ---------------------------------------------------------------------------
+// Animation timeline
+// ---------------------------------------------------------------------------
+
+export interface Frame {
+  id: string;
+  layers: Layer[];
+  durationMs: number;
+}
+
+export interface Timeline {
+  frames: Frame[];
+  currentIndex: number;
+  fps: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -147,6 +400,68 @@ export interface BrushSettings {
   pressureSize: boolean;
   /** map pen pressure to opacity */
   pressureOpacity: boolean;
+  /**
+   * .sut 配布ブラシ由来の任意形状 tip(US-3804)。truthy のとき数式 dab の代わりに
+   * この tip 形状をスタンプする。undefined/null なら従来通り。
+   */
+  tip?: TipAlpha | null;
+  /** 筆圧→サイズ倍率カーブ(.sut)。なければ素通り。 */
+  pressureSizeCurve?: PressureCurve | null;
+  /** 筆圧→flow 倍率カーブ(.sut)。なければ素通り。 */
+  pressureFlowCurve?: PressureCurve | null;
+  /** tip の基準回転(ラジアン)。 */
+  tipAngle?: number;
+  /** tip をストローク進行方向へ追従回転させる。 */
+  tipFollowStroke?: boolean;
+  /** tip 回転の角度ジッタ(ラジアン振幅)。 */
+  tipAngleJitter?: number;
+  /** tip 散布半径(px)。 */
+  tipScatter?: number;
+  /** 1打点あたりの散布スタンプ数。 */
+  tipScatterDensity?: number;
+  /**
+   * カラーダイナミクス(US-4401/4404)。設定があるときのみ 1 打点ごとに前景色を
+   * HSV 空間で決定論ジッタ + 前景/背景ブレンドする。undefined なら従来どおり
+   * 単色コミット(バイト同一)。
+   */
+  colorDynamics?: ColorDynamicsConfig | null;
+  /** Pick up pigment from the raster layer while making a stroke. */
+  waterColor?: true;
+  /**
+   * デュアルブラシ(US-4402/4404)。tip ブラシのαバッファを二次テクスチャで変調する。
+   * undefined なら無変調(従来どおり)。secondary は行優先 0..1 の Float32Array。
+   */
+  dualBrush?: {
+    secondary: Float32Array;
+    secondaryWidth: number;
+    secondaryHeight: number;
+    mode: DualBlendMode;
+    strength: number;
+  } | null;
+  /**
+   * エアブラシ滞留ビルドアップ(US-4403/4404)。flow>0 のとき同一打点が重なるほど
+   * 指定 ceiling へ向けて指数飽和で濃くなる。undefined なら従来どおり max 合成。
+   */
+  airbrushFlow?: number;
+  /** エアブラシ蓄積の上限α(0..1)。airbrushFlow>0 のときのみ使用。 */
+  airbrushCeiling?: number;
+  /**
+   * ストローク補正の強さ(0..100)。0/未指定は補正なしで従来経路とバイト同一。
+   * 値が大きいほど軌跡が滑らかになり、追従に遅延が生じる。
+   */
+  stabilizer?: number;
+  /** Round stroke corners with quadratic Bézier curves at commit (0–100). */
+  postCorrection?: number;
+  /**
+   * ストロークの入り/抜きテーパー長(document px)。.sut 由来のステージング。
+   * undefined なら従来どおりテーパー無し。各長さは 0 で「その側は無効」。
+   */
+  taper?: {
+    /** 入りテーパー長(document px) */
+    inLength: number;
+    /** 抜きテーパー長(document px) */
+    outLength: number;
+  };
 }
 
 export const DEFAULT_BRUSH: BrushSettings = {
@@ -160,6 +475,13 @@ export const DEFAULT_BRUSH: BrushSettings = {
   pressureOpacity: true,
 };
 
+/**
+ * Pointer device type.  The literal suggestions mirror the usual native
+ * `PointerEvent.pointerType` values while remaining compatible with any
+ * future/native string produced by the platform.
+ */
+export type PointerType = 'mouse' | 'pen' | 'touch' | (string & {});
+
 /** A single sampled pointer event along a stroke. */
 export interface PointerSample {
   /** document-space coordinates (px) */
@@ -170,6 +492,14 @@ export interface PointerSample {
   /** radians, optional pen tilt */
   tiltX?: number;
   tiltY?: number;
+  /** radians, pen altitude angle (0 = horizontal, PI/2 = perpendicular) */
+  altitude?: number;
+  /** radians, pen azimuth angle */
+  azimuth?: number;
+  /** degrees, pen twist */
+  twist?: number;
+  /** pointer device type; native `PointerEvent.pointerType` is compatible */
+  pointerType?: PointerType;
   /** ms timestamp (monotonic) */
   t: number;
 }
@@ -191,6 +521,7 @@ export type ToolId =
   | 'select-rect'
   | 'select-ellipse'
   | 'select-lasso'
+  | 'select-polygon' | 'select-magnetic' | 'quick-select' | 'select-row' | 'select-col'
   | 'magic-wand'
   | 'move'
   | 'transform'

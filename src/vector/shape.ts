@@ -1,24 +1,12 @@
 import type { RGBA } from '../types';
 import { rasterizeFill, rasterizeStroke, type PathPoint, type VectorPath } from './path';
+import { fitsShapeVertexBudget, regularSides } from '../core/shape-budget';
 
-export type ShapeKind = 'rect' | 'rounded-rect' | 'ellipse' | 'polygon' | 'star' | 'line';
+import type { ShapeData, ShapeKind, ShapeStyle } from '../types';
 
-export interface ShapeStyle {
-  fill?: RGBA | null;
-  stroke?: { color: RGBA; width: number } | null;
-}
+export { Vmax, Smax, shapeVertexCount, fitsShapeVertexBudget } from '../core/shape-budget';
 
-export interface ShapeData {
-  shape: ShapeKind;
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  cornerRadius?: number;
-  sides?: number;
-  innerRatio?: number;
-  style: ShapeStyle;
-}
+export type { ShapeData, ShapeKind, ShapeStyle } from '../types';
 
 const DEFAULT_SHAPE_DATA: ShapeData = {
   shape: 'rect',
@@ -161,10 +149,6 @@ function roundedRectMask(data: ShapeData, w: number, h: number): Uint8ClampedArr
   return mask;
 }
 
-function regularSides(data: ShapeData, fallback: number): number {
-  return Math.max(3, Math.floor(data.sides ?? fallback));
-}
-
 function regularPath(data: ShapeData, sides: number): VectorPath {
   const cx = data.x + data.width / 2;
   const cy = data.y + data.height / 2;
@@ -272,9 +256,9 @@ function shapePath(data: ShapeData): VectorPath {
     case 'ellipse':
       return ellipsePath(data);
     case 'polygon':
-      return regularPath(data, regularSides(data, 3));
+      return regularPath(data, regularSides(data));
     case 'star':
-      return starPath(data, regularSides(data, 5));
+      return starPath(data, regularSides(data));
     case 'line':
       return {
         closed: false,
@@ -296,9 +280,9 @@ function shapeCoverage(data: ShapeData, w: number, h: number): Uint8ClampedArray
     case 'ellipse':
       return ellipseMask(data, w, h);
     case 'polygon':
-      return rasterizeFill(regularPath(data, regularSides(data, 3)), w, h);
+      return rasterizeFill(regularPath(data, regularSides(data)), w, h);
     case 'star':
-      return rasterizeFill(starPath(data, regularSides(data, 5)), w, h);
+      return rasterizeFill(starPath(data, regularSides(data)), w, h);
     case 'line':
       return new Uint8ClampedArray(w * h);
     case 'rect':
@@ -364,6 +348,9 @@ export function rasterizeShape(
 ): Uint8ClampedArray {
   const canvasWidth = Math.max(0, Math.floor(w));
   const canvasHeight = Math.max(0, Math.floor(h));
+  if (canvasWidth > 0 && canvasHeight > 0 && !fitsShapeVertexBudget(data, canvasHeight)) {
+    throw new Error('Too many shape vertices for the page or invalid shape sides');
+  }
   const pixels = emptyPixels(canvasWidth, canvasHeight);
 
   if (canvasWidth <= 0 || canvasHeight <= 0 || data.width <= 0 || data.height <= 0) {

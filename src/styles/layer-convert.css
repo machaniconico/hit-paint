@@ -1,0 +1,93 @@
+/* レイヤー変換ダイアログ(Dark Graphite)。LayerConvertDialog と一緒に遅延読込する。 */
+.lc-backdrop {
+  position: fixed; inset: 0; z-index: 1000;
+  display: flex; align-items: center; justify-content: center; padding: 16px;
+  background-color: color-mix(in srgb, var(--studio-bg) 78%, transparent);
+}
+
+.lc-dialog {
+  display: flex; flex-direction: column; width: min(760px, 100%); max-height: 100%; overflow: hidden;
+  background-color: var(--studio-surface); color: var(--studio-text);
+  border: 1px solid var(--studio-control-border); border-radius: 6px; font-size: 12px;
+  animation: lc-enter 160ms ease-out;
+}
+.lc-dialog:focus-visible { outline: 2px solid var(--studio-accent); outline-offset: -2px; }
+.lc-dialog h2, .lc-dialog p, .lc-dialog figure { margin: 0; }
+
+@keyframes lc-enter {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+
+.lc-header {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px;
+  border-bottom: 1px solid var(--studio-border);
+}
+.lc-header h2 { font-size: 14px; }
+
+.lc-body {
+  display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 16px;
+  padding: 12px; min-height: 0; overflow-y: auto;
+}
+.lc-preview { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.lc-matte {
+  display: flex; align-items: center; justify-content: center; height: 360px; padding: 8px;
+  background-color: var(--studio-bg); border: 1px solid var(--studio-border); border-radius: 4px;
+}
+.lc-matte canvas { max-width: 100%; max-height: 100%; }
+.lc-counts, .lc-note { font-size: 11px; color: var(--studio-muted); }
+.lc-status { min-height: 1.5em; color: var(--studio-warn); }
+
+.lc-controls { display: flex; flex-direction: column; gap: 10px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.lc-presets, .lc-modes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.lc-slider { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; }
+.lc-slider input { grid-column: 1 / -1; width: 100%; min-width: 0; min-height: 24px; }
+.lc-slider output { color: var(--studio-accent); font-weight: 600; }
+.lc-check { display: flex; align-items: center; gap: 6px; min-height: 28px; cursor: pointer; }
+
+.lc-presets button, .lc-modes button, .lc-footer button, .lc-close {
+  min-height: 28px; padding: 4px 10px; cursor: pointer; font: inherit;
+  background-color: var(--studio-panel-2); color: var(--studio-text);
+  border: 1px solid var(--studio-border); border-radius: 4px;
+}
+.lc-presets button:hover, .lc-modes button:hover, .lc-footer button:hover, .lc-close:hover {
+  border-color: var(--studio-accent);
+}
+.lc-presets button[aria-pressed="true"], .lc-modes button[aria-pressed="true"] {
+  background-color: var(--studio-active-bg); border-color: var(--studio-accent);
+}
+.lc-close { display: grid; flex: none; place-items: center; min-width: 28px; padding: 4px; }
+.lc-presets button:focus-visible, .lc-modes button:focus-visible,
+.lc-footer button:focus-visible, .lc-close:focus-visible {
+  outline: 2px solid var(--studio-accent); outline-offset: 1px;
+}
+
+.lc-failure { padding: 0 12px 8px; color: var(--studio-danger); }
+.lc-footer {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px;
+  padding: 8px 12px; border-top: 1px solid var(--studio-border);
+}
+.lc-footer p { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; font-size: 11px; color: var(--studio-muted); }
+.lc-footer button { min-width: 96px; }
+.lc-footer button.lc-primary {
+  background-color: var(--studio-accent-strong); border-color: var(--studio-accent); color: var(--studio-on-accent);
+}
+.lc-footer button:disabled, .lc-controls:disabled { opacity: 0.45; cursor: default; }
+
+@media (max-width: 760px) {
+  .lc-backdrop { padding: 8px; }
+  .lc-body { display: flex; flex-direction: column; }
+  .lc-preview, .lc-controls { flex: none; }
+  .lc-matte { height: 220px; }
+}
+
+@media (pointer: coarse) {
+  .lc-presets button, .lc-modes button, .lc-footer button, .lc-close, .lc-check, .lc-slider input {
+    min-height: 44px;
+  }
+  .lc-close { min-width: 44px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lc-dialog { animation: none; }
+}

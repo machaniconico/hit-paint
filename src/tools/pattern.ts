@@ -1,3 +1,5 @@
+import { clamp01 } from '../core/pixel-utils';
+
 interface TileFillOptions {
   offsetX?: number;
   offsetY?: number;
@@ -15,12 +17,6 @@ function wholePx(v: number): number {
 function wrap(v: number, size: number): number {
   const r = v % size;
   return r < 0 ? r + size : r;
-}
-
-function clamp01(v: number): number {
-  if (v <= 0) return 0;
-  if (v >= 1) return 1;
-  return v;
 }
 
 function sourceOver(

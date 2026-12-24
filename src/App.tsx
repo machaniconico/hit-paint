@@ -1,273 +1,280 @@
-import { useEffect, useRef, useState } from 'react';
-import { useStore, type LayerEffectKind, type LiquifyMode } from './state/store';
-import { Canvas } from './ui/Canvas';
-import { rgbaToHex, hexToRgba } from './color/color';
-import type { AdjustmentSpec, BlendMode, ToolId } from './types';
-import type { AlignMode } from './core/layer-bounds';
-import type { SymmetryConfig } from './engine/symmetry';
-import type { HarmonyScheme } from './color/palette';
-import { BLEND_MODES } from './types';
-import { importPSD, exportPSD } from './io/psd';
-import { importCLIP, exportCLIP } from './io/clip';
-import { exportPNG, importImageFile } from './io/png';
-import { pickFile, downloadBlob } from './io/files';
-import type { ShapeKind } from './vector/shape';
+import './styles/app.css';
+import './styles/toast-pagebar.css';
+import './styles/forms.css';
+import './styles/layers.css';
+import './styles/responsive.css';
+import './styles/stage-tools.css';
+import './styles/splitter.css';
+import './styles/floating-palettes.css';
+import { lazy, useEffect, useMemo, useRef, useState } from 'react';
+import { gestureMode, marqueeDrag, movesBoundary, useDragSpace } from './ui/selection-gesture-helpers';
+import { useStore } from './state/store';
+import type { SelectionCombineMode } from './tools/selection';
+import { ExStudioToggle, PanelSplitter, resetLoadedPanelWidths, StudioShell, useExDockOpen, useHandedLayout } from './ui/StudioShell';
+import { useMediaQuery, useUiState } from './ui/use-ui-state';
+import { LazyPart } from './ui/LazyPart';
+import { useFloatingPalettes } from './ui/floating-palettes';
+import { screenToDoc } from './ui/screen-to-doc';
+import { toHex } from './color/swatches';
+import { addBesideActive, undoRedoWithOrder } from './ui/layer-groups';
 
-function guessMime(name: string): string {
-  if (name.endsWith('.png')) return 'image/png';
-  if (name.endsWith('.jpg') || name.endsWith('.jpeg')) return 'image/jpeg';
-  if (name.endsWith('.webp')) return 'image/webp';
-  if (name.endsWith('.gif')) return 'image/gif';
-  return 'application/octet-stream';
-}
+export { normalizeDeg } from './ui/brush-angle';
 
-const TOOLS: { id: ToolId; label: string; key: string }[] = [
-  { id: 'brush', label: 'ブラシ', key: 'B' },
-  { id: 'eraser', label: '消しゴム', key: 'E' },
-  { id: 'fill', label: '塗りつぶし', key: 'G' },
-  { id: 'gradient', label: 'グラデーション', key: 'Shift+G' },
-  { id: 'pen', label: 'ペン', key: 'P' },
-  { id: 'text', label: 'テキスト', key: 'T' },
-  { id: 'shape', label: 'シェイプ', key: 'U' },
-  { id: 'eyedropper', label: 'スポイト', key: 'I' },
-  { id: 'liquify', label: '液状化', key: 'L' },
-  { id: 'select-rect', label: '矩形選択', key: 'M' },
-  { id: 'select-ellipse', label: '楕円選択', key: 'Shift+M' },
-  { id: 'move', label: '移動', key: 'V' },
-  { id: 'magic-wand', label: '自動選択', key: 'W' },
-  { id: 'transform', label: '変形', key: 'R' },
-  { id: 'pan', label: '手のひら', key: 'H' },
-];
+const Canvas = lazy(() => import('./ui/Canvas').then((m) => ({ default: m.Canvas })));
+const PageBar = lazy(() => import('./ui/PageBar').then((m) => ({ default: m.PageBar })));
+const ToolPropertyPanel = lazy(() => import('./ui/palettes/ToolPropertyPanel'));
+const Toolbar = lazy(() => import('./ui/Toolbar').then((m) => ({ default: m.Toolbar })));
+const StatusBar = lazy(() => import('./ui/StatusBar').then((m) => ({ default: m.StatusBar })));
+const FileMenus = lazy(() => import('./ui/FileMenus').then((m) => ({ default: m.FileMenus })));
+const InspectorSections = lazy(() =>
+  import('./ui/palettes/InspectorSections').then((m) => ({ default: m.InspectorSections })),
+);
 
-type EffectBrushKind = 'blur' | 'sharpen' | 'dodge' | 'burn';
+const CanvasTextPopover = lazy(() =>
+  import('./ui/CanvasTextPopover').then((m) => ({ default: m.CanvasTextPopover })),
+);
+
 type ToolDrag = {
   tool: 'gradient' | 'select-ellipse';
+  /** ドラッグを始めたポインタ。別のポインタ(手のひら等)の move / up / cancel は無視する。 */
+  pointerId: number;
+  pageSession: number;
+  /** 開始時のアクティブレイヤー。解放までに切り替わったらグラデーションを適用しない。 */
+  layer: string | null;
   startX: number;
   startY: number;
+  lastX: number;
+  lastY: number;
+  mode: SelectionCombineMode;
+  marquee?: ReturnType<typeof marqueeDrag>;
+  /** 開始時にボタンが押されていたか。押されていたのにボタン無しの move が来たら、解放を取り逃した残留ドラッグとして破棄する。 */
+  hadButtons: boolean;
+  stage: HTMLElement;
+  guide: import('./ui/canvas-overlays').StageDragGuide | null;
 };
 
-const EFFECT_BRUSH_KINDS: { kind: EffectBrushKind; label: string }[] = [
-  { kind: 'blur', label: 'ぼかし' },
-  { kind: 'sharpen', label: 'シャープ' },
-  { kind: 'dodge', label: '覆い焼き' },
-  { kind: 'burn', label: '焼き込み' },
-];
-
-const LIQUIFY_MODES: { mode: LiquifyMode; label: string }[] = [
-  { mode: 'push', label: '押す' },
-  { mode: 'bloat', label: '膨張' },
-  { mode: 'pinch', label: '収縮' },
-];
-
-const ADJUSTMENT_TYPES: { type: AdjustmentSpec['type']; label: string; opts?: Record<string, number> }[] = [
-  { type: 'brightness-contrast', label: '明るさ・コントラスト', opts: { brightness: 10, contrast: 10 } },
-  { type: 'invert', label: '階調反転' },
-  { type: 'grayscale', label: 'グレースケール' },
-  { type: 'hue-saturation', label: '色相・彩度', opts: { hue: 0, saturation: 20 } },
-  { type: 'levels', label: 'レベル', opts: { inBlack: 16, inWhite: 239, gamma: 1, outBlack: 0, outWhite: 255 } },
-];
-
-const ALIGN_BUTTONS: { mode: AlignMode; label: string }[] = [
-  { mode: 'left', label: '左' },
-  { mode: 'hcenter', label: '中央' },
-  { mode: 'right', label: '右' },
-  { mode: 'top', label: '上' },
-  { mode: 'vcenter', label: '中' },
-  { mode: 'bottom', label: '下' },
-];
-
-const LAYER_EFFECT_BUTTONS: { kind: LayerEffectKind; label: string }[] = [
-  { kind: 'drop-shadow', label: 'ドロップシャドウ' },
-  { kind: 'stroke', label: '縁取り' },
-  { kind: 'glow', label: '光彩' },
-  { kind: 'inner-shadow', label: 'インナーシャドウ' },
-  { kind: 'bevel-emboss', label: 'ベベル・エンボス' },
-];
-
-const SHAPE_KIND_OPTIONS: { kind: ShapeKind; label: string }[] = [
-  { kind: 'rect', label: '矩形' },
-  { kind: 'rounded-rect', label: '角丸矩形' },
-  { kind: 'ellipse', label: '楕円' },
-  { kind: 'polygon', label: '多角形' },
-  { kind: 'star', label: '星形' },
-  { kind: 'line', label: '線' },
-];
-
-const SYMMETRY_MODES: { mode: SymmetryConfig['mode']; label: string }[] = [
-  { mode: 'none', label: 'なし' },
-  { mode: 'horizontal', label: '水平' },
-  { mode: 'vertical', label: '垂直' },
-  { mode: 'both', label: '両方' },
-  { mode: 'radial', label: '放射' },
-];
-
-const HARMONY_SCHEMES: { scheme: HarmonyScheme; label: string }[] = [
-  { scheme: 'complementary', label: '補色' },
-  { scheme: 'analogous', label: '類似' },
-  { scheme: 'triadic', label: '三色' },
-  { scheme: 'tetradic', label: '四色' },
-];
-
-function screenToDoc(
-  sx: number,
-  sy: number,
-  vp: { panX: number; panY: number; zoom: number; rotation: number },
-) {
-  const x = sx - vp.panX;
-  const y = sy - vp.panY;
-  const cos = Math.cos(-vp.rotation);
-  const sin = Math.sin(-vp.rotation);
-  const rx = x * cos - y * sin;
-  const ry = x * sin + y * cos;
-  return { x: rx / vp.zoom, y: ry / vp.zoom };
-}
+/** text ツールの入力中。left / top はステージ上の px、x / y は pointerdown 時のドキュメント座標。 */
+type TextDraft = { left: number; top: number; x: number; y: number };
 
 export function App() {
-  const s = useStore();
-  const [penStrokeWidth, setPenStrokeWidth] = useState(2);
-  const [blurRadius, setBlurRadius] = useState(4);
-  const [gammaValue, setGammaValue] = useState(1.5);
-  const [motionBlurAngle, setMotionBlurAngle] = useState(0);
-  const [motionBlurDistance, setMotionBlurDistance] = useState(8);
-  const [zoomBlurStrength, setZoomBlurStrength] = useState(0.35);
-  const [mosaicBlockSize, setMosaicBlockSize] = useState(4);
-  const [quantizeMaxColors, setQuantizeMaxColors] = useState(16);
-  const [canvasW, setCanvasW] = useState(s.doc.width);
-  const [canvasH, setCanvasH] = useState(s.doc.height);
-  const [resizeFromCenter, setResizeFromCenter] = useState(false);
-  const [effectBrushKind, setEffectBrushKind] = useState<EffectBrushKind>('blur');
-  const toolDrag = useRef<ToolDrag | null>(null);
-  const activeLayer = s.doc.layers.find((l) => l.id === s.doc.activeLayerId);
-  const activeTextData = activeLayer?.textData;
-  const activeShapeData = activeLayer?.shapeData;
-  const activeShapeFill = activeShapeData?.style.fill ?? null;
-  const activeShapeStroke = activeShapeData?.style.stroke ?? null;
-  const shapeCornerRadiusMax = activeShapeData
-    ? Math.max(activeShapeData.cornerRadius ?? 0, Math.floor(Math.min(
-      Math.abs(activeShapeData.width),
-      Math.abs(activeShapeData.height),
-    ) / 2))
-    : 0;
-  const canFilterActive = Boolean(activeLayer?.pixels && activeLayer.kind === 'raster' && !activeLayer.locked);
-  const canMaskActive = Boolean(activeLayer?.pixels && activeLayer.kind === 'raster');
-  const canTransformActive = Boolean(activeLayer?.pixels && activeLayer.kind === 'raster' && !activeLayer.locked);
-  const canCommitPenFill = Boolean(s.penPath && s.penPath.closed && s.penPath.points.length >= 3);
-  const canCommitPenStroke = Boolean(s.penPath && s.penPath.points.length >= 2);
+  return <StudioShell><Workspace /></StudioShell>;
+}
 
-  const updateShapeNumber = (patchKey: 'cornerRadius' | 'sides' | 'innerRatio', value: number): void => {
-    if (!Number.isFinite(value)) return;
-    if (patchKey === 'cornerRadius') {
-      s.updateActiveShapeLayer({ cornerRadius: Math.max(0, Math.trunc(value)) });
-    } else if (patchKey === 'sides') {
-      s.updateActiveShapeLayer({ sides: Math.max(3, Math.trunc(value)) });
-    } else {
-      s.updateActiveShapeLayer({ innerRatio: Math.max(0, Math.min(1, value)) });
-    }
-  };
-
-  const updateShapeStrokeWidth = (value: number): void => {
-    if (!Number.isFinite(value) || !activeShapeStroke) return;
-    s.updateActiveShapeLayer({
-      style: {
-        stroke: {
-          color: activeShapeStroke.color,
-          width: Math.max(1, Math.trunc(value)),
-        },
-      },
-    });
-  };
-
+function Workspace() {
+  // Canvas subscribes to live brush changes independently of the tool panels.
+  const s = useUiState();
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const exDockOpen = useExDockOpen();
+  const { palettes, floatingCount, redockAll, dockOrder } = useFloatingPalettes();
+  const { leftHanded, toggleHanded } = useHandedLayout();
+  const narrow = useMediaQuery('(max-width: 1100px)');
+  const medium = useMediaQuery('(max-width: 1360px)');
+  const leftOverlay = narrow || (medium && exDockOpen);
+  const [leftColumnOpen, setLeftColumnOpen] = useState(true);
+  const [leftDrawerOpen, setLeftDrawerOpen] = useState(false);
+  const toolPropsOpen = leftOverlay ? leftDrawerOpen : leftColumnOpen;
+  const toolPropsToggle = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    setCanvasW(s.doc.width);
-    setCanvasH(s.doc.height);
-  }, [s.doc.width, s.doc.height]);
+    if (!leftOverlay) setLeftDrawerOpen(false);
+  }, [leftOverlay]);
+  const toggleToolProps = () => {
+    if (leftOverlay) setLeftDrawerOpen((open) => !open);
+    else setLeftColumnOpen((open) => !open);
+  };
+  // この幅で EX ドックを開くとインスペクタの列は無い(responsive.css)ので、メニューからも切り替えない。
+  const inspectorReplaced = useMediaQuery('(min-width: 761px) and (max-width: 1100px)') && exDockOpen;
+  const toolDrag = useRef<ToolDrag | null>(null);
+  // ドラッグ中だけ window に張る pointerup / pointercancel の解除関数。
+  const dragWindowCleanup = useRef<(() => void) | null>(null);
+  useEffect(() => () => dragWindowCleanup.current?.(), []);
+  const overlayMod = useRef<typeof import('./ui/canvas-overlays') | null>(null);
+  const [textDraft, setTextDraft] = useState<TextDraft | null>(null);
+  // ツール変更・ページ切替では入力中の文字を確定せずに破棄する。
+  useEffect(() => setTextDraft(null), [s.tool, s.pageSession]);
+  // 二重確定を防ぐため、最新の入力状態を ref でも持つ。
+  const textDraftRef = useRef<TextDraft | null>(null);
+  textDraftRef.current = textDraft;
+  const activeLayer = s.doc.layers.find((l) => l.id === s.doc.activeLayerId);
 
-  const openFile = async () => {
-    try {
-      const picked = await pickFile('.psd,.clip,.png,.jpg,.jpeg,.webp,.gif,image/*');
-      if (!picked) return;
-      const lower = picked.name.toLowerCase();
-      const result = lower.endsWith('.psd')
-        ? await importPSD(picked.buffer)
-        : lower.endsWith('.clip')
-          ? await importCLIP(picked.buffer)
-          : await importImageFile(picked.buffer, guessMime(lower), picked.name.replace(/\.[^.]+$/, ''));
-      s.loadDocument(result.doc);
-      if (result.warnings.length) {
-        // eslint-disable-next-line no-alert
-        alert('読み込み時の注意:\n' + result.warnings.join('\n'));
-      }
-    } catch (err) {
-      // eslint-disable-next-line no-alert
-      alert('読み込みに失敗しました: ' + (err instanceof Error ? err.message : String(err)));
-    }
-  };
-
-  const savePSD = () => {
-    const buf = exportPSD(useStore.getState().doc);
-    downloadBlob(new Blob([buf], { type: 'image/vnd.adobe.photoshop' }), `${s.doc.name}.psd`);
-  };
-  const saveCLIP = async () => {
-    const buf = await exportCLIP(useStore.getState().doc);
-    downloadBlob(new Blob([buf], { type: 'application/octet-stream' }), `${s.doc.name}.clip`);
-  };
-  const exportPng = async () => {
-    const blob = await exportPNG(useStore.getState().doc);
-    downloadBlob(blob, `${s.doc.name}.png`);
-  };
+  // active layer ref: layer selection/content, doc id/size and rev: in-place edits + undo/redo.
+  const layerSwatches = useMemo(
+    () => s.activeLayerSwatches(),
+    [activeLayer, s.doc.id, s.doc.width, s.doc.height, s.rev, s.activeLayerSwatches],
+  );
 
   const stagePoint = (e: React.PointerEvent<HTMLElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     return screenToDoc(e.clientX - rect.left, e.clientY - rect.top, s.viewport);
   };
 
-  const centerPoint = () => ({
-    x: Math.floor(s.doc.width / 2),
-    y: Math.floor(s.doc.height / 2),
-  });
+  // ガイドは React の外で属性を直接更新し、ドラッグ中に App をコミットさせない。
+  const space = useDragSpace(() => !!toolDrag.current?.marquee);
+  const syncDragGuide = (drag: ToolDrag) => {
+    const mod = overlayMod.current;
+    if (!mod) {
+      void import('./ui/canvas-overlays').then((m) => {
+        overlayMod.current = m;
+        if (toolDrag.current === drag) syncDragGuide(drag);
+      }).catch(() => {});
+      return;
+    }
+    drag.guide ??= mod.createStageDragGuide(drag.stage, drag.tool === 'gradient' ? 'gradient' : 'ellipse');
+    drag.guide.update({ x: drag.startX, y: drag.startY }, { x: drag.lastX, y: drag.lastY }, useStore.getState().viewport);
+  };
+  const endToolDrag = () => {
+    const drag = toolDrag.current;
+    toolDrag.current = null;
+    dragWindowCleanup.current?.();
+    dragWindowCleanup.current = null;
+    drag?.guide?.remove();
+    // 捕捉していなければ NotFoundError になるだけなので無視する。
+    if (drag) try { drag.stage.releasePointerCapture(drag.pointerId); } catch { /* ignore */ }
+    return drag;
+  };
+  /** ドラッグの終了。ステージの捕捉フェーズと window の両方から呼ばれ、先に来た方だけが処理する。 */
+  const finishToolDrag = (e: PointerEvent | React.PointerEvent<HTMLElement>, cancel: boolean) => {
+    if (toolDrag.current?.pointerId !== e.pointerId) return;
+    const drag = endToolDrag();
+    if (!drag) return;
+    // スプリッター上での解放は別操作の終わりなので、取り消しと同じく適用しない。
+    // 捕捉成功中は target が stage になるので、座標からも判定する。
+    const under = typeof document.elementFromPoint === 'function' && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)
+      ? document.elementFromPoint(e.clientX, e.clientY) : null;
+    if (cancel || (e.target as Element | null)?.closest?.('.ws-splitter') || under?.closest?.('.ws-splitter')) {
+      // 取り消されたドラッグは適用しない。後続の pointerup も素通りさせる。
+      try { drag.stage.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+      return;
+    }
+    const st = useStore.getState();
+    if (drag.pageSession !== st.pageSession || (drag.tool === 'gradient' && drag.layer !== st.doc.activeLayerId)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = drag.stage.getBoundingClientRect();
+    const point = screenToDoc(e.clientX - rect.left, e.clientY - rect.top, s.viewport);
+    if (drag.tool === 'gradient') {
+      s.applyGradient(drag.startX, drag.startY, point.x, point.y);
+    } else {
+      Object.assign(drag, drag.marquee!(point, e, space.current));
+      const x = Math.min(drag.startX, drag.lastX);
+      const y = Math.min(drag.startY, drag.lastY);
+      const w = Math.abs(drag.lastX - drag.startX);
+      const h = Math.abs(drag.lastY - drag.startY);
+      if (w < 1 || h < 1) s.setSelection(null, drag.mode);
+      else s.selectEllipse({ x, y, w, h }, drag.mode);
+    }
+    try { drag.stage.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+  };
+  const finishToolDragRef = useRef(finishToolDrag);
+  finishToolDragRef.current = finishToolDrag;
+
+  const commitText = (text: string) => {
+    const draft = textDraftRef.current;
+    if (!draft) return;
+    textDraftRef.current = null;
+    setTextDraft(null);
+    // 作業中レイヤーがグループの子なら、テキストレイヤーも同じグループの直上の子にする。
+    if (text.trim()) addBesideActive(() => useStore.getState().createTextLayerAt(draft.x, draft.y, text));
+  };
+
+  // 左の列のパレットがすべて浮動か右へ移り、ツール / レイヤー固有の設定も無ければ列は空なので畳む。
+  // 中身はパレットの描画元なので unmount せず hidden にする。
+  const leftEmpty = !leftOverlay
+    && dockOrder.left.every((id) => palettes[id])
+    && !s.tool.startsWith('select-') && !['pen', 'text', 'shape', 'magic-wand'].includes(s.tool)
+    && !(activeLayer?.textData || activeLayer?.shapeData || activeLayer?.vectorData);
 
   return (
-    <div className="app">
+    <div className="app" data-left-drawer-open={(leftOverlay && toolPropsOpen) || undefined}
+      data-toolbar-floating={palettes.toolbar ? true : undefined}>
       <header className="menubar">
         <span className="brand">HIT&nbsp;Paint</span>
-        <button onClick={() => s.newDocument()}>新規</button>
-        <button onClick={openFile}>開く</button>
-        <button onClick={savePSD} title="Photoshop形式で保存">PSD保存</button>
-        <button onClick={saveCLIP} title="CLIP形式で保存（HIT Paintで再読込可）">CLIP保存</button>
-        <button onClick={exportPng}>PNG書き出し</button>
+        <LazyPart fallback={null}>
+          <FileMenus
+            toolPropsOpen={toolPropsOpen}
+            onToggleToolProps={toggleToolProps}
+            inspectorOpen={inspectorOpen && !inspectorReplaced}
+            onToggleInspector={inspectorReplaced ? undefined : () => setInspectorOpen((v) => !v)}
+            onResetPanelWidths={() => {
+              if (resetLoadedPanelWidths) {
+                resetLoadedPanelWidths();
+                return;
+              }
+              return import('./ui/panel-widths').then(({ resetAllPanelWidths }) => resetAllPanelWidths());
+            }}
+            onRedockAll={redockAll}
+            floatingCount={floatingCount}
+          />
+        </LazyPart>
         <span className="divider" />
-        <button onClick={s.undo} disabled={!s.canUndo}>元に戻す</button>
-        <button onClick={s.redo} disabled={!s.canRedo}>やり直し</button>
-        <span className="divider" />
-        <button onClick={s.selectAllArea}>全選択</button>
-        <button onClick={s.invertSelectionArea}>選択反転</button>
-        <button onClick={s.clearSelection} disabled={!s.doc.selection}>選択解除</button>
+        <button className="icon-button" aria-label="元に戻す" title="元に戻す" onClick={() => undoRedoWithOrder('undo')} disabled={!s.canUndo}>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14L4 9l5-5M4 9h11a5 5 0 010 10h-4" /></svg>
+        </button>
+        <button className="icon-button" aria-label="やり直し" title="やり直し" onClick={() => undoRedoWithOrder('redo')} disabled={!s.canRedo}>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 14l5-5-5-5M20 9H9a5 5 0 000 10h4" /></svg>
+        </button>
         <span className="spacer" />
-        <span className="docinfo">{s.doc.name} — {s.doc.width}×{s.doc.height}</span>
+        <span className="docinfo">{s.doc.name}・{s.doc.width}×{s.doc.height}</span>
+        <button type="button" className="icon-button handed-toggle" aria-label="左利きレイアウト切替"
+          title="左利きレイアウト（左右反転）" aria-pressed={leftHanded} onClick={toggleHanded}>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M9 8H3l2-2M3 8l2 2m10 6h6l-2-2m2 2-2 2" /></svg>
+        </button>
+        <button type="button" className="icon-button tool-props-toggle" aria-label="ツール設定切替" title="ツール設定切替"
+          ref={toolPropsToggle} aria-expanded={toolPropsOpen} aria-controls="tool-props-panel" onClick={toggleToolProps}>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /></svg>
+        </button>
+        <button type="button" className="icon-button inspector-toggle" aria-label="インスペクタ切替" title="インスペクタ切替"
+          aria-expanded={inspectorOpen} aria-controls="inspector-panel" onClick={() => setInspectorOpen((v) => !v)}>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M15 4v16" /></svg>
+        </button>
+        <ExStudioToggle />
       </header>
+      <LazyPart fallback={<div className="page-bar-loading" aria-hidden="true" />}><PageBar /></LazyPart>
 
       <div className="body">
-        <aside className="toolbar">
-          {TOOLS.map((t) => (
-            <button
-              key={t.id}
-              className={s.tool === t.id ? 'tool active' : 'tool'}
-              title={`${t.label} (${t.key})`}
-              onClick={() => s.setTool(t.id)}
-            >
-              {t.label}
-            </button>
-          ))}
+        <LazyPart fallback={palettes.toolbar ? null : <aside className="toolbar" />}>
+          <Toolbar />
+        </LazyPart>
+        {!palettes.toolbar && <PanelSplitter panel="toolbar" />}
+        <aside id="tool-props-panel" className="leftpanel" aria-label="ツール設定" hidden={!toolPropsOpen || leftEmpty}
+          data-left-overlay={leftOverlay || undefined}>
+          {leftOverlay && toolPropsOpen && (
+            <button type="button" className="mini leftpanel-close" aria-label="ツール設定を閉じる" autoFocus
+              onClick={() => { setLeftDrawerOpen(false); toolPropsToggle.current?.focus(); }}>×</button>
+          )}
+          <LazyPart fallback={<div className="panel" role="status">ツール設定を読み込み中</div>}>
+            <ToolPropertyPanel />
+          </LazyPart>
         </aside>
+        {!leftEmpty && <PanelSplitter panel="left" />}
 
         <main
+          key={s.pageSession}
           className="stage"
+          tabIndex={s.tool === 'text' ? 0 : undefined}
+          aria-label={s.tool === 'text' ? 'キャンバス(Enter または Space でテキスト入力を開始)' : undefined}
+          onKeyDown={(e) => {
+            if (s.tool !== 'text' || e.target !== e.currentTarget) return;
+            if (e.key !== 'Enter' && e.key !== ' ') return;
+            e.preventDefault();
+            if (textDraftRef.current) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            const left = rect.width / 2;
+            const top = rect.height / 2;
+            const point = screenToDoc(left, top, s.viewport);
+            setTextDraft({ left, top, x: point.x, y: point.y });
+          }}
           onPointerDownCapture={(e) => {
+            // 入力欄の中の操作は確定も破棄もしない。
+            if ((e.target as Element).closest?.('.canvas-text-popover')) return;
+            // 主ボタン以外はツール操作にしない。既定動作と伝播は止めず、中ボタンの画面移動などに渡す。
+            if (e.button !== 0) return;
+            if (s.tool === 'select-ellipse' &&
+              movesBoundary(e, stagePoint(e), s.doc.selection, s.selectionOptions)) return;
             if (s.tool === 'magic-wand') {
               e.preventDefault();
               e.stopPropagation();
               const point = stagePoint(e);
-              s.magicWandSelectAt(point.x, point.y, s.fillTolerance, true);
+              s.magicWandSelectAt(point.x, point.y, undefined, undefined, gestureMode(e, s.selectionOptions));
               return;
             }
             if (s.tool === 'pen') {
@@ -278,728 +285,135 @@ export function App() {
               return;
             }
             if (s.tool === 'gradient' || s.tool === 'select-ellipse') {
+              // ドラッグ中の別ポインタ(手のひら等)は始点にしない。
+              const active = toolDrag.current;
+              if (active && active.pointerId !== e.pointerId && active.stage.isConnected) return;
               e.preventDefault();
               e.stopPropagation();
+              endToolDrag();
               const point = stagePoint(e);
-              toolDrag.current = { tool: s.tool, startX: point.x, startY: point.y };
-              e.currentTarget.setPointerCapture(e.pointerId);
+              const drag: ToolDrag = {
+                tool: s.tool,
+                pointerId: e.pointerId,
+                pageSession: s.pageSession,
+                layer: s.doc.activeLayerId,
+                startX: point.x,
+                startY: point.y,
+                lastX: point.x,
+                lastY: point.y,
+                mode: gestureMode(e, s.selectionOptions),
+                marquee: s.tool === 'select-ellipse' ? marqueeDrag(point, e, s.selectionOptions) : undefined,
+                hadButtons: e.buttons > 0,
+                stage: e.currentTarget,
+                guide: null,
+              };
+              toolDrag.current = drag;
+              // 捕捉に失敗してもステージ外の解放・取り消しを回収する。終了時(endToolDrag)とアンマウントで外す。
+              const onWindowUp = (ev: PointerEvent) => finishToolDragRef.current(ev, false);
+              const onWindowCancel = (ev: PointerEvent) => finishToolDragRef.current(ev, true);
+              // ウィンドウ外で離した後の同じポインタの押下・ステージ外でのボタン無しの移動は別操作なので、古いドラッグを適用せず破棄する。
+              const onWindowAbort = (ev: PointerEvent) => {
+                if (ev.pointerId === drag.pointerId && (ev.type === 'pointerdown' || (ev.buttons === 0 && (drag.hadButtons || !drag.stage.contains(ev.target as Node | null))))) endToolDrag();
+              };
+              window.addEventListener('pointerup', onWindowUp);
+              window.addEventListener('pointercancel', onWindowCancel);
+              window.addEventListener('pointerdown', onWindowAbort, true);
+              window.addEventListener('pointermove', onWindowAbort, true);
+              // フォーカスを失うと解放・取り消しが届かないことがあるので、ドラッグごと破棄する。
+              const onWindowBlur = () => endToolDrag();
+              window.addEventListener('blur', onWindowBlur);
+              dragWindowCleanup.current = () => {
+                window.removeEventListener('blur', onWindowBlur);
+                window.removeEventListener('pointerup', onWindowUp);
+                window.removeEventListener('pointercancel', onWindowCancel);
+                window.removeEventListener('pointerdown', onWindowAbort, true);
+                window.removeEventListener('pointermove', onWindowAbort, true);
+              };
+              syncDragGuide(drag);
+              try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* NotFoundError: ドラッグ状態は維持 */ }
               return;
             }
             if (s.tool !== 'text') return;
             e.preventDefault();
             e.stopPropagation();
-
-            const point = stagePoint(e);
-            const text = window.prompt('テキストを入力');
-            if (text) s.createTextLayerAt(point.x, point.y, text);
-          }}
-          onPointerUpCapture={(e) => {
-            const drag = toolDrag.current;
-            if (!drag) return;
-            e.preventDefault();
-            e.stopPropagation();
-            toolDrag.current = null;
-            const point = stagePoint(e);
-            if (drag.tool === 'gradient') {
-              s.applyGradient(drag.startX, drag.startY, point.x, point.y);
-            } else {
-              const x = Math.min(drag.startX, point.x);
-              const y = Math.min(drag.startY, point.y);
-              const w = Math.abs(point.x - drag.startX);
-              const h = Math.abs(point.y - drag.startY);
-              if (w < 1 || h < 1) s.clearSelection();
-              else s.selectEllipse({ x, y, w, h });
+            if (textDraft) {
+              // 外側の pointerdown は入力中の文字を確定するだけで、新しい入力欄は開かない。
+              const input = e.currentTarget.querySelector<HTMLInputElement>('.canvas-text-popover input');
+              commitText(input?.value ?? '');
+              return;
             }
-            try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+            const rect = e.currentTarget.getBoundingClientRect();
+            const point = stagePoint(e);
+            setTextDraft({ left: e.clientX - rect.left, top: e.clientY - rect.top, x: point.x, y: point.y });
           }}
+          onPointerMoveCapture={(e) => {
+            const drag = toolDrag.current;
+            if (!drag || drag.pointerId !== e.pointerId) return;
+            const point = stagePoint(e);
+            if (drag.marquee) Object.assign(drag, drag.marquee(point, e, space.current));
+            else { drag.lastX = point.x; drag.lastY = point.y; }
+            syncDragGuide(drag);
+          }}
+          onPointerCancelCapture={(e) => finishToolDrag(e, true)}
+          onLostPointerCapture={(e) => {
+            // 捕捉を失ったドラッグ(ウィンドウ外での解放・他要素への奪取)は取り消しと同じく何も適用しない。
+            if (toolDrag.current?.pointerId === e.pointerId) endToolDrag();
+          }}
+          onPointerUpCapture={(e) => finishToolDrag(e, false)}
         >
-          <Canvas />
+          <LazyPart><Canvas /></LazyPart>
+          {textDraft && (
+            <LazyPart fallback={null}>
+              <CanvasTextPopover
+                left={textDraft.left}
+                top={textDraft.top}
+                onCommit={commitText}
+                onCancel={() => setTextDraft(null)}
+              />
+            </LazyPart>
+          )}
         </main>
 
-        <aside className="rightpanel">
-          <section className="panel">
-            <h3>カラー</h3>
-            <input
-              type="color"
-              value={rgbaToHex(s.primary)}
-              onChange={(e) => s.setPrimary(hexToRgba(e.target.value))}
-            />
-            <div className="swatches">
-              {['#000000', '#ffffff', '#ff3b30', '#34c759', '#007aff', '#ffcc00'].map((c) => (
-                <button key={c} className="swatch" style={{ background: c }}
-                  onClick={() => s.setPrimary(hexToRgba(c))} />
-              ))}
-            </div>
-          </section>
-
-          <section className="panel palette-panel">
-            <h3>スウォッチ</h3>
-            <div className="swatch-actions">
-              <button className="mini" onClick={s.addSwatchAction}>追加</button>
-              <button className="mini" onClick={() => s.generateHarmony('complementary')}>補色</button>
-              <button className="mini" onClick={() => s.generateHarmony('analogous')}>類似</button>
-            </div>
-            <div className="swatches saved-swatches">
-              {s.swatches.map((color, index) => (
-                <button
-                  key={`${color.r}-${color.g}-${color.b}-${color.a}-${index}`}
-                  className="swatch"
-                  style={{ background: rgbaToHex(color), opacity: color.a / 255 }}
-                  title={`swatch ${index + 1}`}
-                  onClick={() => s.selectSwatch(index)}
-                  onDoubleClick={() => s.removeSwatchAction(index)}
-                />
-              ))}
-            </div>
-            <div className="harmony-grid">
-              {HARMONY_SCHEMES.map((item) => (
-                <button
-                  key={item.scheme}
-                  className="mini"
-                  onClick={() => s.generateHarmony(item.scheme)}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
-          </section>
-
-          <section className="panel">
-            <h3>ブラシ</h3>
-            <label>サイズ <b>{s.brush.size}px</b>
-              <input type="range" min={1} max={300} value={s.brush.size}
-                onChange={(e) => s.setBrush({ size: +e.target.value })} />
-            </label>
-            <label>不透明度 <b>{Math.round(s.brush.opacity * 100)}%</b>
-              <input type="range" min={0} max={100} value={s.brush.opacity * 100}
-                onChange={(e) => s.setBrush({ opacity: +e.target.value / 100 })} />
-            </label>
-            <label>硬さ <b>{Math.round(s.brush.hardness * 100)}%</b>
-              <input type="range" min={0} max={100} value={s.brush.hardness * 100}
-                onChange={(e) => s.setBrush({ hardness: +e.target.value / 100 })} />
-            </label>
-            <label className="check">
-              <input type="checkbox" checked={s.brush.pressureSize}
-                onChange={(e) => s.setBrush({ pressureSize: e.target.checked })} />
-              筆圧→サイズ
-            </label>
-            <label className="check">
-              <input type="checkbox" checked={s.brush.pressureOpacity}
-                onChange={(e) => s.setBrush({ pressureOpacity: e.target.checked })} />
-              筆圧→不透明度
-            </label>
-          </section>
-
-          <section className="panel">
-            <h3>ブラシ詳細</h3>
-            <label>サイズジッター <b>{Math.round((s.dynamics.sizeJitter ?? 0) * 100)}%</b>
-              <input type="range" min={0} max={100} value={(s.dynamics.sizeJitter ?? 0) * 100}
-                onChange={(e) => s.setDynamics({ sizeJitter: +e.target.value / 100 })} />
-            </label>
-            <label>不透明度ジッター <b>{Math.round((s.dynamics.opacityJitter ?? 0) * 100)}%</b>
-              <input type="range" min={0} max={100} value={(s.dynamics.opacityJitter ?? 0) * 100}
-                onChange={(e) => s.setDynamics({ opacityJitter: +e.target.value / 100 })} />
-            </label>
-            <label>散布 <b>{Math.round(s.dynamics.scatter ?? 0)}px</b>
-              <input type="range" min={0} max={100} value={s.dynamics.scatter ?? 0}
-                onChange={(e) => s.setDynamics({ scatter: +e.target.value })} />
-            </label>
-          </section>
-
-          <section className="panel symmetry-panel">
-            <h3>対称</h3>
-            <label>モード
-              <select
-                value={s.symmetry.mode}
-                onChange={(e) => s.setSymmetry({ mode: e.target.value as SymmetryConfig['mode'] })}
-              >
-                {SYMMETRY_MODES.map((item) => (
-                  <option key={item.mode} value={item.mode}>{item.label}</option>
-                ))}
-              </select>
-            </label>
-            <label>分割 <b>{s.symmetry.slices ?? 6}</b>
-              <input
-                type="number"
-                min={2}
-                max={24}
-                step={1}
-                value={s.symmetry.slices ?? 6}
-                onChange={(e) => {
-                  const slices = Math.max(2, Math.trunc(Number(e.target.value) || 2));
-                  s.setSymmetry({ slices });
-                }}
-              />
-            </label>
-          </section>
-
-          <section className="panel">
-            <h3>塗りつぶし</h3>
-            <label>許容値 <b>{s.fillTolerance}</b>
-              <input type="range" min={0} max={255} value={s.fillTolerance}
-                onChange={(e) => s.setFillTolerance(+e.target.value)} />
-            </label>
-            <button className="mini wide" onClick={s.fillSelectionWithPrimary}>
-              {s.doc.selection ? '選択範囲を描画色で塗る' : 'レイヤーを描画色で塗る'}
-            </button>
-          </section>
-
-          {s.tool === 'pen' && (
-            <section className="panel pen-panel">
-              <h3>ペン</h3>
-              <label>線幅 <b>{penStrokeWidth}px</b>
-                <input
-                  type="number"
-                  min={1}
-                  step={1}
-                  value={penStrokeWidth}
-                  onChange={(e) => setPenStrokeWidth(Math.max(1, Math.trunc(Number(e.target.value) || 1)))}
-                />
-              </label>
-              <div className="pen-actions">
-                <button className="mini" disabled={!canCommitPenFill} onClick={() => s.commitPenPath('fill')}>
-                  塗りで確定
-                </button>
-                <button
-                  className="mini"
-                  disabled={!canCommitPenStroke}
-                  onClick={() => s.commitPenPath('stroke', penStrokeWidth)}
-                >
-                  線で確定
-                </button>
-                <button className="mini" disabled={!s.penPath} onClick={s.closePenPath}>閉じる</button>
-                <button className="mini" disabled={!s.penPath} onClick={s.cancelPenPath}>取消</button>
-              </div>
-            </section>
-          )}
-
-          {activeTextData && (
-            <section className="panel text-edit">
-              <h3>テキスト編集</h3>
-              <label>文字
-                <textarea
-                  value={activeTextData.text}
-                  onChange={(e) => s.updateActiveTextLayer({ text: e.target.value })}
-                />
-              </label>
-              <label>サイズ
-                <input
-                  type="number"
-                  min={1}
-                  step={1}
-                  value={activeTextData.scale ?? 1}
-                  onChange={(e) => {
-                    const scale = Number(e.target.value);
-                    if (Number.isFinite(scale)) {
-                      s.updateActiveTextLayer({ scale: Math.max(1, Math.trunc(scale)) });
-                    }
-                  }}
-                />
-              </label>
-              <label>色
-                <input
-                  type="color"
-                  value={rgbaToHex(activeTextData.color)}
-                  onChange={(e) => s.updateActiveTextLayer({ color: hexToRgba(e.target.value) })}
-                />
-              </label>
-            </section>
-          )}
-
-          <section className="panel filters">
-            <h3>フィルター</h3>
-            <label>ぼかし半径 <b>{blurRadius}px</b>
-              <input type="range" min={1} max={24} value={blurRadius}
-                onChange={(e) => setBlurRadius(+e.target.value)} />
-            </label>
-            <label>ガンマ <b>{gammaValue.toFixed(1)}</b>
-              <input type="range" min={0.2} max={4} step={0.1} value={gammaValue}
-                onChange={(e) => setGammaValue(+e.target.value)} />
-            </label>
-            <div className="filter-control-row">
-              <label>モーション角度 <b>{motionBlurAngle}°</b>
-                <input type="range" min={-180} max={180} step={1} value={motionBlurAngle}
-                  onChange={(e) => setMotionBlurAngle(+e.target.value)} />
-              </label>
-              <label>距離 <b>{motionBlurDistance}px</b>
-                <input type="range" min={1} max={32} step={1} value={motionBlurDistance}
-                  onChange={(e) => setMotionBlurDistance(+e.target.value)} />
-              </label>
-            </div>
-            <label>放射強度 <b>{zoomBlurStrength.toFixed(2)}</b>
-              <input type="range" min={0.05} max={1} step={0.05} value={zoomBlurStrength}
-                onChange={(e) => setZoomBlurStrength(+e.target.value)} />
-            </label>
-            <label>モザイクサイズ <b>{mosaicBlockSize}px</b>
-              <input type="range" min={2} max={32} value={mosaicBlockSize}
-                onChange={(e) => setMosaicBlockSize(+e.target.value)} />
-            </label>
-            <label>減色数 <b>{quantizeMaxColors}</b>
-              <input type="range" min={2} max={64} value={quantizeMaxColors}
-                onChange={(e) => setQuantizeMaxColors(+e.target.value)} />
-            </label>
-            <div className="filter-grid">
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('blur', { radius: blurRadius })}>ぼかし</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('gaussian', { radius: blurRadius })}>ガウスぼかし</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('bloom', { threshold: 200, radius: 6, intensity: 0.8 })}>ブルーム</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('brightness-contrast', { brightness: 10, contrast: 10 })}>
-                明るさ・コントラスト
-              </button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('invert')}>階調反転</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('grayscale')}>グレースケール</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('channel-mixer', {
-                  monochrome: true,
-                  red: { r: 0.299, g: 0.587, b: 0.114 },
-                  green: { r: 0, g: 0, b: 0 },
-                  blue: { r: 0, g: 0, b: 0 },
-                })}>チャンネルミキサー</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('sharpen', { amount: 0.75 })}>シャープ</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('unsharp', { amount: 1, radius: 1 })}>アンシャープ</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('clarity', { amount: 0.5, radius: 3 })}>クラリティ</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('replace-color', {
-                  from: s.primary,
-                  to: s.secondary,
-                  tolerance: s.fillTolerance,
-                  fuzziness: 16,
-                })}>色置換</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('threshold', { level: 128 })}>しきい値</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('posterize', { levels: 4 })}>ポスタライズ</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('sepia')}>セピア</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('auto-levels')}>オートレベル</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('auto-contrast')}>オートコントラスト</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('equalize')}>ヒストグラム等化</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('gamma', { gamma: gammaValue })}>ガンマ補正</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('motion-blur', { angle: motionBlurAngle, distance: motionBlurDistance })}>
-                モーションブラー
-              </button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('zoom-blur', { strength: zoomBlurStrength })}>放射ブラー</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('lens', { amount: 0.3 })}>レンズ歪み</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('sobel-edge')}>エッジ抽出</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('emboss')}>エンボス</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('vignette', { amount: 0.5 })}>ビネット</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('mosaic', { blockSize: mosaicBlockSize })}>モザイク</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('ordered-dither', { levels: 4 })}>ディザ</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('halftone', { cellSize: 6 })}>ハーフトーン</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('quantize', { maxColors: quantizeMaxColors })}>減色</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('color-balance', { midtones: [8, 0, -8] })}>
-                カラーバランス
-              </button>
-              <button className="mini wide" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('gradient-map', {
-                  stops: [
-                    { t: 0, color: { r: 24, g: 35, b: 80, a: 255 } },
-                    { t: 1, color: { r: 255, g: 236, b: 184, a: 255 } },
-                  ],
-                })}>
-                グラデーションマップ
-              </button>
-              <button className="mini wide" disabled={!canFilterActive}
-                onClick={() => s.applyFilter('curves', {
-                  rgb: [
-                    { x: 0, y: 0 },
-                    { x: 128, y: 148 },
-                    { x: 255, y: 255 },
-                  ],
-                })}>
-                トーンカーブ
-              </button>
-            </div>
-          </section>
-
-          <section className="panel adjustments">
-            <h3>調整レイヤー</h3>
-            <div className="adjustment-grid">
-              {ADJUSTMENT_TYPES.map((item) => (
-                <button
-                  key={item.type}
-                  className="mini"
-                  onClick={() => s.addAdjustmentLayer(item.type, item.opts)}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
-          </section>
-
-          <section className="panel selection-tools">
-            <h3>選択範囲</h3>
-            <div className="selection-grid">
-              <button className="mini"
-                onClick={() => s.selectEllipse({
-                  x: s.doc.width * 0.25,
-                  y: s.doc.height * 0.25,
-                  w: s.doc.width * 0.5,
-                  h: s.doc.height * 0.5,
-                })}>楕円</button>
-              <button className="mini" disabled={!canFilterActive}
-                onClick={() => {
-                  const point = centerPoint();
-                  s.magicWandSelectAt(point.x, point.y, s.fillTolerance, true);
-                }}>自動選択</button>
-              <button className="mini" disabled={!s.doc.selection}
-                onClick={() => s.growSelectionBy(4)}>拡張</button>
-              <button className="mini" disabled={!s.doc.selection}
-                onClick={() => s.shrinkSelectionBy(4)}>収縮</button>
-              <button className="mini" disabled={!s.doc.selection}
-                onClick={() => s.featherSelectionBy(4)}>ぼかし</button>
-            </div>
-          </section>
-
-          <section className="panel tool-actions">
-            <h3>ツール実行</h3>
-            {s.tool === 'liquify' && (
-              <div className="liquify-mode-grid" aria-label="液状化モード">
-                {LIQUIFY_MODES.map((item) => (
-                  <button
-                    key={item.mode}
-                    className={s.liquifyMode === item.mode ? 'mini active' : 'mini'}
-                    onClick={() => s.setLiquifyMode(item.mode)}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-            )}
-            <button className="mini wide" disabled={!canFilterActive}
-              onClick={() => s.applyGradient(0, 0, Math.max(1, s.doc.width - 1), 0)}>
-              横グラデーション
-            </button>
-            <div className="effect-kind-grid">
-              {EFFECT_BRUSH_KINDS.map((item) => (
-                <button
-                  key={item.kind}
-                  className={effectBrushKind === item.kind ? 'mini active' : 'mini'}
-                  onClick={() => setEffectBrushKind(item.kind)}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
-            <button className="mini wide" disabled={!canFilterActive}
-              onClick={() => {
-                const point = centerPoint();
-                s.effectBrushDab(effectBrushKind, point.x, point.y);
-              }}>
-              効果ブラシ
-            </button>
-          </section>
-
-          <section className="panel transform-tools">
-            <h3>変換</h3>
-            <div className="transform-grid">
-              <button className="mini" disabled={!canTransformActive}
-                onClick={() => s.flipActiveLayer('h')}>左右反転</button>
-              <button className="mini" disabled={!canTransformActive}
-                onClick={() => s.flipActiveLayer('v')}>上下反転</button>
-              <button className="mini" disabled={!canTransformActive}
-                onClick={() => s.rotateActiveLayer('cw')}>回転CW</button>
-              <button className="mini" disabled={!canTransformActive}
-                onClick={() => s.rotateActiveLayer('ccw')}>回転CCW</button>
-              <button className="mini wide" disabled={!canTransformActive}
-                onClick={() => s.rotateActiveLayer('180')}>180度</button>
-            </div>
-          </section>
-
-          <section className="panel align-tools">
-            <h3>整列</h3>
-            <div className="align-grid">
-              {ALIGN_BUTTONS.map((item) => (
-                <button
-                  key={item.mode}
-                  className="mini"
-                  disabled={!canTransformActive}
-                  onClick={() => s.alignActiveLayer(item.mode)}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
-          </section>
-
-          <section className="panel doc-tools">
-            <h3>ドキュメント</h3>
-            <button className="mini wide" disabled={!s.doc.selection} onClick={s.cropToSelection}>
-              選択範囲でクロップ
-            </button>
-            <div className="canvas-size">
-              <label>W
-                <input
-                  type="number"
-                  min={1}
-                  step={1}
-                  value={canvasW}
-                  onChange={(e) => setCanvasW(Math.max(1, Math.trunc(Number(e.target.value) || 1)))}
-                />
-              </label>
-              <label>H
-                <input
-                  type="number"
-                  min={1}
-                  step={1}
-                  value={canvasH}
-                  onChange={(e) => setCanvasH(Math.max(1, Math.trunc(Number(e.target.value) || 1)))}
-                />
-              </label>
-            </div>
-            <label className="check">
-              <input
-                type="checkbox"
-                checked={resizeFromCenter}
-                onChange={(e) => setResizeFromCenter(e.target.checked)}
-              />
-              中央基準
-            </label>
-            <button className="mini wide"
-              onClick={() => s.resizeCanvasTo(canvasW, canvasH, resizeFromCenter ? 'center' : 'top-left')}>
-              キャンバスサイズ変更
-            </button>
-          </section>
-
-          <section className="panel anim-panel">
-            <h3>
-              アニメ
-              <span className="anim-fps">{s.timeline.fps}fps</span>
-            </h3>
-            <div className="frame-strip" aria-label="アニメフレーム">
-              {s.timeline.frames.map((frame, index) => (
-                <button
-                  key={frame.id}
-                  className={index === s.timeline.currentIndex ? 'frame-button active' : 'frame-button'}
-                  title={`${index + 1}フレーム / ${frame.durationMs}ms`}
-                  onClick={() => s.gotoAnimFrame(index)}
-                >
-                  {index + 1}
-                </button>
-              ))}
-            </div>
-            <div className="anim-actions">
-              <button
-                className="mini"
-                disabled={s.timeline.currentIndex <= 0}
-                onClick={() => s.gotoAnimFrame(s.timeline.currentIndex - 1)}
-              >
-                前
-              </button>
-              <button
-                className="mini"
-                disabled={s.timeline.currentIndex >= s.timeline.frames.length - 1}
-                onClick={() => s.gotoAnimFrame(s.timeline.currentIndex + 1)}
-              >
-                次
-              </button>
-              <button className="mini" onClick={s.addAnimFrame}>追加</button>
-              <button className="mini" onClick={s.addAnimFrame}>複製</button>
-              <button
-                className="mini"
-                disabled={s.timeline.frames.length <= 1}
-                onClick={() => s.removeAnimFrame(s.timeline.currentIndex)}
-              >
-                削除
-              </button>
-            </div>
-            <label className="check anim-toggle">
-              <input
-                type="checkbox"
-                checked={s.onionSkinEnabled}
-                onChange={(e) => s.setOnionSkin(e.target.checked)}
-              />
-              オニオンスキン
-            </label>
-          </section>
-
-          <section className="panel layers">
-            <h3>
-              レイヤー
-              <span className="layer-actions">
-                <button className="mini" onClick={s.addLayer}>＋</button>
-                <button className="mini" onClick={() => s.addShapeLayer()}>シェイプレイヤー追加</button>
-                <button className="mini" onClick={() => s.addVectorLayer()}>ベクターレイヤー追加</button>
-                <button className="mini" disabled={!canFilterActive}
-                  onClick={() => s.fillWithNoise()}>ノイズ生成(Perlin)</button>
-                <button className="mini" disabled={!canMaskActive || !activeLayer}
-                  onClick={() => activeLayer && s.addLayerMask(activeLayer.id)}>マスク追加</button>
-                <button className="mini" disabled={!activeLayer?.mask}
-                  onClick={() => activeLayer && s.removeLayerMask(activeLayer.id)}>マスク削除</button>
-                <button className="mini" onClick={s.addGroup}>グループ</button>
-              </span>
-            </h3>
-            <label className="check mask-edit-toggle">
-              <input
-                type="checkbox"
-                checked={s.maskEditMode}
-                disabled={!canMaskActive}
-                onChange={(e) => s.setMaskEditMode(e.target.checked)}
-              />
-              マスク編集
-              <span>{s.maskEditMode ? 'キャンバス描画はマスクに作用' : '通常描画'}</span>
-            </label>
-            {activeShapeData && (
-              <div className="layer-effects">
-                <h4>シェイプ種類</h4>
-                <div className="layer-effect-grid">
-                  {SHAPE_KIND_OPTIONS.map((item) => (
-                    <button
-                      key={item.kind}
-                      className="mini"
-                      aria-pressed={activeShapeData.shape === item.kind}
-                      onClick={() => s.updateActiveShapeLayer({ shape: item.kind })}
-                    >
-                      {item.label}
-                    </button>
-                  ))}
+        <PanelSplitter panel="right" />
+        <aside id="inspector-panel" className="rightpanel" hidden={!inspectorOpen}>
+          <div className="inspector-scroll">
+            <section className="panel palette-panel">
+              <details className="fold">
+                <summary>レイヤーパレット</summary>
+                <div className="swatches saved-swatches">
+                  {layerSwatches.map((swatch, index) => {
+                    const hex = toHex(swatch.color);
+                    return (
+                      <button
+                        key={`${hex}-${index}`}
+                        className="mini"
+                        title={`${hex} ${Math.round(swatch.weight * 100)}%`}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                        onClick={() => s.setPrimary({ ...swatch.color })}
+                      >
+                        <span className="swatch" style={{ background: hex }} />
+                        <span>{hex}</span>
+                      </button>
+                    );
+                  })}
                 </div>
-                {activeShapeData.shape === 'rounded-rect' && (
-                  <label>角丸 <b>{activeShapeData.cornerRadius ?? 0}px</b>
-                    <input
-                      type="range"
-                      min={0}
-                      max={shapeCornerRadiusMax}
-                      step={1}
-                      value={activeShapeData.cornerRadius ?? 0}
-                      onChange={(e) => updateShapeNumber('cornerRadius', Number(e.target.value))}
-                    />
-                  </label>
-                )}
-                {(activeShapeData.shape === 'polygon' || activeShapeData.shape === 'star') && (
-                  <label>辺数
-                    <input
-                      type="number"
-                      min={3}
-                      step={1}
-                      value={activeShapeData.sides ?? (activeShapeData.shape === 'star' ? 5 : 3)}
-                      onChange={(e) => updateShapeNumber('sides', Number(e.target.value))}
-                    />
-                  </label>
-                )}
-                {activeShapeData.shape === 'star' && (
-                  <label>内径比 <b>{(activeShapeData.innerRatio ?? 0.5).toFixed(2)}</b>
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.05}
-                      value={activeShapeData.innerRatio ?? 0.5}
-                      onChange={(e) => updateShapeNumber('innerRatio', Number(e.target.value))}
-                    />
-                  </label>
-                )}
-                <label className="check">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(activeShapeFill)}
-                    onChange={(e) => s.updateActiveShapeLayer({
-                      style: { fill: e.target.checked ? activeShapeFill ?? s.primary : null },
-                    })}
-                  />
-                  塗り
-                </label>
-                {activeShapeFill && (
-                  <label>塗り色
-                    <input
-                      type="color"
-                      value={rgbaToHex(activeShapeFill)}
-                      onChange={(e) => s.updateActiveShapeLayer({ style: { fill: hexToRgba(e.target.value) } })}
-                    />
-                  </label>
-                )}
-                <label className="check">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(activeShapeStroke)}
-                    onChange={(e) => s.updateActiveShapeLayer({
-                      style: {
-                        stroke: e.target.checked
-                          ? activeShapeStroke ?? { color: s.primary, width: 2 }
-                          : null,
-                      },
-                    })}
-                  />
-                  線
-                </label>
-                {activeShapeStroke && (
-                  <label>線幅
-                    <input
-                      type="number"
-                      min={1}
-                      step={1}
-                      value={activeShapeStroke.width}
-                      onChange={(e) => updateShapeStrokeWidth(Number(e.target.value))}
-                    />
-                  </label>
-                )}
-              </div>
-            )}
-            <div className="layer-effects">
-              <h4>レイヤー効果</h4>
-              <div className="layer-effect-grid">
-                {LAYER_EFFECT_BUTTONS.map((item) => (
-                  <button
-                    key={item.kind}
-                    className="mini"
-                    disabled={!canFilterActive}
-                    onClick={() => s.applyLayerEffect(item.kind)}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <ul>
-              {[...s.doc.layers].reverse().map((l) => (
-                <li key={l.id} className={l.id === s.doc.activeLayerId ? 'layer active' : 'layer'}
-                  onClick={() => s.selectLayer(l.id)}>
-                  <input type="checkbox" checked={l.visible}
-                    onClick={(e) => e.stopPropagation()}
-                    onChange={(e) => s.setLayerProps(l.id, { visible: e.target.checked })} />
-                  {l.kind === 'adjustment' && (
-                    <span className="layer-kind" title="調整レイヤー">
-                      {l.adjustment?.type ?? 'adjustment'}
-                    </span>
-                  )}
-                  {l.kind === 'group' && <span className="layer-kind" title="グループ">group</span>}
-                  <span className="name">{l.name}</span>
-                  {l.mask && <span className="mask-indicator" title="レイヤーマスクあり">MASK</span>}
-                  <select value={l.blendMode}
-                    onClick={(e) => e.stopPropagation()}
-                    onChange={(e) => s.setLayerProps(l.id, { blendMode: e.target.value as BlendMode })}>
-                    {BLEND_MODES.map((b) => <option key={b} value={b}>{b}</option>)}
-                  </select>
-                  <button className="mini" onClick={(e) => { e.stopPropagation(); s.removeLayer(l.id); }}>🗑</button>
-                </li>
-              ))}
-            </ul>
-          </section>
+              </details>
+            </section>
+
+            <LazyPart fallback={null}>
+              <InspectorSections />
+            </LazyPart>
+          </div>
+
+          <LazyPart fallback={null}>
+            <ToolPropertyPanel dock="right" />
+          </LazyPart>
         </aside>
       </div>
+      {/* fallback でも同じ高さを確保し、Canvas の初回サイズ計測がずれないようにする。 */}
+      <LazyPart fallback={<footer className="statusbar" />}>
+        <StatusBar />
+      </LazyPart>
     </div>
   );
 }

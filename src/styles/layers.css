@@ -1,0 +1,72 @@
+/* レイヤー一覧の行(UI-04)。 */
+.panel.layers-dock { padding: 8px 6px; }
+.layer {
+  display: flex; flex-wrap: wrap; flex-shrink: 0; align-items: center; gap: 2px; min-height: 28px; padding: 1px 2px;
+  border: 1px solid transparent; border-radius: 6px; cursor: pointer; font-size: 12px;
+}
+.layer:hover { background: var(--panel-2); }
+.layer.active { border-color: var(--accent); background: var(--studio-active-bg); }
+.layer[data-clipping="true"] { padding-left: 8px; }
+/* グループの子は入れ子の深さだけ字下げする(3 段まで)。 */
+.layer[data-depth="1"] { margin-left: 8px; }
+.layer[data-depth="2"] { margin-left: 16px; }
+.layer[data-depth="3"] { margin-left: 24px; }
+.layer[data-drop="before"] { box-shadow: 0 -2px 0 0 var(--accent); }
+.layer[data-drop="after"] { box-shadow: 0 2px 0 0 var(--accent); }
+.layer[data-drop="into"] { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+/* 276px 幅でクリッピング・ロック・マスク・グループ子でも「背景レイヤー」(全角 6 文字)が 1 行で省略されない幅を確保する(AC-07)。 */
+.layer .name {
+  flex: 1 1 calc(6em + 6px); min-width: calc(6em + 6px); min-height: 24px; padding: 0 2px; overflow: hidden; text-align: left; text-overflow: ellipsis;
+  white-space: nowrap; background: transparent; border: 0; color: inherit; font: inherit; cursor: inherit;
+}
+.layer .name:focus-visible, .layer .rename:focus-visible, .layer select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.layer .rename { flex: 1 1 6.5em; min-width: 6.5em; margin: 0; padding: 2px 4px; font-size: 12px; }
+/* fine でも削除ボタンは 24px 四方を確保する(NF-04)。 */
+.layer button.mini { min-width: 24px; min-height: 24px; }
+/* 非表示レイヤーの名前は opacity ではなく --studio-muted で減光し AA コントラストを保つ(NF-04)。 */
+.layer:has(> input[type="checkbox"]:not(:checked)) .name { color: var(--studio-muted); }
+@media (pointer: coarse) {
+  /* 320px 幅でも名前ボタンが潰れないよう、操作群は次の行へ折り返す(AC-07)。 */
+  .layer .name { min-height: 44px; flex: 1 1 80px; }
+  .layer select { min-height: 44px; }
+  .layer-actions button, .layer-actions .mini { min-height: 44px; min-width: 44px; }
+  .layer button.mini { min-width: 44px; min-height: 44px; }
+}
+
+.layer-kind {
+  display: inline-flex; align-items: center; background: var(--panel); border: 1px solid var(--border); border-radius: 4px;
+  color: var(--accent); font-size: 11px; line-height: 1; max-width: 70px;
+  overflow: hidden; padding: 2px 4px; text-overflow: ellipsis; white-space: nowrap;
+}
+.mask-indicator, .layer .flag {
+  flex: 0 0 auto; border: 1px solid var(--accent); border-radius: 4px; color: var(--accent);
+  font-size: 11px; line-height: 1; padding: 1px 2px;
+}
+.layer .flag { border-color: var(--border); color: var(--studio-muted); }
+.layer select {
+  max-width: 52px; padding: 1px 14px 1px 3px; background-color: var(--panel); color: var(--text); border: 1px solid var(--studio-control-border);
+  border-radius: 4px; font-size: 11px;
+}
+
+/* 表示チェックボックスを目のアイコンにする。 */
+.layers-dock .layer input[type="checkbox"] {
+  appearance: none; position: relative; flex: 0 0 auto; width: 24px; height: 24px; margin: 0; cursor: pointer;
+  background: transparent; border: none;
+}
+.layers-dock .layer input[type="checkbox"]::before {
+  content: ""; position: absolute; inset: 3px; background: var(--studio-control-border);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 5C6 5 2 12 2 12s4 7 10 7 10-7 10-7-4-7-10-7zm0 11a4 4 0 110-8 4 4 0 010 8z'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 5C6 5 2 12 2 12s4 7 10 7 10-7 10-7-4-7-10-7zm0 11a4 4 0 110-8 4 4 0 010 8z'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+.layers-dock .layer input[type="checkbox"]:checked { background: transparent; border-color: transparent; }
+.layers-dock .layer input[type="checkbox"]:checked::before { background: var(--text); }
+/* forms.css の汎用チェック印(::after)を目アイコンに重ねない */
+.layers-dock .layer input[type="checkbox"]::after,
+.layers-dock .layer input[type="checkbox"]:checked::after { content: none; }
+.layers-dock .layer input[type="checkbox"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+@media (pointer: coarse) {
+  .layers-dock .layer input[type="checkbox"] { width: 44px; height: 44px; }
+  .layers-dock .layer input[type="checkbox"]::before { inset: 10px; }
+  .layer { min-height: 44px; }
+}

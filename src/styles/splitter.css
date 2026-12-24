@@ -1,0 +1,42 @@
+/* 当たり判定の 10px を負のマージンで相殺し、レイアウト幅を消費しない。 */
+.ws-splitter {
+  position: relative; z-index: 6; flex: 0 0 auto; align-self: stretch;
+  width: 10px; margin: 0 -5px; cursor: col-resize; touch-action: none; user-select: none;
+  outline: 2px solid transparent; outline-offset: -2px;
+}
+/* 通常時の線はパネルの 1px 境界線に重ねる。 */
+.ws-splitter::after {
+  content: ''; position: absolute; top: 0; bottom: 0; left: var(--splitter-line-left, 5px); width: 1px;
+  background: var(--studio-border);
+}
+.studio-shell:not([data-handed="left"]) .ws-splitter:is([data-panel="toolbar"], [data-panel="left"]),
+.studio-shell[data-handed="left"] .ws-splitter[data-panel="right"] { --splitter-line-left: 4px; }
+.ws-splitter:hover::after,
+.ws-splitter:focus-visible::after,
+.ws-splitter[data-dragging]::after { left: 4px; width: 2px; background: var(--studio-accent); }
+.ws-splitter[hidden] { display: none; }
+
+/* ユーザーが幅を変えたパネルだけ上書きする。既定幅は各パネル本来のルールのまま。 */
+@media (min-width: 761px) {
+  .studio-shell[data-toolbar-resized] .toolbar { width: var(--toolbar-w); }
+  .studio-shell[data-left-resized] .leftpanel { width: var(--left-w); }
+  .studio-shell[data-right-resized] .rightpanel { width: var(--right-w); }
+  .studio-shell[data-ex-resized] .ex-dock { width: var(--ex-w); flex-shrink: 0; }
+
+  /* 広げたツールバー: 200px で最大 4 列。区切りと色スワッチは 1 行を占有する。 */
+  .studio-shell[data-toolbar-wide] .toolbar {
+    flex-direction: row; flex-wrap: wrap; align-content: flex-start;
+    column-gap: 0; padding-left: 6px; padding-right: 6px;
+  }
+  /* 列を等幅にして、グループごとの端数行でも縦の列を揃える。 */
+  .studio-shell[data-toolbar-wide] .toolbar .tool { flex: 0 0 calc(100% / var(--toolbar-cols)); }
+  .studio-shell[data-toolbar-wide] .toolbar .tool-sep { width: 100%; }
+  .studio-shell[data-toolbar-wide] .toolbar .toolbar-swatches { flex: 0 0 100%; }
+}
+
+@media (min-width: 761px) and (max-width: 1100px) {
+  .studio-shell[data-ex-open] .ws-splitter[data-panel="right"] { display: none; }
+}
+@media (max-width: 760px) {
+  .ws-splitter { display: none; }
+}

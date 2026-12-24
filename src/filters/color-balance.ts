@@ -1,4 +1,10 @@
 import type { RGBA } from '../types';
+import {
+  blendChannel,
+  clamp01,
+  luma,
+  maskCoverageUnchecked as maskCoverage,
+} from './pixel-utils';
 
 type Mask = Uint8ClampedArray | null | undefined;
 type ColorShift = [number, number, number];
@@ -20,36 +26,10 @@ export interface GradientMapOptions {
   mask?: Mask;
 }
 
-function clamp255(value: number): number {
-  if (value <= 0) return 0;
-  if (value >= 255) return 255;
-  return Math.round(value);
-}
-
-function clamp01(value: number): number {
-  if (value <= 0) return 0;
-  if (value >= 1) return 1;
-  return value;
-}
-
 function clampShift(value: number): number {
   if (value <= -100) return -100;
   if (value >= 100) return 100;
   return value;
-}
-
-function luma(r: number, g: number, b: number): number {
-  return 0.299 * r + 0.587 * g + 0.114 * b;
-}
-
-function maskCoverage(mask: Mask, pixelIndex: number): number {
-  return mask ? mask[pixelIndex] / 255 : 1;
-}
-
-function blendChannel(original: number, filtered: number, coverage: number): number {
-  if (coverage <= 0) return original;
-  if (coverage >= 1) return clamp255(filtered);
-  return clamp255(original + (filtered - original) * coverage);
 }
 
 function shiftForLuma(value: number, opts: ColorBalanceOptions): ColorShift {

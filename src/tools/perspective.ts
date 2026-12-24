@@ -1,3 +1,5 @@
+import { rgbaIndex } from '../core/pixel-utils';
+
 export interface Quad {
   x0: number; y0: number;
   x1: number; y1: number;
@@ -6,10 +8,7 @@ export interface Quad {
 }
 
 const EPSILON = 1e-10;
-
-function rgbaIndex(x: number, y: number, width: number): number {
-  return (y * width + x) * 4;
-}
+const SAMPLING_EPSILON = 1e-7;
 
 function quadArea(q: Quad): number {
   return 0.5 * (
@@ -143,14 +142,14 @@ function sampleBilinear(
   out: Uint8ClampedArray,
   outIndex: number,
 ): void {
-  if (x < 0 || x > width - 1 || y < 0 || y > height - 1) return;
-
-  const x0 = Math.floor(x);
-  const y0 = Math.floor(y);
+  const sx = Math.max(0, Math.min(width - 1, x));
+  const sy = Math.max(0, Math.min(height - 1, y));
+  const x0 = Math.floor(sx);
+  const y0 = Math.floor(sy);
   const x1 = Math.min(width - 1, x0 + 1);
   const y1 = Math.min(height - 1, y0 + 1);
-  const tx = x - x0;
-  const ty = y - y0;
+  const tx = sx - x0;
+  const ty = sy - y0;
 
   const topLeft = rgbaIndex(x0, y0, width);
   const topRight = rgbaIndex(x1, y0, width);
@@ -191,7 +190,18 @@ export function perspectiveWarp(
   if (!inverse) return out;
 
   for (let y = 0; y < height; y++) {
+    const centerY = y + 0.5;
     for (let x = 0; x < width; x++) {
+      // Pixel centers determine coverage, while colors stay aligned to integer coordinates.
+      const centerX = x + 0.5;
+      const cw = inverse[6] * centerX + inverse[7] * centerY + inverse[8];
+      if (!Number.isFinite(cw) || Math.abs(cw) < 1e-12) continue;
+
+      const cx = (inverse[0] * centerX + inverse[1] * centerY + inverse[2]) / cw * width;
+      const cy = (inverse[3] * centerX + inverse[4] * centerY + inverse[5]) / cw * height;
+      if (cx < -SAMPLING_EPSILON || cx > width + SAMPLING_EPSILON
+        || cy < -SAMPLING_EPSILON || cy > height + SAMPLING_EPSILON) continue;
+
       const denominator = inverse[6] * x + inverse[7] * y + inverse[8];
       if (!Number.isFinite(denominator) || Math.abs(denominator) < EPSILON) continue;
 

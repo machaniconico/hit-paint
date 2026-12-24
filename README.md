@@ -10,8 +10,22 @@ npm install
 npm run dev        # 開発サーバ (http://localhost:5173)
 npm run build      # 本番ビルド -> dist/
 npm run preview    # ビルド結果のプレビュー
-npm test           # vitest (521 tests)
+npm test           # vitest (1067 tests)
 npm run typecheck  # tsc --noEmit
+```
+
+### ワンクリック起動ショートカット
+
+依存導入〜開発サーバ起動〜ブラウザ表示までを一発で行うショートカットを同梱しています。
+
+```bash
+./start.sh         # WSL / Linux / macOS : npm install (初回のみ) -> dev サーバ -> ブラウザを開く
+./start.sh build   # 本番ビルド  /  ./start.sh preview でプレビュー
+```
+
+```bat
+start.cmd          :: Windows : 同上 (ダブルクリックでも起動可)
+start.cmd build    :: build / preview も同様
 ```
 
 ## 機能
@@ -36,6 +50,10 @@ npm run typecheck  # tsc --noEmit
 - **色調整・ヒストグラム** — `filters/curves`(制御点→256段LUT) / `filters/color-balance`
   (シャドウ/中間/ハイライト別RGBシフト + グラデーションマップ) / `filters/histogram`
   (度数集計・オートレベル・オートコントラスト、アルファ0除外・外れ値クリップ)。
+- **3D LUT カラーグレーディング** — 3次元LUTモデルとトライリニア補間適用(`color/lut` の `Lut3D`/`sampleLutTrilinear`/`applyLut`、
+  格子点厳密一致・α不変)、Adobe/IRIDAS `.cube` の読み書き(`io/cube` の `parseCubeLut`/`writeCubeLut`、
+  LUT_3D_SIZE/DOMAIN_MIN/MAX 対応・ラウンドトリップ)、組み込みプリセット手続き生成(`color/lut-presets` の
+  warm/cool/sepia/contrastS(S字トーン)/monochrome)。store/UI に `.cube`取込・プリセット選択・LUT適用(Undo対応)・`.cube`書き出しを配線。
 - **レイヤーマスク手描き** — 円形ブラシ(`tools/mask-paint` の `paintMaskDab`/`paintMaskStroke`、
   hardnessでエッジ硬さ、shape(round/soft の smoothstep)・flow を反映)でマスクを直接ペイント。
   UI の「マスク編集」トグル ON でブラシ描画がアクティブレイヤーのマスクに作用する(OFF 時は通常描画)。
@@ -54,9 +72,18 @@ npm run typecheck  # tsc --noEmit
 - **描画補助** — 対称・ミラー描画(`engine/symmetry` の水平/垂直/4分割/放射)、
   ブラシダイナミクス(`engine/brush-dynamics` の決定論的サイズ/不透明度ジッター・散布)、
   カラーパレットと配色ハーモニー生成(`color/palette` の補色/類似色/トライアド/テトラード)。
+- **ブラシダイナミクス拡張** — 1打点ごとのカラーダイナミクス(`engine/brush-color-dynamics` の HSV 決定論ジッタ+前景背景ブレンド、
+  全振幅0でバイト同一)、デュアルブラシ(`engine/dual-brush` の二次テクスチャで主ブラシαを multiply/subtract/min/screen 変調・非破壊)、
+  エアブラシ滞留ビルドアップ(`engine/airbrush` の指数飽和 `buildupAlpha`/`accumulateDwell`、滞留が長いほど濃く・上限飽和)。
+  `BrushSettings` に optional 追加し store の打点処理(色決定/αバッファ変調/被覆蓄積を純粋ヘルパに分離)へ配線、UI スライダ追加。未指定は従来とバイト同一。
 - **アニメーション** — コマ撮りフレームのタイムライン管理(`anim/timeline` の追加/複製/並べ替え)と
   オニオンスキン合成(前後フレームを低不透明度で重ねる)。store/UI 配線済み(フレーム追加・移動・
   削除・オニオン切替、フレーム間で画素バッファ非共有)。
+- **アニメーション書き出し&補間** — キーフレーム中割り(`anim/tween` の13種イージング linear/quad/cubic/sine/back
+  と `tweenFrames` で2フレーム間の opacity 等を補間生成)、アニメ GIF 書き出し(`io/gif` の `encodeGif`
+  = グローバルパレット量子化 + 可変長 LZW + NETSCAPE2.0 ループ拡張、自前 `decodeGifLzw` でラウンドトリップ検証)、
+  再生タイミング(`anim/playback` の `frameTimings`/`resolveFrameAt`、1回/ループ/往復(pingpong)モード)。
+  store/UI に中割り・GIF 書き出し・再生モード切替を配線(既存タイムライン挙動は不変)。
 - **色変換 / モーションブラー** — RGB↔HSL 変換と色温度・色合い調整(`color/convert`)、
   方向性モーションブラーと放射(ズーム)ブラー(`filters/motion-blur`)。
 - **アンシャープ / 色置換** — 輪郭強調のアンシャープマスク(`filters/unsharp`、threshold付き)、
@@ -75,14 +102,50 @@ npm run typecheck  # tsc --noEmit
   高輝度部の発光ブルーム(`filters/bloom`)。チャンネルミキサー(`filters/channel-mixer`)と
   クラリティ(`filters/clarity`)もフィルターメニューに配線済み。
 - **パス簡略化 / 変換** — Douglas-Peucker 簡略化と AABB/平行移動/拡縮ユーティリティ(`vector/simplify`)。
+- **ベクター幾何ツールキット** — パスの弧長パラメータ化(`vector/path-measure` の `pathLength`/`pointAtLength`/`tangentAtLength`/`pointsAlong`=等間隔配置)、
+  ストロークの塗り可能アウトライン化(`vector/stroke-outline` の `strokeToOutline`、cap=butt/round/square・join=miter/round/bevel・miterLimit、CW 単一閉リング)、
+  パスのアフィン変換(`vector/path-transform` の `Mat2x3`/`applyMatrixToPath`/`rotatePath`/`skewPath`/`mirrorPath`、制御点も同一行列で変換)。
+  store/UI に等間隔配置・アウトライン化・回転/スキュー/反転を配線(純粋ヘルパ分離・Undo対応・既存パス挙動不変)。
 - **変位マップ / ハーフトーン / ノイズ** — R/G を変位に使う displacement map(`filters/displace`、bilinear)、
   網点スクリーンのハーフトーン(`filters/halftone`)、決定論的な value noise/fbm 生成(`engine/perlin`)。
 - **色収差 / 油彩 / パース変形** — radial な色収差(`filters/chromatic`)、エッジ保持の油彩 Kuwahara(`filters/oil`)、
   ホモグラフィによる4点パースペクティブ変形(`tools/perspective`、逆写像 bilinear)。
+- **セルラーノイズ / デュオトーン / クロマキー** — 決定論的 Worley(F1)ノイズ(`engine/cellular`)、
+  輝度→2色マッピングのデュオトーン(`filters/duotone`)、色距離でアルファを抜くクロマキー(`filters/chromakey`)。
+- **スケッチ / 適応しきい値 / メッシュワープ** — color dodge 法の鉛筆スケッチ(`filters/sketch`)、
+  局所平均ベースの適応的2値化(`filters/adaptive-threshold`)、N×M 格子のメッシュワープ(`tools/mesh-warp`)。
+- **SVG書き出し / グラデ生成 / 自動WB** — shape/vector レイヤーの SVG エクスポート(`io/svg`)、
+  多段 linear/radial/conic グラデーション生成(`engine/gradient`)、gray-world 自動ホワイトバランス(`filters/white-balance`)。
+- **JSONプロジェクト / 代表色抽出 / 万華鏡** — 全レイヤーをポータブルな JSON で保存・復元(`io/project`、pixels/mask を base64 で round-trip)、
+  画像からの代表色スウォッチ抽出(`color/swatches`)、ラジアル対称の万華鏡マッピング(`tools/kaleidoscope`)。
+- **スプライトシート / 除霧 / クローンスタンプ** — アニメフレームの格子合成スプライトシート(`anim/sprite-sheet`)、
+  dark channel prior による除霧(`filters/dehaze`)、領域複製のクローンスタンプ(`tools/clone-stamp`、フォールオフ/不透明度)。
+- **ガイド / セレクティブカラー / テクスチャブラシ** — ガイド・グリッド・スナップ(`core/guides`)、
+  色域別 HSL 調整のセレクティブカラー(`filters/selective-color`)、テクスチャ/散布ブラシ先端生成(`engine/brush-texture`)。
+- **CLIP配布ブラシ(.sut)取り込み** — CLIP STUDIO の `.sut`(SQLite)を解析してブラシ設定を取り込み(`io/sut`、サイズ/不透明度/フロー/硬さ/間隔等を `BrushSettings` へマッピング)、
+  先端 PNG 画像を抽出(`io/sut-tip`、TAR/PNG スキャン)、名前付きブラシプリセットとして登録(`engine/brush-presets`)。CLIP 独自エンジンの完全再現ではなく近似取り込み。
+- **CLIP配布ブラシの実描画化** — 取り込んだ `.sut` の先端画像を実際の描画に反映。先端 PNG を 0..1 アルファ化(`engine/tip-stamp` の `pngRgbaToTipAlpha`、CLIP の黒=インク慣習対応)し、
+  最長辺=サイズでアスペクト保持スケール・回転・bilinear・max-combine でカバレッジへスタンプ(`stampTip`)、spacing 間隔で経路に連打(`engine/stroke-stamp`)。
+  筆圧カーブ(`io/sut-pressure`、署名 `[12][N][16]+float64BE`)をデコードしてサイズ/フローへ適用。SQLite 全体走査の偽陽性カーブは単調性ガード(`curveLooksLikePressureResponse`)で除外。
+  先端を持たない `.sut` は従来の数式ブラシにフォールバック(後方互換、バイト不変)。
+- **tip ブラシの描き味向上** — 先端画像のストローク方向追従回転 + 決定論的角度ジッタ(`engine/stroke-stamp` の `tipStampAngle`、seed/step ベースの自前 PRNG)、
+  散布/スプレー(`engine/tip-scatter` の `scatterOffsets`/`stampScatteredTip`、面積一様の円盤分布)。`.sut` の回転/スプレー設定を `BrushSettings`
+  (`tipAngle`/`tipScatter`/`tipScatterDensity` 等)へマッピングし、ライブ描画エンジンと UI(方向追従トグル・散布スライダ)に配線。tip 無しブラシはバイト不変。
+- **tip ブラシ忠実度の仕上げ** — `stampStroke` の分割呼び出しジッタ連続性(`stepIndexStart`/`nextStepIndex` で分割=一括一致)、
+  spray ON の `.sut` で散布が必ず効く density 写像(下限2)と基準回転/角度ジッタの UI スライダ、
+  筆圧 Effector の厳密スコープ抽出(`io/sut-pressure` の `findEffectorCurves`/`selectBrushPressureCurves`、前段 u32 レイアウト実ファイル検証済み・偽陽性を構造的に除外)、
+  対称描画での tip 回転鏡映(`engine/symmetry` の `mirrorPointsWithMeta`、flip/rotate メタで各ミラー点の実回転を導出)。
+- **tip ブラシ忠実度の最終仕上げ** — Effector カーブの (x,y) ペア正規化・等間隔再サンプル(`io/sut-pressure` の `resampleEffectorCurve`、非一様 x 配置のカーブ形状を正確化、`selectBrushPressureCurves({normalize})` で opt-in・既定はバイト同一)、
+  キラル(非対称)tip の真の鏡映(`engine/tip-stamp`/`engine/tip-scatter` の `flipX`、tip 空間横反転を回転前に合成・未指定はバイト同一)を store の対称描画へ配線(`flip→flipX` + pointRotation 幾何補正で回転済みスタンプの真の鏡像)、
+  基準回転スライダの負値/360超正規化(`App` の `normalizeDeg`、表示のみ・setBrush ラジアンは不変)。
 - **レイヤー効果(拡張)** — ドロップシャドウ/縁取り/光彩に加え、インナーシャドウと
   ベベル・エンボス(`core/layer-effects` の `innerShadow`/`bevelEmboss`、純粋関数・ソース内部限定)。
 - **減色 / リサンプル / パターン** — メディアンカット減色(`filters/quantize`、フィルターメニュー配線済み)、
   nearest/bilinear リサンプル(`tools/resample`)、繰り返しタイル塗りとシームレス化(`tools/pattern`)。
+- **テキストレイアウト強化** — 行折り返し+整列(`text/text-layout` の `layoutText`、maxWidth 語折り返し・left/center/right/justify 均等割付)、
+  テキストのパス追従(`text/text-on-path` の `layoutTextOnPath`、弧長配置+接線角度、`vector/path-measure` 連携)、
+  縦書き(`text/text-vertical` の `layoutVerticalText`、上→下・列右→左)。`TextLayerData` に `align`/`maxWidth`/`vertical`/`pathPoints` を追加し
+  `rasterizeTextLayer` が分岐描画(`renderPositionedGlyphs`)、UI 配線。拡張未指定は従来描画とバイト同一。
 - **ペンツール / 液状化 / トーン** — ベジェのペンツール(`tools`+`vector/path`、塗り/線で確定・選択尊重・Undo)、
   液状化ワープ(`tools/liquify` の push/bloat/pinch)、ヒストグラム等化とガンマ補正(`filters/tone`)。
 - **ビューポート** — パン(Shift/中ボタン/手のひら) / ホイールズーム / 回転対応の変換行列。
@@ -148,8 +211,8 @@ src/
   ビジュアル一致は要実機検証(headless テストは CPU フォールバックの parity のみ検証)。
 - グループ(フォルダ)は合成・モデル・CLIP 往復・編成ロジック(`group-ops` の reorder/reparent)に
   対応済みだが、UI 上のドラッグ&ドロップでの組み替えは未配線(操作はボタン/アクション経由)。
-- テキストは組み込みビットマップフォント。`text-layer` の再編集データ(`TextLayerData`)で文字・色・
-  サイズの再編集に対応し UI 配線済みだが、任意 TTF・ベクターフォントは未対応。
+- テキストは組み込みビットマップフォントと、日本語など未収録文字のローカルフォント描画に対応。
+  `TextLayerData` で文字・色・サイズを再編集できる。フォントファイルの読み込みとフォント指定は未対応。
 - 調整レイヤー(非破壊フィルター)・手描きマスク・変換・レイヤー効果・各種フィルターは
   モデル/ロジック/UI/(該当するものは)CLIP・PSD 往復まで配線済み。`.clip` の CSP 互換書き出しは対象外。
 - レイヤー効果(影/縁取り/光彩)は選択範囲ではなくレイヤーのアルファ形状を基準に適用する仕様。

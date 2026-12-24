@@ -1,4 +1,5 @@
 import type { RGBA } from '../types';
+import { clamp01 } from '../core/pixel-utils';
 
 export interface GradientStop {
   t: number;
@@ -20,12 +21,6 @@ interface RadialGradientOptions {
   radius: number;
   stops: GradientStop[];
   mask?: Uint8ClampedArray | null;
-}
-
-function clamp01(v: number): number {
-  if (v <= 0) return 0;
-  if (v >= 1) return 1;
-  return v;
 }
 
 function lerp(a: number, b: number, t: number): number {

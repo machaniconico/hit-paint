@@ -1,3 +1,12 @@
+import { normalizedGaussianKernel } from './gaussian-kernel';
+import {
+  clampByte as clamp255,
+  clampCoord,
+  maskCoverage,
+  rgbIndex,
+  rgbaIndex,
+} from './pixel-utils';
+
 export interface UnsharpMaskOptions {
   amount: number;
   radius: number;
@@ -5,30 +14,6 @@ export interface UnsharpMaskOptions {
 }
 
 type Mask = Uint8ClampedArray | null | undefined;
-
-function clamp255(value: number): number {
-  if (value <= 0) return 0;
-  if (value >= 255) return 255;
-  return Math.round(value);
-}
-
-function clampCoord(value: number, max: number): number {
-  if (value <= 0) return 0;
-  if (value >= max) return max;
-  return value;
-}
-
-function rgbaIndex(x: number, y: number, width: number): number {
-  return (y * width + x) * 4;
-}
-
-function rgbIndex(x: number, y: number, width: number): number {
-  return (y * width + x) * 3;
-}
-
-function maskCoverage(mask: Mask, pixel: number): number {
-  return mask ? (mask[pixel] ?? 0) / 255 : 1;
-}
 
 function clampThreshold(value: number | undefined): number {
   if (value === undefined || !Number.isFinite(value) || value <= 0) return 0;
@@ -39,16 +24,7 @@ function clampThreshold(value: number | undefined): number {
 function gaussianKernel(radius: number): number[] {
   const sampleRadius = Math.max(1, Math.ceil(radius * 3));
   const sigma = Math.max(0.0001, radius);
-  const weights: number[] = [];
-  let total = 0;
-
-  for (let i = -sampleRadius; i <= sampleRadius; i++) {
-    const weight = Math.exp(-(i * i) / (2 * sigma * sigma));
-    weights.push(weight);
-    total += weight;
-  }
-
-  return weights.map((weight) => weight / total);
+  return normalizedGaussianKernel(sampleRadius, sigma);
 }
 
 function blurredRgb(source: Uint8ClampedArray, width: number, height: number, radius: number): Float64Array {

@@ -28,7 +28,22 @@ function positiveSize(value: number, name: string): number {
   return size;
 }
 
-function copyMappedBuffer(
+export function mappedOverlap(
+  sourceWidth: number,
+  sourceHeight: number,
+  destWidth: number,
+  destHeight: number,
+  offsetX: number,
+  offsetY: number,
+): CropRect | null {
+  const x = Math.max(0, -offsetX);
+  const y = Math.max(0, -offsetY);
+  const right = Math.min(sourceWidth, destWidth - offsetX);
+  const bottom = Math.min(sourceHeight, destHeight - offsetY);
+  return x < right && y < bottom ? { x, y, w: right - x, h: bottom - y } : null;
+}
+
+export function copyMappedBuffer(
   source: Uint8ClampedArray,
   sourceWidth: number,
   sourceHeight: number,
@@ -39,20 +54,14 @@ function copyMappedBuffer(
   offsetY: number,
 ): Uint8ClampedArray {
   const dest = new Uint8ClampedArray(destWidth * destHeight * channels);
-  const startSourceX = Math.max(0, -offsetX);
-  const startSourceY = Math.max(0, -offsetY);
-  const endSourceX = Math.min(sourceWidth, destWidth - offsetX);
-  const endSourceY = Math.min(sourceHeight, destHeight - offsetY);
+  const overlap = mappedOverlap(sourceWidth, sourceHeight, destWidth, destHeight, offsetX, offsetY);
+  if (!overlap) return dest;
 
-  if (startSourceX >= endSourceX || startSourceY >= endSourceY) {
-    return dest;
-  }
-
-  const rowLength = (endSourceX - startSourceX) * channels;
-  for (let sy = startSourceY; sy < endSourceY; sy += 1) {
-    const dy = sy + offsetY;
-    const sourceStart = (sy * sourceWidth + startSourceX) * channels;
-    const destStart = (dy * destWidth + startSourceX + offsetX) * channels;
+  const { x, y, w, h } = overlap;
+  const rowLength = w * channels;
+  for (let sy = y; sy < y + h; sy += 1) {
+    const sourceStart = (sy * sourceWidth + x) * channels;
+    const destStart = ((sy + offsetY) * destWidth + x + offsetX) * channels;
     dest.set(source.subarray(sourceStart, sourceStart + rowLength), destStart);
   }
 
@@ -81,23 +90,6 @@ function mapLayer(
   };
 }
 
-function mapSelection(
-  selection: Selection | null,
-  sourceWidth: number,
-  sourceHeight: number,
-  destWidth: number,
-  destHeight: number,
-  offsetX: number,
-  offsetY: number,
-): Selection | null {
-  if (!selection) return null;
-  return {
-    width: destWidth,
-    height: destHeight,
-    mask: copyMappedBuffer(selection.mask, sourceWidth, sourceHeight, destWidth, destHeight, 1, offsetX, offsetY),
-  };
-}
-
 function mappedDocument(
   doc: PaintDocument,
   destWidth: number,
@@ -105,6 +97,12 @@ function mappedDocument(
   offsetX: number,
   offsetY: number,
 ): PaintDocument {
+  const mapSelection = <T extends Selection>(selection: T): T => ({
+    ...selection,
+    width: destWidth,
+    height: destHeight,
+    mask: copyMappedBuffer(selection.mask, doc.width, doc.height, destWidth, destHeight, 1, offsetX, offsetY),
+  });
   return {
     ...doc,
     width: destWidth,
@@ -112,7 +110,8 @@ function mappedDocument(
     layers: doc.layers.map((layer) =>
       mapLayer(layer, doc.width, doc.height, destWidth, destHeight, offsetX, offsetY),
     ),
-    selection: mapSelection(doc.selection, doc.width, doc.height, destWidth, destHeight, offsetX, offsetY),
+    selection: doc.selection && mapSelection(doc.selection),
+    savedSelections: doc.savedSelections?.map(mapSelection),
   };
 }
 

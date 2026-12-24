@@ -1,0 +1,47 @@
+/* UI-03 ステージ上の入力: text ツールの入力欄と、ドラッグ中のガイド。 */
+
+.canvas-text-popover {
+  position: absolute; z-index: 5;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
+  max-width: calc(100% - 8px);
+  padding: 6px;
+  background: var(--studio-surface); color: var(--studio-text);
+  border: 1px solid var(--studio-border); border-radius: 6px;
+  box-shadow: 0 6px 18px var(--studio-bg);
+}
+.canvas-text-popover input {
+  /* 狭いステージ(124px 幅等)でも切れないよう、縮んで折り返す。 */
+  width: 180px; min-width: 0; flex: 1 1 72px;
+  background: var(--studio-panel); color: var(--studio-text);
+  border: 1px solid var(--studio-control-border); border-radius: 4px;
+  padding: 4px 6px; font-size: 13px;
+}
+.canvas-text-popover button {
+  flex: 0 0 auto;
+  background: var(--studio-panel-2); color: var(--studio-text);
+  border: 1px solid var(--studio-border); border-radius: 4px;
+  padding: 4px 10px; font-size: 13px; cursor: pointer;
+}
+.canvas-text-popover .canvas-text-confirm { color: var(--studio-accent); border-color: var(--studio-accent); }
+.canvas-text-popover button:hover { border-color: var(--studio-accent); }
+.canvas-text-popover input:focus-visible,
+.canvas-text-popover button:focus-visible { outline: 2px solid var(--studio-accent); outline-offset: 1px; }
+@media (pointer: coarse) {
+  /* タッチでは入力欄・確定/取消ボタンとも 44px 四方を保証する(NF-04)。 */
+  .canvas-text-popover button { min-width: 44px; min-height: 44px; }
+  .canvas-text-popover input { min-height: 44px; }
+}
+
+/* ガイドは操作を奪わない。明暗 2 重線で、白・黒・灰のどの絵の上でも見える。アニメーションは付けない。 */
+.stage-drag-overlay {
+  position: absolute; inset: 0;
+  width: 100%; height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+.stage-drag-overlay line,
+.stage-drag-overlay ellipse { fill: none; }
+.stage-drag-overlay .guide-dark { stroke: var(--studio-bg); stroke-width: 3; }
+.stage-drag-overlay .guide-light { stroke: var(--studio-text); stroke-width: 1.5; }
+.stage-drag-overlay ellipse.guide-light { stroke-dasharray: 6 4; }
+.stage-drag-overlay .guide-handle { fill: var(--studio-text); stroke: var(--studio-bg); stroke-width: 1.5; }

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 
-import { createTextLayer } from '../src/core/document';
+import { createTextLayer } from '../src/domain/layer-factories';
 import { useStore } from '../src/state/store';
 import { createTextLayerData } from '../src/text/text-layer';
 import type { RGBA } from '../src/types';

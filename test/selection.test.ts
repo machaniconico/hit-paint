@@ -93,6 +93,22 @@ describe('lassoSelection', () => {
     expect(sel.mask[11 * 12 + 11]).toBe(0);
   });
 
+  it('自己交差と半画素の頂点で従来の偶奇境界を保つ', () => {
+    const { mask } = lassoSelection(5, 5, [
+      { x: 0, y: 0.5 },
+      { x: 4, y: 3.5 },
+      { x: 0, y: 3.5 },
+      { x: 4, y: 0.5 },
+    ]);
+    expect(Array.from(mask)).toEqual([
+      255, 255, 255, 255, 0,
+      0, 0, 255, 0, 0,
+      0, 0, 255, 0, 0,
+      0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0,
+    ]);
+  });
+
   it('頂点が 2 点以下なら空の選択を返す', () => {
     const sel = lassoSelection(10, 10, [{ x: 0, y: 0 }, { x: 5, y: 5 }]);
     expect(isEmpty(sel)).toBe(true);

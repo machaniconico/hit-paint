@@ -1,11 +1,15 @@
+import {
+  blendFiniteChannel as blendChannel,
+  luma as luminance,
+  maskCoverage,
+} from './pixel-utils';
+
 export interface HalftoneOptions {
   cellSize: number;
   angle?: number;
   grayscale?: boolean;
   mask?: Uint8ClampedArray | null;
 }
-
-type Mask = Uint8ClampedArray | null | undefined;
 
 interface CellStats {
   count: number;
@@ -18,30 +22,6 @@ interface CellStats {
 interface GridPoint {
   x: number;
   y: number;
-}
-
-function clamp255(value: number): number {
-  if (!Number.isFinite(value) || value <= 0) return 0;
-  if (value >= 255) return 255;
-  return Math.round(value);
-}
-
-function rgbaIndex(x: number, y: number, width: number): number {
-  return (y * width + x) * 4;
-}
-
-function maskCoverage(mask: Mask, pixel: number): number {
-  return mask ? (mask[pixel] ?? 0) / 255 : 1;
-}
-
-function blendChannel(original: number, filtered: number, coverage: number): number {
-  if (coverage <= 0) return original;
-  if (coverage >= 1) return clamp255(filtered);
-  return clamp255(original + (filtered - original) * coverage);
-}
-
-function luminance(r: number, g: number, b: number): number {
-  return 0.299 * r + 0.587 * g + 0.114 * b;
 }
 
 function cellKey(x: number, y: number): string {

@@ -1,0 +1,38 @@
+/* レスポンシブ配置。StudioShell のパネル幅計算にも同じ境界を使う。 */
+.rightpanel[hidden] { display: none; }
+.leftpanel[hidden] { display: none; }
+.ex-dock-backdrop { display: none; }
+
+.leftpanel[data-left-overlay] {
+  position: fixed; top: 0; bottom: 0; left: var(--toolbar-w, 52px); z-index: 38;
+  max-width: calc(100vw - var(--toolbar-w, 52px)); box-shadow: 3px 0 0 var(--studio-border);
+}
+/* 反転時は、EX ドックを除いた .app の右端を基準にする。 */
+.studio-shell[data-handed="left"] .app { position: relative; }
+.studio-shell[data-handed="left"] .leftpanel[data-left-overlay] {
+  position: absolute; left: auto; right: var(--toolbar-w, 52px);
+  max-width: calc(100% - var(--toolbar-w, 52px)); box-shadow: -3px 0 0 var(--studio-border);
+}
+
+/* ドロワーがメニューに重なる幅でも、切替ボタンは手前に残す。 */
+.app[data-left-drawer-open] .menubar { z-index: auto; }
+.app[data-left-drawer-open] .menu-list { z-index: 39; }
+.app[data-left-drawer-open] .handed-toggle,
+.app[data-left-drawer-open] .tool-props-toggle { position: relative; z-index: 39; }
+.leftpanel .leftpanel-close { align-self: flex-start; margin: 6px; min-width: 44px; min-height: 44px; font-size: 20px; }
+
+/* 761px から 1100px: 開いた EX ドックが右の列を引き継ぎ、ステージを 440px 以上残す。 */
+@media (min-width: 761px) and (max-width: 1100px) {
+  .studio-shell[data-ex-open] .rightpanel,
+  .studio-shell[data-ex-open] .menubar .inspector-toggle { display: none; }
+}
+
+/* 760px 以下: ドックの重ね表示は tokens.css。背面は暗くして押すと閉じる。 */
+@media (max-width: 760px) {
+  /* この幅ではツールバーの保存幅を適用しない。 */
+  .leftpanel[data-left-overlay] { --toolbar-w: 52px; }
+  .ex-dock-backdrop {
+    display: block; position: fixed; inset: 0; z-index: 39;
+    background: var(--studio-bg); opacity: 0.6;
+  }
+}

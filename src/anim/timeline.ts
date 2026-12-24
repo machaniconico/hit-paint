@@ -1,16 +1,6 @@
-import type { Layer, RGBA } from '../types';
+import type { Frame, Layer, RGBA, Timeline } from '../types';
 
-export interface Frame {
-  id: string;
-  layers: Layer[];
-  durationMs: number;
-}
-
-export interface Timeline {
-  frames: Frame[];
-  currentIndex: number;
-  fps: number;
-}
+export type { Frame, Timeline } from '../types';
 
 export interface OnionSkinOptions {
   prevOpacity?: number;

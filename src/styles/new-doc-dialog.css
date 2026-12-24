@@ -1,0 +1,149 @@
+/* 新規作成ダイアログ(Dark Graphite)。NewDocumentDialog と一緒に遅延読込する。 */
+.new-doc-backdrop {
+  position: fixed; inset: 0; z-index: 1000;
+  display: flex; align-items: center; justify-content: center; padding: 16px;
+  background-color: color-mix(in srgb, var(--studio-bg) 78%, transparent);
+}
+
+.new-doc-dialog {
+  display: flex; flex-direction: column; width: min(860px, 100%); max-height: 100%; overflow: hidden;
+  background-color: var(--studio-surface); color: var(--studio-text);
+  border: 1px solid var(--studio-control-border); border-radius: 6px; font-size: 12px;
+  animation: new-doc-enter 160ms ease-out;
+}
+.new-doc-dialog:focus-visible { outline: 2px solid var(--studio-accent); outline-offset: -2px; }
+.new-doc-dialog form { display: flex; flex-direction: column; min-height: 0; }
+.new-doc-dialog p, .new-doc-dialog dl, .new-doc-dialog dd, .new-doc-dialog h2 { margin: 0; }
+
+@keyframes new-doc-enter {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* ---- ヘッダ: 見出し + 用途タブ + 閉じる ---- */
+.new-doc-header {
+  display: flex; align-items: center; gap: 12px; padding: 8px 12px;
+  border-bottom: 1px solid var(--studio-border);
+}
+.new-doc-header h2 { font-size: 14px; white-space: nowrap; }
+.new-doc-tabs { display: flex; flex: 1; flex-wrap: wrap; gap: 2px; min-width: 0; }
+.new-doc-tabs button {
+  min-height: 28px; padding: 4px 10px; cursor: pointer; font: inherit;
+  background: none; color: var(--studio-muted); border: 1px solid transparent; border-radius: 4px;
+}
+.new-doc-tabs button:hover { color: var(--studio-text); }
+.new-doc-tabs button[aria-selected="true"] {
+  color: var(--studio-text); background-color: var(--studio-active-bg); border-color: var(--studio-accent);
+}
+
+/* ---- 本体: 設定 + プレビュー ---- */
+.new-doc-body {
+  display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 16px;
+  padding: 12px; min-height: 0; overflow-y: auto;
+}
+.new-doc-settings, .new-doc-preview { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+
+.new-doc-presets { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 6px; }
+.new-doc-presets button {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-height: 44px; padding: 6px 8px;
+  text-align: left; cursor: pointer; font: inherit;
+  background-color: var(--studio-panel); color: var(--studio-text);
+  border: 1px solid var(--studio-border); border-radius: 4px;
+}
+.new-doc-presets button:hover { border-color: var(--studio-accent); }
+.new-doc-presets button[aria-pressed="true"] { background-color: var(--studio-active-bg); border-color: var(--studio-accent); }
+.new-doc-preset-meta { font-size: 11px; color: var(--studio-muted); font-variant-numeric: tabular-nums; word-break: keep-all; }
+
+.new-doc-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+.new-doc-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.new-doc-row .new-doc-field { flex: 1 1 88px; }
+.new-doc-row .new-doc-unit { flex: 0 0 72px; }
+.new-doc-row .new-doc-dpi, .new-doc-row .new-doc-pages { flex: 0 0 104px; }
+.new-doc-dialog .new-doc-field input, .new-doc-dialog .new-doc-field select {
+  width: 100%; min-width: 0; min-height: 28px; font-variant-numeric: tabular-nums;
+}
+.new-doc-dialog .new-doc-field input[aria-invalid="true"] { border-color: var(--studio-danger); }
+.new-doc-group { display: flex; flex-direction: column; gap: 4px; }
+.new-doc-caption { font-size: 11px; color: var(--studio-muted); }
+
+.new-doc-segmented { display: flex; flex-wrap: wrap; gap: 2px; }
+.new-doc-segmented button, .new-doc-button, .new-doc-icon {
+  min-height: 28px; padding: 4px 10px; cursor: pointer; font: inherit; font-variant-numeric: tabular-nums;
+  background-color: var(--studio-panel-2); color: var(--studio-text);
+  border: 1px solid var(--studio-border); border-radius: 4px;
+}
+.new-doc-segmented button:hover, .new-doc-button:hover, .new-doc-icon:hover { border-color: var(--studio-accent); }
+.new-doc-segmented button[aria-pressed="true"] { background-color: var(--studio-active-bg); border-color: var(--studio-accent); }
+.new-doc-icon { display: grid; flex: none; place-items: center; min-width: 28px; padding: 4px; }
+
+.new-doc-color {
+  width: 44px; height: 28px; padding: 0; cursor: pointer;
+  background: none; border: 1px solid var(--studio-control-border); border-radius: 4px;
+}
+.new-doc-check { display: flex; align-items: center; gap: 6px; min-height: 28px; cursor: pointer; }
+.new-doc-manga {
+  display: flex; flex-direction: column; gap: 8px; padding: 8px;
+  border: 1px solid var(--studio-border); border-radius: 4px;
+}
+
+.new-doc-tabs button:focus-visible, .new-doc-presets button:focus-visible, .new-doc-segmented button:focus-visible,
+.new-doc-button:focus-visible, .new-doc-icon:focus-visible, .new-doc-color:focus-visible {
+  outline: 2px solid var(--studio-accent); outline-offset: 1px;
+}
+
+/* ---- プレビュー ---- */
+.new-doc-matte {
+  height: 240px; padding: 16px;
+  background-color: var(--studio-bg); border: 1px solid var(--studio-border); border-radius: 4px;
+}
+.new-doc-canvas { display: block; width: 100%; height: 100%; }
+.new-doc-paper-edge { fill: none; stroke: var(--studio-control-border); stroke-width: 1px; }
+.new-doc-checker-light { fill: var(--studio-text); }
+.new-doc-checker-dark { fill: var(--studio-muted); }
+/* 線の色はガイドレイヤーと同じ値を SVG 属性で渡す。基本枠だけアクセント色。 */
+.new-doc-guides rect, .new-doc-guides line { fill: none; stroke-width: 1px; }
+.new-doc-guides .new-doc-guide-inner { stroke: var(--studio-accent); }
+.new-doc-guides .new-doc-spine { fill: var(--studio-accent); stroke: none; }
+
+.new-doc-readout { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; }
+.new-doc-readout dt { color: var(--studio-muted); }
+.new-doc-readout dd { text-align: right; }
+.new-doc-warnings { display: flex; flex-direction: column; gap: 4px; }
+.new-doc-warning {
+  padding: 4px 8px; color: var(--studio-warn); border: 1px solid var(--studio-warn); border-radius: 4px;
+}
+.new-doc-error { color: var(--studio-danger); }
+.new-doc-failure { padding: 0 12px 8px; }
+
+/* ---- フッタ ---- */
+.new-doc-footer {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px;
+  padding: 8px 12px; border-top: 1px solid var(--studio-border);
+}
+.new-doc-note { flex: 1 1 220px; font-size: 11px; color: var(--studio-muted); }
+.new-doc-button { min-width: 96px; }
+.new-doc-button.new-doc-primary {
+  background-color: var(--studio-accent-strong); border-color: var(--studio-accent); color: var(--studio-on-accent);
+}
+.new-doc-button:disabled { opacity: 0.45; cursor: default; }
+
+/* 狭い幅は 1 列に積む。タブは見出しの下の段へ折り返す。 */
+@media (max-width: 760px) {
+  .new-doc-backdrop { padding: 8px; }
+  .new-doc-header { flex-wrap: wrap; }
+  .new-doc-header h2 { flex: 1; }
+  .new-doc-tabs { order: 1; flex-basis: 100%; }
+  .new-doc-body { grid-template-columns: minmax(0, 1fr); }
+  .new-doc-matte { height: 180px; }
+}
+
+@media (pointer: coarse) {
+  .new-doc-tabs button, .new-doc-segmented button, .new-doc-button, .new-doc-icon, .new-doc-check { min-height: 44px; }
+  .new-doc-segmented button, .new-doc-icon { min-width: 44px; }
+  .new-doc-color { width: 44px; height: 44px; }
+  .new-doc-dialog .new-doc-field input, .new-doc-dialog .new-doc-field select { min-height: 44px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .new-doc-dialog { animation: none; }
+}

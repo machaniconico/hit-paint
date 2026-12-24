@@ -1,3 +1,10 @@
+import {
+  blendChannel,
+  clampByte as clamp255,
+  maskCoverage,
+  pixelCount,
+} from './pixel-utils';
+
 type Mask = Uint8ClampedArray | null | undefined;
 
 export interface AddNoiseOptions {
@@ -18,26 +25,6 @@ const BAYER_4X4 = [
   3, 11, 1, 9,
   15, 7, 13, 5,
 ];
-
-function clamp255(value: number): number {
-  if (value <= 0) return 0;
-  if (value >= 255) return 255;
-  return Math.round(value);
-}
-
-function pixelCount(pixels: Uint8ClampedArray, width: number, height: number): number {
-  return Math.max(0, Math.min(width * height, Math.floor(pixels.length / 4)));
-}
-
-function maskCoverage(mask: Mask, pixel: number): number {
-  return mask ? (mask[pixel] ?? 0) / 255 : 1;
-}
-
-function blendChannel(original: number, filtered: number, coverage: number): number {
-  if (coverage <= 0) return original;
-  if (coverage >= 1) return clamp255(filtered);
-  return clamp255(original + (filtered - original) * coverage);
-}
 
 function clampAmount(amount: number): number {
   if (!Number.isFinite(amount) || amount <= 0) return 0;

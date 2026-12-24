@@ -1,16 +1,29 @@
-import type { AdjustmentSpec, Layer, LayerId, PaintDocument, RGBA } from '../types';
-import type { TextLayerData } from '../text/text-layer';
-import { rasterizeTextLayer } from '../text/text-layer';
-import type { ShapeData } from '../vector/shape';
-import { rasterizeShape } from '../vector/shape';
-import type { VectorLayerData } from '../vector/vector-layer';
-import { rasterizeVectorLayer } from '../vector/vector-layer';
+import type {
+  AdjustmentSpec,
+  Layer,
+  LayerId,
+  PaintDocument,
+  RGBA,
+} from '../types';
 
 let _counter = 0;
 /** Deterministic-ish unique id (avoids Math.random for testability). */
 export function uid(prefix = 'id'): string {
   _counter += 1;
   return `${prefix}_${Date.now().toString(36)}_${_counter}`;
+}
+
+function createLayer(kind: Layer['kind'], name: string, idPrefix: string): Layer {
+  return {
+    id: uid(idPrefix),
+    name,
+    kind,
+    visible: true,
+    opacity: 1,
+    blendMode: 'normal',
+    locked: false,
+    clipping: false,
+  };
 }
 
 export function createRasterLayer(
@@ -28,77 +41,9 @@ export function createRasterLayer(
       pixels[i + 3] = fill.a;
     }
   }
-  return {
-    id: uid('layer'),
-    name,
-    kind: 'raster',
-    visible: true,
-    opacity: 1,
-    blendMode: 'normal',
-    locked: false,
-    clipping: false,
-    pixels,
-  };
-}
-
-export function createTextLayer(
-  width: number,
-  height: number,
-  data: TextLayerData,
-  name = 'テキスト',
-): Layer {
-  return {
-    id: uid('text'),
-    name,
-    kind: 'raster',
-    visible: true,
-    opacity: 1,
-    blendMode: 'normal',
-    locked: false,
-    clipping: false,
-    pixels: rasterizeTextLayer(data, width, height),
-    textData: data,
-  };
-}
-
-export function createShapeLayer(
-  width: number,
-  height: number,
-  data: ShapeData,
-  name = 'シェイプ',
-): Layer {
-  return {
-    id: uid('shape'),
-    name,
-    kind: 'raster',
-    visible: true,
-    opacity: 1,
-    blendMode: 'normal',
-    locked: false,
-    clipping: false,
-    pixels: rasterizeShape(data, width, height),
-    shapeData: data,
-  };
-}
-
-export function createVectorLayer(
-  width: number,
-  height: number,
-  data: VectorLayerData,
-  name = 'ベクター',
-): Layer {
-  return {
-    id: uid('vector'),
-    name,
-    kind: 'raster',
-    visible: true,
-    opacity: 1,
-    blendMode: 'normal',
-    locked: false,
-    clipping: false,
-    pixels: rasterizeVectorLayer(data, width, height),
-    vectorData: data,
-  };
+  const layer = createLayer('raster', name, 'layer');
+  layer.pixels = pixels;
+  return layer;
 }
 
 export function createLayerMask(width: number, height: number, fill = 255): Uint8ClampedArray {
@@ -108,17 +53,9 @@ export function createLayerMask(width: number, height: number, fill = 255): Uint
 }
 
 export function createGroupLayer(name = 'グループ', children: LayerId[] = []): Layer {
-  return {
-    id: uid('group'),
-    name,
-    kind: 'group',
-    visible: true,
-    opacity: 1,
-    blendMode: 'normal',
-    locked: false,
-    clipping: false,
-    children,
-  };
+  const layer = createLayer('group', name, 'group');
+  layer.children = children;
+  return layer;
 }
 
 export function createAdjustmentLayer(
@@ -126,17 +63,9 @@ export function createAdjustmentLayer(
   opts?: Record<string, number>,
   name = '調整レイヤー',
 ): Layer {
-  return {
-    id: uid('adjustment'),
-    name,
-    kind: 'adjustment',
-    visible: true,
-    opacity: 1,
-    blendMode: 'normal',
-    locked: false,
-    clipping: false,
-    adjustment: { type, opts },
-  };
+  const layer = createLayer('adjustment', name, 'adjustment');
+  layer.adjustment = { type, opts };
+  return layer;
 }
 
 export function createDocument(

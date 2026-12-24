@@ -1,6 +1,6 @@
 import type { Layer, RGBA } from '../types';
+import { clamp01 } from '../core/pixel-utils';
 import {
-  flattenPath,
   rasterizeDashedStroke,
   rasterizeFill,
   rasterizeStroke,
@@ -10,23 +10,9 @@ import {
 
 export type { PathPoint, VectorPath } from './path';
 
-export interface VectorStroke {
-  color: RGBA;
-  width: number;
-  dash?: number[];
-  dashArray?: number[];
-  dashOffset?: number;
-}
+import type { VectorLayerData, VectorStroke, VectorSubpath } from '../types';
 
-export interface VectorSubpath {
-  path: VectorPath;
-  fill?: RGBA | null;
-  stroke?: VectorStroke | null;
-}
-
-export interface VectorLayerData {
-  subpaths: VectorSubpath[];
-}
+export type { VectorLayerData, VectorStroke, VectorSubpath } from '../types';
 
 export type VectorRasterLayer = Layer & {
   kind: 'raster';
@@ -44,12 +30,6 @@ const DEFAULT_VECTOR_LAYER_DATA: VectorLayerData = {
   subpaths: [],
 };
 
-function clamp01(v: number): number {
-  if (v <= 0) return 0;
-  if (v >= 1) return 1;
-  return v;
-}
-
 function clampByte(v: number): number {
   if (v <= 0) return 0;
   if (v >= 255) return 255;
@@ -62,12 +42,7 @@ function wholePx(v: number): number {
 }
 
 function cloneColor(color: RGBA): RGBA {
-  return {
-    r: color.r,
-    g: color.g,
-    b: color.b,
-    a: color.a,
-  };
+  return { ...color };
 }
 
 function clonePoint(point: PathPoint): PathPoint {
@@ -110,14 +85,6 @@ function sourceOver(
   const dstA = pixels[i + 3] / 255;
   const outA = srcA + dstA * (1 - srcA);
 
-  if (outA <= 0) {
-    pixels[i] = 0;
-    pixels[i + 1] = 0;
-    pixels[i + 2] = 0;
-    pixels[i + 3] = 0;
-    return;
-  }
-
   const dstScale = dstA * (1 - srcA);
   pixels[i] = (clampByte(color.r) * srcA + pixels[i] * dstScale) / outA;
   pixels[i + 1] = (clampByte(color.g) * srcA + pixels[i + 1] * dstScale) / outA;
@@ -125,15 +92,55 @@ function sourceOver(
   pixels[i + 3] = outA * 255;
 }
 
-function compositeCoverage(
+/**
+ * パスの外接矩形(+pad)だけの被覆マスクを作って合成する。用紙全面のマスクを subpath ごとに
+ * 確保すると、大きな原稿 × 多数のパスで秒単位の停止になる。整数の平行移動なので被覆は変わらない。
+ */
+function compositeLocal(
   pixels: Uint8ClampedArray,
-  coverageMask: Uint8ClampedArray,
+  width: number,
+  height: number,
+  path: VectorPath,
+  pad: number,
   color: RGBA,
+  coverageOf: (local: VectorPath, w: number, h: number) => Uint8ClampedArray,
 ): void {
-  for (let p = 0; p < coverageMask.length; p++) {
-    const coverage = coverageMask[p] / 255;
-    if (coverage <= 0) continue;
-    sourceOver(pixels, p * 4, color, coverage);
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  // ベジェは制御点の凸包に収まる。比較は NaN を無視する。
+  for (const p of path.points) {
+    for (const x of [p.x, p.inX!, p.outX!]) {
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+    }
+    for (const y of [p.y, p.inY!, p.outY!]) {
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+  }
+  const left = Math.max(0, Math.floor(minX - pad));
+  const top = Math.max(0, Math.floor(minY - pad));
+  const w = Math.min(width, Math.ceil(maxX + pad)) - left;
+  const h = Math.min(height, Math.ceil(maxY + pad)) - top;
+  if (!(w > 0 && h > 0)) return;
+
+  const shift = (v: number | undefined, by: number) => (v === undefined ? v : v - by);
+  const coverage = coverageOf({
+    closed: path.closed,
+    points: path.points.map((p) => ({
+      ...p,
+      x: p.x - left,
+      y: p.y - top,
+      inX: shift(p.inX, left),
+      inY: shift(p.inY, top),
+      outX: shift(p.outX, left),
+      outY: shift(p.outY, top),
+    })),
+  }, w, h);
+  for (let i = 0; i < coverage.length; i++) {
+    if (coverage[i]) sourceOver(pixels, ((top + ((i / w) | 0)) * width + left + (i % w)) * 4, color, coverage[i] / 255);
   }
 }
 
@@ -156,8 +163,20 @@ function strokeDash(stroke: VectorStroke): number[] | undefined {
   return stroke.dashArray ?? stroke.dash;
 }
 
-function hasGeometry(path: VectorPath): boolean {
-  return flattenPath(path).length > 0;
+/** 点ごとの筆圧/不透明度を持つストロークの被覆を返す実装(遅延チャンクが登録する)。 */
+export type PressureStrokeMask = (path: VectorPath, stroke: VectorStroke, w: number, h: number) => Uint8ClampedArray;
+
+export let pressureOutline: ((path: VectorPath, stroke: VectorStroke) => VectorPath[] | undefined) | undefined;
+let pressureStrokeMask: PressureStrokeMask | undefined;
+
+/**
+ * 筆圧ストローク実装を登録する。実装本体(ベジェ・弧長補間・破線)は初期 JS 予算を守るため
+ * 遅延チャンク vector/pressure-vector に置き、その読み込み時にここへ登録される。
+ * ベクターレイヤーを編集する UI(ActiveLayerInspectors / ExStudioDock)はこのモジュールを読み込む。
+ */
+export function setPressureStrokeMask(fn: PressureStrokeMask | undefined, outline?: typeof pressureOutline): void {
+  pressureOutline = outline;
+  pressureStrokeMask = fn;
 }
 
 export function createVectorLayerData(partial: Partial<VectorLayerData> = {}): VectorLayerData {
@@ -185,6 +204,10 @@ export function addSubpath(data: VectorLayerData, subpath: VectorSubpath): Vecto
   };
 }
 
+/**
+ * ベクターレイヤーを RGBA へ再ラスタライズする(製品経路の入口)。
+ * subpaths の順に各パスの fill → stroke を合成する。筆圧/不透明度付きのパスは登録済みの筆圧実装を使う。
+ */
 export function rasterizeVectorLayer(
   data: VectorLayerData,
   w: number,
@@ -198,18 +221,31 @@ export function rasterizeVectorLayer(
 
   for (const subpath of data.subpaths) {
     const path = subpath.path;
-    if (!hasGeometry(path)) continue;
+    if (path.points.length === 0) continue;
 
     if (subpath.fill && path.closed) {
-      compositeCoverage(pixels, rasterizeFill(path, width, height), subpath.fill);
+      compositeLocal(pixels, width, height, path, 1, subpath.fill, rasterizeFill);
     }
 
-    if (subpath.stroke) {
-      const dash = strokeDash(subpath.stroke);
-      const coverage = dash !== undefined
-        ? rasterizeDashedStroke(path, width, height, subpath.stroke.width, dash, subpath.stroke.dashOffset)
-        : rasterizeStroke(path, width, height, subpath.stroke.width);
-      compositeCoverage(pixels, coverage, subpath.stroke.color);
+    const { stroke } = subpath;
+    // 全点 opacity 0 の線は筆圧実装の読込前後どちらでも描かない
+    if (stroke && path.points.some((p) => p.opacity !== 0)) {
+      const dash = strokeDash(stroke);
+      // 筆圧/不透明度付きの点を含むパスは登録済み実装へ(同じ subpath 順・fill の後に合成)。
+      const pressured = pressureStrokeMask && (stroke.brushTip || stroke.lineCap || stroke.lineJoin
+        || path.points.some((p) => p.pressure !== undefined || p.opacity !== undefined))
+        ? pressureStrokeMask
+        : undefined;
+      // 筆圧は半径の倍率(最大 16)。
+      const scale = pressured ? path.points.reduce((max, p) => (p.pressure! > max ? Math.min(16, p.pressure!) : max), 1) : 1;
+      const reach = stroke.lineJoin === 'miter' ? 5 : stroke.lineCap === 'square' || stroke.brushTip ? 2 : 1;
+      compositeLocal(pixels, width, height, path, (stroke.width / 2) * scale * reach + 2, stroke.color, (local, lw, lh) => (
+        pressured
+          ? pressured(local, stroke, lw, lh)
+          : dash !== undefined
+          ? rasterizeDashedStroke(local, lw, lh, stroke.width, dash, stroke.dashOffset)
+          : rasterizeStroke(local, lw, lh, stroke.width)
+      ));
     }
   }
 

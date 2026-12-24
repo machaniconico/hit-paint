@@ -1,7 +1,9 @@
+import { installBrowserCapabilities } from '../src/browser-bootstrap';
+
 /**
  * Test environment polyfills. jsdom (as bundled with vitest) does not implement
- * the canvas `ImageData` class, which our pure compositor/IO code constructs.
- * Provide a minimal, spec-compatible stand-in so headless tests can run.
+ * the canvas `ImageData` class used by browser adapters. Existing canvas
+ * mocks use this stand-in when Vitest runs with jsdom.
  */
 class ImageDataPolyfill {
   readonly data: Uint8ClampedArray;
@@ -23,3 +25,5 @@ class ImageDataPolyfill {
 if (typeof (globalThis as any).ImageData === 'undefined') {
   (globalThis as any).ImageData = ImageDataPolyfill;
 }
+
+installBrowserCapabilities();

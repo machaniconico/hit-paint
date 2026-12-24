@@ -1,3 +1,5 @@
+import { clampByte as clamp255 } from './pixel-utils';
+
 export interface CurvePoint {
   x: number;
   y: number;
@@ -9,12 +11,6 @@ export interface CurvesOptions {
   g?: CurvePoint[];
   b?: CurvePoint[];
   mask?: Uint8ClampedArray | null;
-}
-
-function clamp255(value: number): number {
-  if (value <= 0) return 0;
-  if (value >= 255) return 255;
-  return Math.round(value);
 }
 
 function normalizePoint(point: CurvePoint): CurvePoint {

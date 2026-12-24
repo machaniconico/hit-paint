@@ -1,0 +1,100 @@
+/* 写真から線画・トーン抽出ダイアログ(Dark Graphite)。PhotoLineartDialog と一緒に遅延読込する。 */
+.lineart-backdrop {
+  position: fixed; inset: 0; z-index: 1000;
+  display: flex; align-items: center; justify-content: center; padding: 16px;
+  background-color: color-mix(in srgb, var(--studio-bg) 78%, transparent);
+}
+
+.lineart-dialog {
+  display: flex; flex-direction: column; width: min(760px, 100%); max-height: 100%; overflow: hidden;
+  background-color: var(--studio-surface); color: var(--studio-text);
+  border: 1px solid var(--studio-control-border); border-radius: 6px; font-size: 12px;
+  animation: lineart-enter 160ms ease-out;
+}
+.lineart-dialog:focus-visible { outline: 2px solid var(--studio-accent); outline-offset: -2px; }
+.lineart-dialog h2, .lineart-dialog p, .lineart-dialog figure { margin: 0; }
+
+@keyframes lineart-enter {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+
+.lineart-header {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px;
+  border-bottom: 1px solid var(--studio-border);
+}
+.lineart-header h2 { font-size: 14px; }
+
+.lineart-body {
+  display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 16px;
+  padding: 12px; min-height: 0; overflow-y: auto;
+}
+.lineart-preview { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.lineart-matte {
+  display: flex; align-items: center; justify-content: center; height: 360px; padding: 8px;
+  background-color: var(--studio-bg); border: 1px solid var(--studio-border); border-radius: 4px;
+}
+.lineart-matte canvas { max-width: 100%; max-height: 100%; }
+.lineart-preview figcaption { font-size: 11px; color: var(--studio-muted); }
+.lineart-status { color: var(--studio-warn); }
+
+.lineart-controls { display: flex; flex-direction: column; gap: 10px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.lineart-presets { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.lineart-slider { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; }
+.lineart-slider input { grid-column: 1 / -1; width: 100%; min-width: 0; }
+.lineart-slider output { color: var(--studio-accent); font-weight: 600; }
+.lineart-check { display: flex; align-items: center; gap: 6px; min-height: 28px; cursor: pointer; }
+.lineart-tone {
+  display: flex; flex-direction: column; gap: 8px; padding: 8px;
+  border: 1px solid var(--studio-border); border-radius: 4px;
+}
+.lineart-levels { display: flex; align-items: center; gap: 4px; }
+.lineart-levels span { margin-right: auto; }
+
+.lineart-presets button, .lineart-levels button, .lineart-footer button, .lineart-close {
+  min-height: 28px; padding: 4px 10px; cursor: pointer; font: inherit;
+  background-color: var(--studio-panel-2); color: var(--studio-text);
+  border: 1px solid var(--studio-border); border-radius: 4px;
+}
+.lineart-presets button:hover, .lineart-levels button:hover, .lineart-footer button:hover, .lineart-close:hover {
+  border-color: var(--studio-accent);
+}
+.lineart-presets button[aria-pressed="true"], .lineart-levels button[aria-pressed="true"] {
+  background-color: var(--studio-active-bg); border-color: var(--studio-accent);
+}
+.lineart-levels button { min-width: 44px; }
+.lineart-close { display: grid; flex: none; place-items: center; min-width: 28px; padding: 4px; }
+.lineart-presets button:focus-visible, .lineart-levels button:focus-visible,
+.lineart-footer button:focus-visible, .lineart-close:focus-visible {
+  outline: 2px solid var(--studio-accent); outline-offset: 1px;
+}
+
+.lineart-failure { padding: 0 12px 8px; color: var(--studio-danger); }
+.lineart-footer {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px;
+  padding: 8px 12px; border-top: 1px solid var(--studio-border);
+}
+.lineart-footer p { flex: 1 1 220px; font-size: 11px; color: var(--studio-muted); }
+.lineart-footer button { min-width: 96px; }
+.lineart-footer button.lineart-primary {
+  background-color: var(--studio-accent-strong); border-color: var(--studio-accent); color: var(--studio-on-accent);
+}
+.lineart-footer button:disabled, .lineart-controls:disabled { opacity: 0.45; cursor: default; }
+
+@media (max-width: 760px) {
+  .lineart-backdrop { padding: 8px; }
+  .lineart-body { display: flex; flex-direction: column; }
+  .lineart-preview, .lineart-controls { flex: none; }
+  .lineart-matte { height: 220px; }
+}
+
+@media (pointer: coarse) {
+  .lineart-presets button, .lineart-levels button, .lineart-footer button, .lineart-close, .lineart-check {
+    min-height: 44px;
+  }
+  .lineart-close { min-width: 44px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lineart-dialog { animation: none; }
+}

@@ -1,3 +1,10 @@
+import {
+  blendChannel,
+  maskCoverage,
+  rgbaIndex,
+  sampleBilinear,
+} from './pixel-utils';
+
 export interface LensDistortOptions {
   amount: number;
   cx?: number;
@@ -6,49 +13,10 @@ export interface LensDistortOptions {
 
 type Mask = Uint8ClampedArray | null | undefined;
 
-function clamp255(value: number): number {
-  if (value <= 0) return 0;
-  if (value >= 255) return 255;
-  return Math.round(value);
-}
-
 function clamp(value: number, min: number, max: number): number {
   if (value <= min) return min;
   if (value >= max) return max;
   return value;
-}
-
-function rgbaIndex(x: number, y: number, width: number): number {
-  return (y * width + x) * 4;
-}
-
-function maskCoverage(mask: Mask, pixel: number): number {
-  return mask ? (mask[pixel] ?? 0) / 255 : 1;
-}
-
-function blendChannel(original: number, filtered: number, coverage: number): number {
-  if (coverage <= 0) return original;
-  if (coverage >= 1) return clamp255(filtered);
-  return clamp255(original + (filtered - original) * coverage);
-}
-
-function sampleBilinear(source: Uint8ClampedArray, width: number, height: number, x: number, y: number, channel: number): number {
-  const sx = clamp(x, 0, width - 1);
-  const sy = clamp(y, 0, height - 1);
-  const x0 = Math.floor(sx);
-  const y0 = Math.floor(sy);
-  const x1 = Math.min(width - 1, x0 + 1);
-  const y1 = Math.min(height - 1, y0 + 1);
-  const tx = sx - x0;
-  const ty = sy - y0;
-
-  const c00 = source[rgbaIndex(x0, y0, width) + channel];
-  const c10 = source[rgbaIndex(x1, y0, width) + channel];
-  const c01 = source[rgbaIndex(x0, y1, width) + channel];
-  const c11 = source[rgbaIndex(x1, y1, width) + channel];
-  const top = c00 + (c10 - c00) * tx;
-  const bottom = c01 + (c11 - c01) * tx;
-  return top + (bottom - top) * ty;
 }
 
 export function lensDistort(
@@ -91,10 +59,11 @@ export function lensDistort(
       const sy = cy + dy * factor;
       const dst = rgbaIndex(x, y, w);
 
-      for (let channel = 0; channel < 4; channel++) {
-        const sampled = sampleBilinear(source, w, h, sx, sy, channel);
-        px[dst + channel] = blendChannel(source[dst + channel], sampled, coverage);
-      }
+      const sampled = sampleBilinear(source, w, h, sx, sy);
+      px[dst] = blendChannel(source[dst], sampled.r, coverage);
+      px[dst + 1] = blendChannel(source[dst + 1], sampled.g, coverage);
+      px[dst + 2] = blendChannel(source[dst + 2], sampled.b, coverage);
+      px[dst + 3] = blendChannel(source[dst + 3], sampled.a, coverage);
     }
   }
 }

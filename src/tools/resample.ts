@@ -1,8 +1,6 @@
-export type ResampleMode = 'nearest' | 'bilinear';
+import { rgbaIndex } from '../core/pixel-utils';
 
-function rgbaIndex(x: number, y: number, width: number): number {
-  return (y * width + x) * 4;
-}
+export type ResampleMode = 'nearest' | 'bilinear';
 
 function clamp(value: number, min: number, max: number): number {
   if (value < min) return min;

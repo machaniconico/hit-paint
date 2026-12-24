@@ -1,16 +1,6 @@
-export interface PathPoint {
-  x: number;
-  y: number;
-  outX?: number;
-  outY?: number;
-  inX?: number;
-  inY?: number;
-}
+import type { PathPoint, VectorPath } from '../types';
 
-export interface VectorPath {
-  points: PathPoint[];
-  closed: boolean;
-}
+export type { PathPoint, VectorPath } from '../types';
 
 interface Point {
   x: number;
@@ -205,7 +195,7 @@ export function rasterizeFillCompound(
   return mask;
 }
 
-function distanceToSegmentSquared(px: number, py: number, a: Point, b: Point): number {
+export function distanceToSegmentSquared(px: number, py: number, a: Point, b: Point): number {
   const dx = b.x - a.x;
   const dy = b.y - a.y;
   const lengthSquared = dx * dx + dy * dy;
@@ -234,25 +224,9 @@ export function rasterizeStroke(path: VectorPath, w: number, h: number, width: n
   if (polyline.length < 2) return mask;
 
   const radius = width / 2;
-  const radiusSquared = radius * radius;
-
-  for (let i = 0; i < polyline.length - 1; i++) {
-    const a = polyline[i];
-    const b = polyline[i + 1];
-    const minX = Math.max(0, Math.floor(Math.min(a.x, b.x) - radius));
-    const maxX = Math.min(canvasWidth - 1, Math.ceil(Math.max(a.x, b.x) + radius));
-    const minY = Math.max(0, Math.floor(Math.min(a.y, b.y) - radius));
-    const maxY = Math.min(canvasHeight - 1, Math.ceil(Math.max(a.y, b.y) + radius));
-
-    for (let y = minY; y <= maxY; y++) {
-      for (let x = minX; x <= maxX; x++) {
-        if (distanceToSegmentSquared(x + 0.5, y + 0.5, a, b) <= radiusSquared) {
-          mask[y * canvasWidth + x] = 255;
-        }
-      }
-    }
+  for (let i = 1; i < polyline.length; i++) {
+    paintStrokeSegment(mask, canvasWidth, canvasHeight, radius, polyline[i - 1], polyline[i]);
   }
-
   return mask;
 }
 

@@ -1,0 +1,105 @@
+dialog.advanced-selection {
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
+  font-size: 13px; line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+.advanced-selection h3 { padding-bottom: 10px; border-bottom: 1px solid var(--studio-border); }
+.selection-workspace { display: flex; gap: 20px; align-items: start; }
+.selection-workspace section { width: min(280px, 100%); min-width: 0; }
+.advanced-selection label:not(.check) { display: flex; align-items: center; gap: 10px; white-space: nowrap; }
+.advanced-selection label.check { justify-content: start; }
+.advanced-selection :is(select, input) { min-width: 0; }
+.advanced-selection input:not([type]) { width: 100%; }
+.advanced-selection input[type="number"] { width: 68px; text-align: right; }
+.selection-slider label { margin-bottom: 0; }
+.selection-preview { width: min(440px, 43vw); }
+.selection-preview > div {
+  display: grid; place-items: center; min-height: 200px;
+  background: repeating-conic-gradient(var(--studio-bg) 0 25%,var(--studio-panel-2) 0 50%) 0 / 16px 16px;
+}
+.selection-preview canvas { display: block; height: auto; }
+.selection-preview p, .sample-row { font-size: 12px; color: var(--studio-text); }
+.sample-row { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; padding: 6px 0; }
+.sample-row span { width: 20px; height: 20px; border: 1px solid var(--studio-control-border); border-radius: 4px; }
+.advanced-selection footer { display: flex; justify-content: end; margin-top: 12px; border-top: 1px solid var(--studio-border); }
+.advanced-selection button { min-width: 74px; min-height: 30px; }
+.advanced-selection button:disabled { opacity: .5; cursor: default; }
+:is(.advanced-selection,.selection-transform) :focus-visible { outline: 2px solid var(--studio-accent); outline-offset: 2px; }
+@media (max-width: 680px) {
+  .selection-workspace { flex-direction: column; gap: 8px; }
+  .selection-preview { width: min(100%, 360px); }
+  .selection-workspace section { width: 100%; }
+}
+dialog.selection-transform {
+  position: fixed; inset: 0; margin: 0; padding: 0; border: 0;
+  width: 100vw; height: 100dvh; max-width: none; max-height: none;
+  color: var(--studio-text); background: transparent; overflow: hidden;
+}
+.selection-transform::backdrop { background: transparent; }
+.transform-stage { position: absolute; inset: 0; overflow: hidden; touch-action: none; }
+.transform-box {
+  position: absolute; transform-origin: 0 0; cursor: move;
+  outline: 1px solid var(--studio-on-accent); box-shadow: 0 0 0 2px var(--studio-bg); touch-action: none;
+}
+.transform-box span {
+  position: absolute; width: 18px; height: 18px;
+  transform: translate(-50%, -50%); display: grid; place-items: center;
+}
+.transform-box span::after { content: ''; width: 8px; height: 8px; border: 1px solid var(--studio-bg); background: var(--studio-on-accent); }
+.transform-box span:hover::after { background: var(--studio-accent); }
+.transform-box [data-handle="rotate"]::after { border-radius: 50%; width: 12px; height: 12px; }
+.transform-box [data-handle="rotate"]::before {
+  content: ''; position: absolute; top: 16px; height: 16px; width: 1px; background: var(--studio-on-accent); box-shadow: 1px 0 var(--studio-bg);
+}
+.selection-transform footer {
+  position: absolute; bottom: 40px; left: 50%; transform: translateX(-50%); width: max-content; max-width: 96%;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; padding: 8px 12px;
+  border: 1px solid var(--studio-control-border); border-radius: 6px; font-size: 12px; background: var(--studio-surface);
+}
+@media (pointer: coarse) {
+  :is(.advanced-selection,.selection-transform) button { min-height: 44px; }
+  .transform-box span { width: 28px; height: 28px; }
+}
+.sample-cursor {
+  position: absolute; transform: translate(-50%, -50%); pointer-events: none;
+  width: 12px; height: 12px; border: 2px solid var(--studio-on-accent); border-radius: 50%;
+  box-shadow: 0 0 0 1px var(--studio-bg);
+}
+
+.mesh-warp-preview, .mesh-warp-grid { position: absolute; inset: 0 auto auto 0; pointer-events: none; }
+.mesh-warp-preview { background: var(--studio-on-accent); }
+.mesh-warp-grid { overflow: visible; fill: none; }
+/* 暗色の縁 + アクセントの芯: 白地でも黒線画の上でも追える */
+.mesh-warp-grid path:first-child { stroke: var(--studio-bg); stroke-width: 3.5px; }
+.mesh-warp-grid path:last-child { stroke: var(--studio-accent); stroke-width: 1.5px; }
+/* 外周ハンドルが半分欠けないよう、ハンドルだけステージ外へ逃がす。プレビューと線はステージ内で切る。 */
+.mesh-warp .transform-stage { overflow: visible; clip-path: inset(-16px); }
+.mesh-warp-clip { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.mesh-warp [data-mesh-handle] {
+  position: absolute; display: grid; place-items: center; width: 24px; height: 24px;
+  padding: 0; border: 0; border-radius: 4px; background: transparent; cursor: grab;
+}
+.mesh-warp [data-mesh-handle]::after {
+  content: ''; box-sizing: border-box; width: 10px; height: 10px; border: 1px solid var(--studio-bg);
+  border-radius: 2px; background: var(--studio-on-accent);
+}
+.mesh-warp [data-mesh-handle]:is(:hover, [aria-pressed="true"])::after {
+  background: var(--studio-accent); box-shadow: 0 0 0 1px var(--studio-on-accent);
+}
+.mesh-warp [data-mesh-handle]:active { cursor: grabbing; }
+.mesh-warp footer label { display: flex; align-items: center; gap: 4px; }
+.mesh-warp footer select { min-height: 24px; }
+.mesh-warp .mesh-warp-commit {
+  display: flex; gap: 8px; margin-left: 8px; padding-left: 16px; border-left: 1px solid var(--studio-control-border);
+}
+.mesh-warp .mesh-warp-apply {
+  background: var(--studio-accent-strong); border-color: var(--studio-accent); color: var(--studio-on-accent);
+}
+.mesh-warp .mesh-warp-apply:hover { box-shadow: inset 0 0 0 1px var(--studio-on-accent); }
+@media (pointer: coarse) {
+  .mesh-warp .transform-stage { clip-path: inset(-24px); }
+  .mesh-warp [data-mesh-handle] { width: 44px; height: 44px; }
+  .mesh-warp footer :is(button, select) { min-width: 44px; min-height: 44px; }
+}

@@ -70,8 +70,11 @@ export function floodFill(
   tolerance: number,
   selection?: Uint8ClampedArray | null,
 ): boolean {
-  // 座標境界チェック
-  if (sx < 0 || sx >= width || sy < 0 || sy >= height) return false;
+  // 座標境界チェック (NaN / Infinity / 小数は割り当て前に拒否)
+  if (
+    !Number.isInteger(sx) || !Number.isInteger(sy) ||
+    sx < 0 || sx >= width || sy < 0 || sy >= height
+  ) return false;
 
   const seedIdx = idx(sx, sy, width);
   const sr = pixels[seedIdx];
@@ -91,33 +94,59 @@ export function floodFill(
   // 訪問済みフラグ (Uint8Array でメモリ節約)
   const visited = new Uint8Array(total);
 
-  // スタックベース BFS: [x, y] ペアのキュー
-  // 大きなキャンバスに備えて Int32Array ベースのリングバッファを使用
-  const stack: Array<[number, number]> = [[sx, sy]];
+  // スタックには flat pixel index (×4 前) のみを積む (タプル割り当てなし)
+  const stack: number[] = [sy * width + sx];
   let changed = false;
 
+  // 未訪問かつ選択内かつシード色との距離が tolerance 以下のピクセルか
+  const isEligible = (pi: number): boolean =>
+    !visited[pi] &&
+    (!selection || selection[pi] !== 0) &&
+    !(maxChannelDist(pixels, pi * 4, sr, sg, sb, sa) > tolerance);
+
+  // 行内の連続した eligible 区間ごとに、その先頭 1 ピクセルだけを積む
+  const pushIntervals = (rowStart: number, fromX: number, toX: number): void => {
+    let x = fromX;
+    while (x <= toX) {
+      const pi = rowStart + x;
+      if (!isEligible(pi)) { x++; continue; }
+      stack.push(pi);
+      x++;
+      while (x <= toX && isEligible(rowStart + x)) x++;
+    }
+  };
+
   while (stack.length > 0) {
-    const [cx, cy] = stack.pop()!;
-    const pi = cy * width + cx; // flat pixel index (without *4)
+    const seed = stack.pop()!;
 
-    // 訪問済みまたは選択外はスキップ
-    if (visited[pi]) continue;
-    if (selection && selection[pi] === 0) continue;
+    // 別のスパンから先に塗られている可能性があるため、展開前に再判定
+    if (!isEligible(seed)) continue;
 
-    const bi = pi * 4;
+    const rowStart = seed - (seed % width);
+    const rowEnd = rowStart + width - 1;
 
-    // 距離チェック: シード色との差が tolerance 以下かどうか
-    if (maxChannelDist(pixels, bi, sr, sg, sb, sa) > tolerance) continue;
+    // 同一行を左右にスパン拡張
+    let left = seed;
+    while (left > rowStart && isEligible(left - 1)) left--;
+    let right = seed;
+    while (right < rowEnd && isEligible(right + 1)) right++;
 
-    visited[pi] = 1;
-    writeColor(pixels, bi, color);
-    changed = true;
+    // スパン全体を塗り、訪問済みにする
+    for (let pi = left; pi <= right; pi++) {
+      visited[pi] = 1;
+      writeColor(pixels, pi * 4, color);
+      changed = true;
+    }
 
-    // 4近傍を追加
-    if (cx > 0)         stack.push([cx - 1, cy]);
-    if (cx < width - 1) stack.push([cx + 1, cy]);
-    if (cy > 0)         stack.push([cx, cy - 1]);
-    if (cy < height - 1) stack.push([cx, cy + 1]);
+    // 上下の行を同じ水平区間で走査し、区間ごとに 1 代表を積む
+    const fromX = left - rowStart;
+    const toX = right - rowStart;
+    if (rowStart >= width) {
+      pushIntervals(rowStart - width, fromX, toX);
+    }
+    if (rowStart + width < total) {
+      pushIntervals(rowStart + width, fromX, toX);
+    }
   }
 
   return changed;

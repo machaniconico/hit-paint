@@ -3,7 +3,8 @@ import { describe, expect, it } from 'vitest';
 import path from 'node:path';
 import initSqlJs from 'sql.js';
 
-import { createDocument, createShapeLayer, createVectorLayer } from '../src/core/document';
+import { createDocument } from '../src/core/document';
+import { createShapeLayer, createVectorLayer } from '../src/domain/layer-factories';
 import { exportCLIP, importCLIP } from '../src/io/clip';
 import type { RGBA } from '../src/types';
 import { createShapeData } from '../src/vector/shape';
