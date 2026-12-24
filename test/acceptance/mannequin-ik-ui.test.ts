@@ -325,6 +325,78 @@ describe('Ex Studio mannequin IK controls', () => {
   const cameraValues = () => ['3D水平回転', '3D上下角度', '3D視野角', '3Dカメラ距離'].map((label) => Number(field(label).value));
   const preview = () => container.querySelector<HTMLCanvasElement>('canvas[aria-label="3D人形プレビュー"]')!;
 
+  it('projects the floor grid and shadow as the camera yaws, pitches, and changes distance', () => {
+    const floor = () => container.querySelector('.ex-physique-floor path')!.getAttribute('d')!;
+    const shadow = () => container.querySelector('.ex-physique-floor ellipse')!;
+    const y = getMannequinLimbPositions(base).footL!.y;
+    const front = floor();
+    const frontProjection = createMannequinProjection(poseMannequin(base, standing).camera, 140, 180);
+    const farCenter = frontProjection.project({ x: 0, y, z: -1.2 });
+    const endpoints = [...front.matchAll(/[ML]([^ ]+) ([^ML]+)/g)];
+    expect(endpoints.some(([, x, y]) => Math.abs(Number(x) - farCenter.sx) < 1e-6
+      && Math.abs(Number(y) - farCenter.sy) < 1e-6)).toBe(true);
+
+    change(field('3D水平回転'), '37');
+    const yawed = floor();
+    expect(yawed).not.toBe(front);
+    change(field('3D上下角度'), '23');
+    expect(floor()).not.toBe(yawed);
+    expect(floor()).not.toMatch(/NaN|Infinity/);
+    const angledCamera = poseMannequin(base, { ...standing, camYawDeg: 37, camPitchDeg: 23 }).camera;
+    const center = createMannequinProjection(angledCamera, 140, 180).project({ x: 0, y, z: 0 });
+    expect(Number(shadow().getAttribute('cx'))).toBeCloseTo(center.sx);
+    expect(Number(shadow().getAttribute('cy'))).toBeCloseTo(center.sy);
+    const radius = Number(shadow().getAttribute('rx'));
+    change(field('3Dカメラ距離'), '5');
+    expect(Number(shadow().getAttribute('rx'))).toBeLessThan(radius);
+  });
+
+  it('draws a finite floor polygon behind the grid and shadow as the camera angle changes', () => {
+    const polygonPoints = () => {
+      const svg = container.querySelector('.ex-physique-floor')!;
+      expect(Array.from(svg.children, node => node.tagName)).toEqual(['polygon', 'path', 'ellipse']);
+      const points = svg.querySelector('polygon')!.getAttribute('points')!;
+      expect(points).not.toMatch(/NaN|Infinity/);
+      expect(points.trim().split(/\s+/).length).toBeGreaterThanOrEqual(3);
+      return points;
+    };
+
+    const front = polygonPoints();
+    click('斜め');
+    const angled = polygonPoints();
+    expect(angled).not.toBe(front);
+    click('フカン');
+    const overhead = polygonPoints();
+    expect(overhead).not.toBe(front);
+    expect(overhead).not.toBe(angled);
+    click('アオリ');
+    expect(polygonPoints()).not.toBe(overhead);
+
+    click('斜め');
+    change(field('3Dカメラ距離'), '1.5');
+    // One corner is behind the near plane, so clipping replaces it with two intersections.
+    expect(polygonPoints().split(/\s+/)).toHaveLength(5);
+  });
+
+  it.each([['アオリ', -60], ['フカン', 60]] as const)('keeps the floor grid in view at extreme %s', (preset, pitch) => {
+    click(preset);
+    change(field('3Dカメラ距離'), '1.5');
+    change(field('3D視野角'), '90');
+    change(field('3D水平回転'), '38');
+    change(field('3D上下角度'), String(pitch));
+    expect(cameraValues()).toEqual([38, pitch, 90, 1.5]);
+    const path = container.querySelector('.ex-physique-floor path')!.getAttribute('d')!;
+    expect(path).not.toMatch(/NaN|Infinity/);
+    const coordinates = [...path.matchAll(/[ML]([^ ]+) ([^ML]+)/g)];
+    expect(coordinates.length).toBeGreaterThanOrEqual(2);
+    for (const [, x, y] of coordinates) {
+      expect(Number(x)).toBeGreaterThanOrEqual(-1e-8);
+      expect(Number(x)).toBeLessThanOrEqual(140 + 1e-8);
+      expect(Number(y)).toBeGreaterThanOrEqual(-1e-8);
+      expect(Number(y)).toBeLessThanOrEqual(180 + 1e-8);
+    }
+  });
+
   it('marks the look-up preset as pressed only when the head pitch also matches', () => {
     click('立ち');
     change(field('3D左腕'), '20');

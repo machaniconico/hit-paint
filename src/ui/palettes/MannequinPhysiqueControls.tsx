@@ -20,7 +20,11 @@ import {
   sanitizeMannequinPose,
   sanitizeMannequinPosePresets,
   vec3Add,
+  vec3Cross,
+  vec3Dot,
+  vec3Len,
   vec3Scale,
+  vec3Sub,
   type MannequinCameraPose,
   type MannequinGender,
   type MannequinIkLimb,
@@ -37,6 +41,9 @@ type SetCamera = Dispatch<SetStateAction<MannequinCameraPose>>;
 const GENDERS: readonly (readonly [MannequinGender, string])[] = [['male', '男性'], ['female', '女性'], ['child', '子供']];
 const PREVIEW_W = 140;
 const PREVIEW_H = 180;
+const FLOOR_NEAR = 0.15;
+const FLOOR_STEP = 0.4;
+const FLOOR_RADIUS = 1.2;
 const PAD_STEP = 0.1;
 const IK_HANDLE_RADIUS = 10;
 const IK_HANDLES = [['handL', '左手IK'], ['handR', '右手IK'], ['footL', '左足IK'], ['footR', '右足IK']] as const;
@@ -160,6 +167,75 @@ function PhysiquePad({ physique, onChange }: { physique: MannequinPhysique; onCh
   );
 }
 
+function projectFloor(projection: ReturnType<typeof createMannequinProjection>, cameraPosition: Vec3, y: number) {
+  // project() clamps depth for the mannequin renderer. Use unclamped depth for clipping.
+  const forward = vec3Cross(projection.up, projection.right);
+  const depth = (point: Vec3) => vec3Dot(vec3Sub(point, cameraPosition), forward);
+  const intersectNear = (a: Vec3, b: Vec3, za: number, zb: number) =>
+    vec3Add(a, vec3Scale(vec3Sub(b, a), (FLOOR_NEAR - za) / (zb - za)));
+
+  const corners = [
+    { x: -FLOOR_RADIUS, y, z: -FLOOR_RADIUS },
+    { x: FLOOR_RADIUS, y, z: -FLOOR_RADIUS },
+    { x: FLOOR_RADIUS, y, z: FLOOR_RADIUS },
+    { x: -FLOOR_RADIUS, y, z: FLOOR_RADIUS },
+  ];
+  // Sutherland–Hodgman clipping against the camera near plane.
+  const clipped: Vec3[] = [];
+  let previous = corners[corners.length - 1];
+  let previousDepth = depth(previous);
+  for (const corner of corners) {
+    const cornerDepth = depth(corner);
+    const inside = cornerDepth >= FLOOR_NEAR;
+    if (inside !== (previousDepth >= FLOOR_NEAR)) {
+      clipped.push(intersectNear(previous, corner, previousDepth, cornerDepth));
+    }
+    if (inside) clipped.push(corner);
+    previous = corner;
+    previousDepth = cornerDepth;
+  }
+  const projected = clipped.map(projection.project);
+  const polygon = projected.length >= 3 && projected.every(({ sx, sy }) => Number.isFinite(sx) && Number.isFinite(sy))
+    ? projected.map(({ sx, sy }) => `${sx},${sy}`).join(' ')
+    : '';
+
+  const line = (a: Vec3, b: Vec3) => {
+    const za = depth(a), zb = depth(b);
+    if (za <= FLOOR_NEAR && zb <= FLOOR_NEAR) return '';
+    if (za < FLOOR_NEAR || zb < FLOOR_NEAR) {
+      const intersection = intersectNear(a, b, za, zb);
+      if (za < FLOOR_NEAR) a = intersection;
+      else b = intersection;
+    }
+
+    const start = projection.project(a), end = projection.project(b);
+    if (![start.sx, start.sy, end.sx, end.sy].every(Number.isFinite)) return '';
+    const dx = end.sx - start.sx, dy = end.sy - start.sy;
+    // Intersect the projected segment with the SVG viewport, keeping its slope intact.
+    let first = 0, last = 1;
+    for (const [origin, delta, limit] of [[start.sx, dx, PREVIEW_W], [start.sy, dy, PREVIEW_H]]) {
+      if (delta === 0) {
+        if (origin < 0 || origin > limit) return '';
+        continue;
+      }
+      const entry = -origin / delta;
+      const exit = (limit - origin) / delta;
+      first = Math.max(first, Math.min(entry, exit));
+      last = Math.min(last, Math.max(entry, exit));
+    }
+    if (first >= last) return '';
+    return `M${start.sx + dx * first} ${start.sy + dy * first}L${start.sx + dx * last} ${start.sy + dy * last}`;
+  };
+
+  let path = '';
+  for (let i = -3; i <= 3; i++) {
+    const offset = i * FLOOR_STEP;
+    path += line({ x: offset, y, z: -FLOOR_RADIUS }, { x: offset, y, z: FLOOR_RADIUS });
+    path += line({ x: -FLOOR_RADIUS, y, z: offset }, { x: FLOOR_RADIUS, y, z: offset });
+  }
+  return { polygon, path };
+}
+
 function PhysiquePreview({ physique, pose, groundShadow = true, onIkTargetsChange, onCameraChange }: {
   physique: MannequinPhysique;
   pose: MannequinPose;
@@ -176,12 +252,15 @@ function PhysiquePreview({ physique, pose, groundShadow = true, onIkTargetsChang
   const scene = useMemo(() => poseMannequin(base, pose), [base, pose]);
   const positions = getMannequinLimbPositions(scene);
   const projection = createMannequinProjection(scene.camera, PREVIEW_W, PREVIEW_H);
-  // 床は IK で動かない立ち姿の足元に合わせる。カメラが寄って足が枠外でも下端に残す。
+  // 床は IK で動かない立ち姿の足元に合わせる。
   const restFoot = getMannequinLimbPositions(base).footL;
-  const floorY = Math.max(16, Math.min(PREVIEW_H - 8, restFoot ? projection.project(restFoot).sy + 3 : PREVIEW_H));
-  const horizon = floorY - 16;
-  const floorLines = [horizon, floorY - 8, floorY + 6].map((y) => `M0 ${y}H${PREVIEW_W}`).join('')
-    + [-3, -2, -1, 0, 1, 2, 3].map((i) => `M${PREVIEW_W / 2 + i * 14} ${horizon}L${PREVIEW_W / 2 + i * 34} ${PREVIEW_H}`).join('');
+  const floorWorldY = restFoot?.y ?? -0.85;
+  const floor = projectFloor(projection, scene.camera.position, floorWorldY);
+  const floorCenter = { x: 0, y: floorWorldY, z: 0 };
+  const shadow = projection.project(floorCenter);
+  const shadowOffset = vec3Sub(floorCenter, scene.camera.position);
+  const shadowRx = 0.33 / projection.metersPerPixel(floorCenter);
+  const shadowRy = shadowRx * Math.max(0.05, Math.abs(shadowOffset.y) / vec3Len(shadowOffset));
 
   const finishDrag = () => {
     const drag = dragRef.current;
@@ -306,9 +385,10 @@ function PhysiquePreview({ physique, pose, groundShadow = true, onIkTargetsChang
     <>
       <div ref={previewRef} className="ex-physique-preview">
         <svg className="ex-physique-floor" width={PREVIEW_W} height={PREVIEW_H} aria-hidden="true">
-          <rect y={horizon} width={PREVIEW_W} height={PREVIEW_H - horizon} />
-          <path d={floorLines} />
-          {groundShadow !== false && <ellipse cx={PREVIEW_W / 2} cy={floorY} rx={24} ry={4} />}
+          {floor.polygon && <polygon points={floor.polygon} />}
+          <path d={floor.path} />
+          {groundShadow !== false && shadow.z >= FLOOR_NEAR
+            && <ellipse cx={shadow.sx} cy={shadow.sy} rx={shadowRx} ry={shadowRy} />}
         </svg>
         <canvas
           ref={canvasRef}
