@@ -11,7 +11,7 @@
  * - Color History & Intermediate Color Mixer, Auto Action Recorder/Player, Auto Timelapse + ZIP64 Export
  */
 import { isTauriDesktop } from '../../platform/browser/tauri-bridge';
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type SetStateAction } from 'react';
 import { useStore } from '../../state/store';
 import { cloneLayerSnapshots } from '../../state/layer-snapshots';
 import { createRasterLayer, uid } from '../../core/document';
@@ -40,15 +40,20 @@ import { frameToSeconds } from '../../domain/anim/cel-bank';
 import { synthesizeCueAudioTrack } from '../../io/audio-wav';
 import type { VideoExportRequest } from '../../io/video';
 import { KnifeControls, PdfPrintControls, SpreadControls, spreadRecords, type KnifeDirection } from './MangaExControls';
-import { MannequinBodyPicker, MannequinPhysiqueSliders } from './MannequinPhysiqueControls';
+import { MannequinBodyPicker, MannequinCameraControls, MannequinPhysiqueSliders, MannequinPosePresets } from './MannequinPhysiqueControls';
 import {
   applyPhysiqueToMannequin,
   createDefaultMannequin,
+  DEFAULT_MANNEQUIN_CAMERA,
+  MANNEQUIN_CAMERA_LIMITS,
   MANNEQUIN_GENDER_PRESETS,
   mannequinBoneRadius,
   poseMannequin,
+  sanitizeMannequinPose,
+  type MannequinCameraPose,
   type MannequinIkLimb,
   type MannequinPhysique,
+  type MannequinPose,
   type Vec3,
 } from '../../domain/scene3d/mannequin';
 import { undoRedoWithOrder } from '../layer-groups';
@@ -324,11 +329,18 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
 
   // Perspective Ruler Snap & 3D Mannequin / OBJ Mesh
   const [perspSnapOn, setPerspSnapOn] = useState(false);
-  const [armLeftDeg, setArmLeftDeg] = useState(0);
-  const [armRightDeg, setArmRightDeg] = useState(0);
-  const [headTiltDeg, setHeadTiltDeg] = useState(0);
-  const [camDistM, setCamDistM] = useState(3.0);
-  const [ikTargets, setIkTargets] = useState<Partial<Record<MannequinIkLimb, Vec3>>>({});
+  const [mannequinBodyPose, setMannequinBodyPose] = useState<Omit<MannequinPose, keyof MannequinCameraPose>>({
+    armLeftDeg: 0, armRightDeg: 0, headTiltDeg: 0,
+  });
+  const [mannequinCamera, setMannequinCamera] = useState(DEFAULT_MANNEQUIN_CAMERA);
+  const mannequinPose = useMemo(() => ({ ...mannequinBodyPose, ...mannequinCamera }), [mannequinBodyPose, mannequinCamera]);
+  const { armLeftDeg, armRightDeg, headTiltDeg, camDistM } = mannequinPose;
+  const cameraDistanceText = `${camDistM.toFixed(1)}m`;
+  const setIkTargets = useCallback((update: SetStateAction<Partial<Record<MannequinIkLimb, Vec3>>>) => {
+    setMannequinBodyPose((previous) => ({
+      ...previous, ikTargets: typeof update === 'function' ? update(previous.ikTargets ?? {}) : update,
+    }));
+  }, []);
   const [objYawDeg, setObjYawDeg] = useState(28);
   const [objPitchDeg, setObjPitchDeg] = useState(18);
   const [cmykPdfMode, setCmykPdfMode] = useState(true);
@@ -1002,7 +1014,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
     const { width, height } = useStore.getState().doc;
     const scene = poseMannequin(
       applyPhysiqueToMannequin(createDefaultMannequin('mannequin-lt'), physique),
-      { armLeftDeg, armRightDeg, headTiltDeg, camDistM, ikTargets },
+      mannequinPose,
     );
 
     const gbuf = renderMannequinToGBuffer(scene, width, height, {
@@ -1206,23 +1218,18 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
     setStatusMsg(`日本語フォント読込完了 (${list.length}件)`);
   };
 
-  const applyPosePreset = (preset: 'stand' | 'action' | 'raise' | 'lookup') => {
-    setIkTargets({});
-    if (preset === 'stand') { setArmLeftDeg(0); setArmRightDeg(0); setHeadTiltDeg(0); setCamDistM(3.0); }
-    else if (preset === 'action') { setArmLeftDeg(-55); setArmRightDeg(70); setHeadTiltDeg(-15); setCamDistM(2.6); }
-    else if (preset === 'raise') { setArmLeftDeg(-85); setArmRightDeg(-85); setHeadTiltDeg(10); setCamDistM(3.2); }
-    else { setArmLeftDeg(20); setArmRightDeg(20); setHeadTiltDeg(-30); setCamDistM(2.2); }
-    setStatusMsg(`3Dポーズ適用: ${preset}`);
+  const applyPosePreset = (pose: MannequinPose) => {
+    const { camDistM, camYawDeg, camPitchDeg, camFovDeg, ...body } = sanitizeMannequinPose(pose);
+    setMannequinBodyPose(body);
+    setMannequinCamera({ camDistM, camYawDeg, camPitchDeg, camFovDeg });
   };
 
   const setArmPose = (hand: 'handL' | 'handR', degrees: number) => {
-    const setDegrees = hand === 'handL' ? setArmLeftDeg : setArmRightDeg;
-    setDegrees(degrees);
-    setIkTargets((previous) => {
-      if (!previous[hand]) return previous;
-      const next = { ...previous };
-      delete next[hand];
-      return next;
+    const key = hand === 'handL' ? 'armLeftDeg' : 'armRightDeg';
+    setMannequinBodyPose((previous) => {
+      const ikTargets = { ...previous.ikTargets };
+      delete ikTargets[hand];
+      return { ...previous, [key]: degrees, ikTargets };
     });
   };
 
@@ -1841,12 +1848,32 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
               <h4>3D デッサン人形ポーズ → LT 変換</h4>
               <MannequinBodyPicker
                 physique={physique}
-                pose={{ armLeftDeg, armRightDeg, headTiltDeg, camDistM, ikTargets }}
+                pose={mannequinPose}
                 groundShadow={groundShadowOn}
                 onChange={setPhysique}
                 onStatus={setStatusMsg}
                 onIkTargetsChange={setIkTargets}
+                onCameraChange={setMannequinCamera}
               />
+              <MannequinCameraControls camera={mannequinCamera} onCameraChange={setMannequinCamera}>
+                <label className="ex-row ex-row-value">
+                  <span>カメラ距離</span>
+                  <input
+                    type="range"
+                    aria-label="3Dカメラ距離"
+                    aria-valuetext={cameraDistanceText}
+                    {...MANNEQUIN_CAMERA_LIMITS.camDistM}
+                    step={0.1}
+                    value={camDistM}
+                    onChange={(event) => {
+                      const camDistM = Number(event.currentTarget.value);
+                      setMannequinCamera((previous) => ({ ...previous, camDistM }));
+                    }}
+                  />
+                  <span className="tabular-nums">{cameraDistanceText}</span>
+                </label>
+              </MannequinCameraControls>
+              <MannequinPosePresets pose={mannequinPose} onApply={applyPosePreset} onStatus={setStatusMsg} />
               <label className="ex-row">
                 <span>左腕 ({armLeftDeg}°)</span>
                 <input type="range" aria-label="3D左腕" min={-90} max={90} value={armLeftDeg} onChange={(e) => setArmPose('handL', Number(e.target.value))} />
@@ -1857,19 +1884,11 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
               </label>
               <label className="ex-row">
                 <span>頭傾き ({headTiltDeg}°)</span>
-                <input type="range" aria-label="3D頭傾き" min={-45} max={45} value={headTiltDeg} onChange={(e) => setHeadTiltDeg(Number(e.target.value))} />
+                <input type="range" aria-label="3D頭傾き" min={-45} max={45} value={headTiltDeg} onChange={(e) => {
+                  const headTiltDeg = Number(e.target.value);
+                  setMannequinBodyPose((previous) => ({ ...previous, headTiltDeg }));
+                }} />
               </label>
-              <label className="ex-row ex-row-value">
-                <span>カメラ距離</span>
-                <input type="range" aria-label="3Dカメラ距離" min={1.5} max={6.0} step={0.1} value={camDistM} onChange={(e) => setCamDistM(Number(e.target.value))} />
-                <span className="tabular-nums">{camDistM.toFixed(1)}m</span>
-              </label>
-              <div className="ex-row">
-                <button type="button" className="ex-btn" onClick={() => applyPosePreset('stand')}>立ち</button>
-                <button type="button" className="ex-btn" onClick={() => applyPosePreset('action')}>アクション</button>
-                <button type="button" className="ex-btn" onClick={() => applyPosePreset('raise')}>挙手</button>
-                <button type="button" className="ex-btn" onClick={() => applyPosePreset('lookup')}>見上げ</button>
-              </div>
               <label className="ex-row">
                 <span>頭身 ({physique.headScale.toFixed(2)}×)</span>
                 <input type="range" aria-label="3D頭身" min={0.6} max={1.6} step={0.01} value={physique.headScale} onChange={(e) => { const headScale = Number(e.target.value); setPhysique((p) => ({ ...p, headScale })); }} />

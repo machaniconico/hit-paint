@@ -187,7 +187,45 @@
   background: var(--studio-bg);
   border: 1px solid var(--studio-border);
 }
-.ex-physique-preview canvas { display: block; position: relative; }
+.ex-physique-preview canvas { display: block; position: relative; cursor: grab; touch-action: none; }
+.ex-physique-preview canvas[data-orbiting] { cursor: grabbing; }
+.ex-mannequin-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  min-inline-size: 0;
+  margin: 0;
+  padding: 6px;
+  border: 1px solid var(--studio-border);
+  border-radius: 4px;
+}
+.ex-mannequin-controls legend { padding-inline: 4px; color: var(--studio-text); }
+.ex-mannequin-controls summary { width: fit-content; cursor: pointer; }
+.ex-mannequin-controls details[open] summary { margin-bottom: 4px; }
+.ex-mannequin-controls label { white-space: nowrap; }
+.ex-mannequin-controls .ex-row-value {
+  display: grid;
+  grid-template-columns: 5em minmax(0, 1fr) 5ch;
+}
+.ex-mannequin-controls :is(select, input[type="text"]) {
+  width: 100%;
+  min-height: 24px;
+  border: 1px solid var(--studio-control-border);
+  border-radius: 4px;
+  background: var(--studio-bg);
+  color: var(--studio-text);
+}
+.ex-mannequin-controls :is(input, select, summary):focus-visible {
+  outline: 2px solid var(--studio-accent);
+  outline-offset: 1px;
+}
+.ex-mannequin-controls [role="alert"] { color: var(--studio-danger); }
+.ex-mannequin-presets { display: flex; flex-wrap: wrap; gap: 4px; }
+@media (pointer: coarse) {
+  .ex-mannequin-controls :is(.ex-btn, input, select) { min-height: 44px; }
+  .ex-mannequin-controls :is(select, input[type="text"]) { min-height: 44px; }
+  .ex-mannequin-controls .ex-btn { min-width: 44px; }
+}
 /* 床: 透明なキャンバスの背面に敷く。面 → グリッド → 接地影の順。 */
 .ex-physique-floor { position: absolute; inset: 0; fill: none; pointer-events: none; }
 .ex-physique-floor rect { fill: var(--studio-panel-2); }

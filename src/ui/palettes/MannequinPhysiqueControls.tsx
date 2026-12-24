@@ -2,24 +2,37 @@
  * 3D デッサン人形の性別ベース切替・2D 体型パッド・腰幅/手足長スライダーと体型プレビュー。
  * ExStudioDock(遅延ロード)からだけ読み込む。
  */
-import { useEffect, useLayoutEffect, useMemo, useRef, type Dispatch, type KeyboardEvent, type PointerEvent, type SetStateAction } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type KeyboardEvent, type PointerEvent, type ReactNode, type SetStateAction } from 'react';
+import { uid } from '../../core/document';
 import {
   applyPhysiqueToMannequin,
   createDefaultMannequin,
   createMannequinProjection,
+  DEFAULT_MANNEQUIN_CAMERA,
   getMannequinLimbPositions,
+  MANNEQUIN_BUILTIN_POSE_PRESETS,
+  MANNEQUIN_CAMERA_LIMITS,
+  MANNEQUIN_CAMERA_PRESETS,
   MANNEQUIN_GENDER_PRESETS,
   mannequinBoneRadius,
   poseMannequin,
+  sanitizeMannequinCameraValue,
+  sanitizeMannequinPose,
+  sanitizeMannequinPosePresets,
+  vec3Add,
+  vec3Scale,
+  type MannequinCameraPose,
   type MannequinGender,
   type MannequinIkLimb,
   type MannequinPhysique,
   type MannequinPose,
+  type MannequinPosePreset,
   type Vec3,
 } from '../../domain/scene3d/mannequin';
 
 type SetPhysique = Dispatch<SetStateAction<MannequinPhysique>>;
 type SetIkTargets = Dispatch<SetStateAction<Partial<Record<MannequinIkLimb, Vec3>>>>;
+type SetCamera = Dispatch<SetStateAction<MannequinCameraPose>>;
 
 const GENDERS: readonly (readonly [MannequinGender, string])[] = [['male', '男性'], ['female', '女性'], ['child', '子供']];
 const PREVIEW_W = 140;
@@ -35,6 +48,15 @@ interface IkDrag {
   readonly button: HTMLButtonElement;
   readonly pointerId: number;
   readonly moveTo: (clientX: number, clientY: number) => void;
+}
+
+interface OrbitDrag {
+  readonly canvas: HTMLCanvasElement;
+  readonly pointerId: number;
+  readonly x: number;
+  readonly y: number;
+  readonly yaw: number;
+  readonly pitch: number;
 }
 
 const clampAxis = (v: number) => Math.round(Math.max(-1, Math.min(1, v)) * 100) / 100;
@@ -138,23 +160,25 @@ function PhysiquePad({ physique, onChange }: { physique: MannequinPhysique; onCh
   );
 }
 
-function PhysiquePreview({ physique, pose, groundShadow = true, onIkTargetsChange }: {
+function PhysiquePreview({ physique, pose, groundShadow = true, onIkTargetsChange, onCameraChange }: {
   physique: MannequinPhysique;
   pose: MannequinPose;
   groundShadow?: boolean;
   onIkTargetsChange: SetIkTargets;
+  onCameraChange: SetCamera;
 }) {
+  const previewRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const dragRef = useRef<IkDrag | null>(null);
-  const { armLeftDeg, armRightDeg, headTiltDeg, camDistM, ikTargets } = pose;
+  const orbitRef = useRef<OrbitDrag | null>(null);
+  const { ikTargets, camYawDeg = 0, camPitchDeg = 0 } = pose;
   const base = useMemo(() => applyPhysiqueToMannequin(createDefaultMannequin('mannequin-preview'), physique), [physique]);
-  const scene = useMemo(() => poseMannequin(base, { armLeftDeg, armRightDeg, headTiltDeg, camDistM, ikTargets }),
-    [base, armLeftDeg, armRightDeg, headTiltDeg, camDistM, ikTargets]);
+  const scene = useMemo(() => poseMannequin(base, pose), [base, pose]);
   const positions = getMannequinLimbPositions(scene);
   const projection = createMannequinProjection(scene.camera, PREVIEW_W, PREVIEW_H);
   // 床は IK で動かない立ち姿の足元に合わせる。カメラが寄って足が枠外でも下端に残す。
   const restFoot = getMannequinLimbPositions(base).footL;
-  const floorY = Math.min(PREVIEW_H - 8, restFoot ? projection.project(restFoot).sy + 3 : PREVIEW_H);
+  const floorY = Math.max(16, Math.min(PREVIEW_H - 8, restFoot ? projection.project(restFoot).sy + 3 : PREVIEW_H));
   const horizon = floorY - 16;
   const floorLines = [horizon, floorY - 8, floorY + 6].map((y) => `M0 ${y}H${PREVIEW_W}`).join('')
     + [-3, -2, -1, 0, 1, 2, 3].map((i) => `M${PREVIEW_W / 2 + i * 14} ${horizon}L${PREVIEW_W / 2 + i * 34} ${PREVIEW_H}`).join('');
@@ -164,25 +188,73 @@ function PhysiquePreview({ physique, pose, groundShadow = true, onIkTargetsChang
     dragRef.current = null;
     if (drag?.button.hasPointerCapture(drag.pointerId)) drag.button.releasePointerCapture(drag.pointerId);
   };
-  useLayoutEffect(() => finishDrag, []);
+  const finishOrbit = () => {
+    const drag = orbitRef.current;
+    orbitRef.current = null;
+    if (!drag) return;
+    delete drag.canvas.dataset.orbiting;
+    if (drag.canvas.hasPointerCapture?.(drag.pointerId)) drag.canvas.releasePointerCapture(drag.pointerId);
+  };
+  useLayoutEffect(() => () => { finishDrag(); finishOrbit(); }, []);
+
+  const startOrbit = (event: PointerEvent<HTMLCanvasElement>) => {
+    if (event.button !== 0 || orbitRef.current || dragRef.current) return;
+    const { currentTarget: canvas, pointerId, clientX, clientY } = event;
+    canvas.setPointerCapture?.(pointerId);
+    canvas.dataset.orbiting = 'true';
+    orbitRef.current = { canvas, pointerId, x: clientX, y: clientY, yaw: camYawDeg, pitch: camPitchDeg };
+  };
+
+  const moveOrbit = (event: PointerEvent<HTMLCanvasElement>) => {
+    const drag = orbitRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const camYawDeg = sanitizeMannequinCameraValue('camYawDeg', Math.round(drag.yaw + (event.clientX - drag.x) * 1.2));
+    const camPitchDeg = sanitizeMannequinCameraValue('camPitchDeg', Math.round(drag.pitch + (event.clientY - drag.y) * 0.8));
+    onCameraChange((previous) => previous.camYawDeg === camYawDeg && previous.camPitchDeg === camPitchDeg
+      ? previous : { ...previous, camYawDeg, camPitchDeg });
+  };
+
+  const endOrbit = (event: PointerEvent<HTMLCanvasElement>) => {
+    if (orbitRef.current?.pointerId === event.pointerId) finishOrbit();
+  };
+
+  useEffect(() => {
+    const preview = previewRef.current;
+    const zoom = (event: WheelEvent) => {
+      if (event.ctrlKey) return;
+      event.preventDefault();
+      if (dragRef.current) return;
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? PREVIEW_H : 1;
+      onCameraChange((previous) => {
+        const distance = previous.camDistM * Math.exp(event.deltaY * unit * 0.002);
+        const camDistM = Math.max(MANNEQUIN_CAMERA_LIMITS.camDistM.min, Math.min(MANNEQUIN_CAMERA_LIMITS.camDistM.max, distance));
+        return previous.camDistM === camDistM ? previous : { ...previous, camDistM };
+      });
+    };
+    preview?.addEventListener('wheel', zoom, { passive: false });
+    return () => preview?.removeEventListener('wheel', zoom);
+  }, [onCameraChange]);
 
   const setTarget = (limb: MannequinIkLimb, target: Vec3) =>
     onIkTargetsChange((previous) => ({ ...previous, [limb]: target }));
 
   const startDrag = (event: PointerEvent<HTMLButtonElement>, limb: MannequinIkLimb, point: Vec3) => {
-    if (event.button !== 0 || dragRef.current) return;
+    if (event.button !== 0 || dragRef.current || orbitRef.current) return;
     const rect = canvasRef.current?.getBoundingClientRect();
     if (!rect || rect.width <= 0 || rect.height <= 0) return;
     const { currentTarget: button, pointerId, clientX, clientY } = event;
     button.setPointerCapture(pointerId);
     button.focus({ preventScroll: true });
-    const scale = projection.metersPerPixel(point.z);
+    const scale = projection.metersPerPixel(point);
     const scaleX = scale * PREVIEW_W / rect.width;
     const scaleY = scale * PREVIEW_H / rect.height;
     dragRef.current = {
       button,
       pointerId,
-      moveTo: (x, y) => setTarget(limb, { x: point.x + (x - clientX) * scaleX, y: point.y - (y - clientY) * scaleY, z: point.z }),
+      moveTo: (x, y) => setTarget(limb, vec3Add(point, vec3Add(
+        vec3Scale(projection.right, (x - clientX) * scaleX),
+        vec3Scale(projection.up, (clientY - y) * scaleY),
+      ))),
     };
   };
 
@@ -203,7 +275,7 @@ function PhysiquePreview({ physique, pose, groundShadow = true, onIkTargetsChang
     if (dragRef.current) return;
     const [dx, dy] = direction;
     const step = event.shiftKey ? 0.05 : 0.01;
-    setTarget(limb, { x: point.x + dx * step, y: point.y + dy * step, z: point.z });
+    setTarget(limb, vec3Add(point, vec3Add(vec3Scale(projection.right, dx * step), vec3Scale(projection.up, dy * step))));
   };
 
   useEffect(() => {
@@ -232,13 +304,24 @@ function PhysiquePreview({ physique, pose, groundShadow = true, onIkTargetsChang
 
   return (
     <>
-      <div className="ex-physique-preview">
+      <div ref={previewRef} className="ex-physique-preview">
         <svg className="ex-physique-floor" width={PREVIEW_W} height={PREVIEW_H} aria-hidden="true">
           <rect y={horizon} width={PREVIEW_W} height={PREVIEW_H - horizon} />
           <path d={floorLines} />
           {groundShadow !== false && <ellipse cx={PREVIEW_W / 2} cy={floorY} rx={24} ry={4} />}
         </svg>
-        <canvas ref={canvasRef} width={PREVIEW_W} height={PREVIEW_H} role="img" aria-label="3D人形プレビュー" />
+        <canvas
+          ref={canvasRef}
+          width={PREVIEW_W}
+          height={PREVIEW_H}
+          role="img"
+          aria-label="3D人形プレビュー"
+          onPointerDown={startOrbit}
+          onPointerMove={moveOrbit}
+          onPointerUp={endOrbit}
+          onPointerCancel={endOrbit}
+          onLostPointerCapture={endOrbit}
+        />
         {IK_HANDLES.map(([limb, label]) => {
           const point = positions[limb];
           if (!point) return null;
@@ -279,13 +362,14 @@ function PhysiquePreview({ physique, pose, groundShadow = true, onIkTargetsChang
 }
 
 /** カード先頭: 性別ベース切替・体型プレビュー・2D 体型パッド。 */
-export function MannequinBodyPicker({ physique, pose, groundShadow = true, onChange, onStatus, onIkTargetsChange }: {
+export function MannequinBodyPicker({ physique, pose, groundShadow = true, onChange, onStatus, onIkTargetsChange, onCameraChange }: {
   physique: MannequinPhysique;
   pose: MannequinPose;
   groundShadow?: boolean;
   onChange: SetPhysique;
   onStatus(message: string): void;
   onIkTargetsChange: SetIkTargets;
+  onCameraChange: SetCamera;
 }) {
   return (
     <>
@@ -306,7 +390,13 @@ export function MannequinBodyPicker({ physique, pose, groundShadow = true, onCha
           </button>
         ))}
       </div>
-      <PhysiquePreview physique={physique} pose={pose} groundShadow={groundShadow} onIkTargetsChange={onIkTargetsChange} />
+      <PhysiquePreview
+        physique={physique}
+        pose={pose}
+        groundShadow={groundShadow}
+        onIkTargetsChange={onIkTargetsChange}
+        onCameraChange={onCameraChange}
+      />
       <PhysiquePad physique={physique} onChange={onChange} />
     </>
   );
@@ -341,5 +431,166 @@ export function MannequinPhysiqueSliders({ physique, onChange }: { physique: Man
         </button>
       </div>
     </>
+  );
+}
+
+const CAMERA_SLIDERS = [
+  ['camYawDeg', '水平回転'],
+  ['camPitchDeg', '上下角度'],
+  ['camFovDeg', '視野角'],
+] as const;
+
+export function MannequinCameraControls({ camera, onCameraChange, children }: {
+  camera: MannequinCameraPose;
+  onCameraChange: SetCamera;
+  children: ReactNode;
+}) {
+  return (
+    <fieldset className="ex-mannequin-controls">
+      <legend>カメラ</legend>
+      <div className="ex-mannequin-presets" role="group" aria-label="カメラアングル">
+        {MANNEQUIN_CAMERA_PRESETS.map(({ id, name, camYawDeg, camPitchDeg }) => (
+          <button
+            key={id}
+            type="button"
+            className="ex-btn"
+            aria-pressed={camera.camYawDeg === camYawDeg && camera.camPitchDeg === camPitchDeg}
+            onClick={() => onCameraChange((previous) => ({ ...previous, camYawDeg, camPitchDeg }))}
+          >
+            {name}
+          </button>
+        ))}
+      </div>
+      {CAMERA_SLIDERS.map(([key, label]) => {
+        const value = `${camera[key]}°`;
+        return (
+          <label key={key} className="ex-row ex-row-value">
+            <span>{label}</span>
+            <input
+              type="range"
+              aria-label={'3D' + label}
+              aria-valuetext={value}
+              {...MANNEQUIN_CAMERA_LIMITS[key]}
+              step={1}
+              value={camera[key]}
+              onChange={(event) => {
+                const next = Number(event.currentTarget.value);
+                onCameraChange((previous) => ({ ...previous, [key]: next }));
+              }}
+            />
+            <span className="tabular-nums">{value}</span>
+          </label>
+        );
+      })}
+      {children}
+      <button type="button" className="ex-btn" onClick={() => onCameraChange(DEFAULT_MANNEQUIN_CAMERA)}>
+        カメラリセット
+      </button>
+    </fieldset>
+  );
+}
+
+const MANNEQUIN_POSE_STORAGE_KEY = 'hitpaint.mannequin-poses.v1';
+const EXTRA_POSES: readonly MannequinPosePreset[] = [
+  { id: 'action', name: 'アクション', pose: { armLeftDeg: -55, armRightDeg: 70, headTiltDeg: -15, camDistM: 2.6 } },
+  { id: 'wave', name: '挙手', pose: { armLeftDeg: -85, armRightDeg: -85, headTiltDeg: 10, camDistM: 3.2 } },
+];
+
+function readSavedPoses(): MannequinPosePreset[] {
+  const saved = window.localStorage.getItem(MANNEQUIN_POSE_STORAGE_KEY);
+  if (!saved) return [];
+  try {
+    return sanitizeMannequinPosePresets(JSON.parse(saved));
+  } catch {
+    return [];
+  }
+}
+
+export function MannequinPosePresets({ pose, onApply, onStatus }: {
+  pose: MannequinPose;
+  onApply(pose: MannequinPose): void;
+  onStatus(message: string): void;
+}) {
+  const nameId = useId();
+  const nameInput = useRef<HTMLInputElement>(null);
+  const savedSelect = useRef<HTMLSelectElement>(null);
+  const [name, setName] = useState('');
+  const [presets, setPresets] = useState<MannequinPosePreset[]>([]);
+  const [selectedId, setSelectedId] = useState('');
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    try {
+      setPresets(readSavedPoses());
+    } catch {
+      setError('保存済みポーズを読み込めませんでした');
+    }
+  }, []);
+
+  const selected = presets.find(({ id }) => id === selectedId) ?? presets[0];
+  const apply = (preset: MannequinPosePreset, message = `${preset.name}を適用しました`) => {
+    onApply(preset.pose);
+    onStatus(message);
+  };
+  const presetButton = (preset: MannequinPosePreset, message?: string) => (
+    <button key={preset.id} type="button" className="ex-btn" onClick={() => apply(preset, message)}>{preset.name}</button>
+  );
+  const writePresets = (next: MannequinPosePreset[]) => {
+    window.localStorage.setItem(MANNEQUIN_POSE_STORAGE_KEY, JSON.stringify(next));
+    setPresets(next);
+    setError('');
+  };
+  const save = () => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    try {
+      const preset = { id: uid('pose'), name: trimmed, pose: sanitizeMannequinPose(pose) };
+      writePresets([...readSavedPoses(), preset]);
+      setSelectedId(preset.id);
+      setName('');
+      nameInput.current?.focus();
+      onStatus(`${trimmed}を保存しました`);
+    } catch {
+      setError('ポーズを保存できませんでした');
+    }
+  };
+  const remove = (preset: MannequinPosePreset) => {
+    try {
+      const next = readSavedPoses().filter(({ id }) => id !== preset.id);
+      writePresets(next);
+      if (next.length) savedSelect.current?.focus();
+      else nameInput.current?.focus();
+      onStatus(`${preset.name}を削除しました`);
+    } catch {
+      setError('ポーズを削除できませんでした');
+    }
+  };
+
+  return (
+    <fieldset className="ex-mannequin-controls">
+      <legend>ポーズプリセット</legend>
+      <div className="ex-mannequin-presets">{MANNEQUIN_BUILTIN_POSE_PRESETS.map((preset) => presetButton(preset))}</div>
+      <details>
+        <summary>その他のポーズ</summary>
+        <div className="ex-mannequin-presets">
+          {EXTRA_POSES.map((preset) => presetButton(preset, `3Dポーズ適用: ${preset.id}`))}
+        </div>
+      </details>
+      <form className="ex-row" onSubmit={(event) => { event.preventDefault(); save(); }}>
+        <label htmlFor={nameId}>ポーズ名</label>
+        <input type="text" ref={nameInput} id={nameId} value={name} onChange={(event) => setName(event.target.value)} />
+        <button type="submit" className="ex-btn" disabled={!name.trim()}>保存</button>
+      </form>
+      {selected ? (
+        <div className="ex-row">
+          <select ref={savedSelect} aria-label="保存済みポーズ" value={selected.id} onChange={(event) => setSelectedId(event.target.value)}>
+            {presets.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+          </select>
+          <button type="button" className="ex-btn" onClick={() => apply(selected)}>適用</button>
+          <button type="button" className="ex-btn" onClick={() => remove(selected)}>削除</button>
+        </div>
+      ) : !error && <span className="ex-status">保存済みポーズなし</span>}
+      {error && <span role="alert" className="ex-status">{error}</span>}
+    </fieldset>
   );
 }

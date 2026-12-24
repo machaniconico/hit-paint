@@ -169,19 +169,40 @@ export function computeMannequinBoneTransforms(scene: MannequinScene, morph?: Bo
 }
 
 /** Perspective used by the software renderer, including its near-depth clamp. */
-export function createMannequinProjection({ position, fovYDeg }: MannequinScene['camera'], width: number, height: number) {
+export function createMannequinProjection(
+  { position, yawDeg = 0, pitchDeg = 0, rollDeg = 0, fovYDeg }: MannequinScene['camera'],
+  width: number,
+  height: number,
+) {
+  const yaw = yawDeg * Math.PI / 180;
+  const pitch = pitchDeg * Math.PI / 180;
+  const forward = vec3Scale(orbitDirection(yaw, pitch), -1);
+  const horizontal = { x: Math.cos(yaw), y: 0, z: -Math.sin(yaw) };
+  const vertical = vec3Cross(horizontal, forward);
+  const roll = rollDeg * Math.PI / 180;
+  const right = roll === 0 ? horizontal : vec3Add(vec3Scale(horizontal, Math.cos(roll)), vec3Scale(vertical, Math.sin(roll)));
+  const up = roll === 0 ? vertical : vec3Cross(right, forward);
   const focal = (height * 0.5) / Math.tan(((fovYDeg * Math.PI) / 180) * 0.5);
   const cx = width * 0.5;
   const cy = height * 0.5;
-  const depthAt = (worldZ: number) => Math.max(0.1, position.z - worldZ);
+  const cameraDepth = (offset: Vec3) => Math.max(0.1, vec3Dot(offset, forward));
   return {
     focal,
+    right,
+    up,
     project(point: Vec3) {
-      const z = depthAt(point.z);
-      return { sx: cx + ((point.x - position.x) * focal) / z, sy: cy - ((point.y - position.y) * focal) / z, z };
+      const offset = vec3Sub(point, position);
+      const z = cameraDepth(offset);
+      return { sx: cx + vec3Dot(offset, right) * focal / z, sy: cy - vec3Dot(offset, up) * focal / z, z };
     },
-    metersPerPixel: (worldZ: number) => depthAt(worldZ) / focal,
+    metersPerPixel: (point: Vec3 | number) =>
+      cameraDepth(vec3Sub(typeof point === 'number' ? { ...position, z: point } : point, position)) / focal,
   };
+}
+
+function orbitDirection(yaw: number, pitch: number): Vec3 {
+  const horizontal = Math.cos(pitch);
+  return { x: horizontal * Math.sin(yaw), y: Math.sin(pitch), z: horizontal * Math.cos(yaw) };
 }
 
 /**
@@ -488,25 +509,147 @@ export interface MannequinPose {
   readonly armLeftDeg: number;
   readonly armRightDeg: number;
   readonly headTiltDeg: number;
+  readonly headPitchDeg?: number;
   readonly camDistM: number;
+  readonly camYawDeg?: number;
+  readonly camPitchDeg?: number;
+  readonly camFovDeg?: number;
   readonly ikTargets?: Partial<Record<MannequinIkLimb, Vec3>>;
 }
 
-/** 腕・頭の傾き、IK とカメラ距離を反映する。3D プレビューと LT 変換で共有する。 */
+export type MannequinCameraPose = Required<Pick<MannequinPose, 'camDistM' | 'camYawDeg' | 'camPitchDeg' | 'camFovDeg'>>;
+
+export const MANNEQUIN_CAMERA_LIMITS = {
+  camDistM: { min: 1.5, max: 6 },
+  camYawDeg: { min: -180, max: 180 },
+  camPitchDeg: { min: -60, max: 60 },
+  camFovDeg: { min: 20, max: 90 },
+} as const;
+
+export const DEFAULT_MANNEQUIN_CAMERA: MannequinCameraPose = {
+  camDistM: 3, camYawDeg: 0, camPitchDeg: 0, camFovDeg: 45,
+};
+
+export interface MannequinPosePreset {
+  readonly id: string;
+  readonly name: string;
+  readonly pose: MannequinPose;
+  readonly builtin?: boolean;
+}
+
+const STANDING_POSE: MannequinPose = { armLeftDeg: 0, armRightDeg: 0, headTiltDeg: 0, camDistM: 3 };
+
+export const MANNEQUIN_BUILTIN_POSE_PRESETS: readonly MannequinPosePreset[] = [
+  { id: 'stand', name: '立ち', builtin: true, pose: STANDING_POSE },
+  {
+    id: 'walk', name: '歩行', builtin: true, pose: {
+      ...STANDING_POSE, camYawDeg: 30, ikTargets: {
+        handL: { x: -0.25, y: 1, z: -0.22 }, handR: { x: 0.25, y: 1.05, z: 0.25 },
+        footL: { x: -0.1, y: 0.16, z: 0.3 }, footR: { x: 0.1, y: 0.17, z: -0.26 },
+      },
+    },
+  },
+  {
+    id: 'guard', name: '構え', builtin: true, pose: {
+      ...STANDING_POSE, camYawDeg: 25, ikTargets: {
+        handL: { x: -0.17, y: 1.47, z: 0.32 }, handR: { x: 0.12, y: 1.39, z: 0.42 },
+        footL: { x: -0.28, y: 0.19, z: 0.2 }, footR: { x: 0.3, y: 0.19, z: -0.18 },
+      },
+    },
+  },
+  {
+    id: 'sit', name: '座り', builtin: true, pose: {
+      ...STANDING_POSE, camYawDeg: 40, ikTargets: {
+        handL: { x: -0.2, y: 1.02, z: 0.24 }, handR: { x: 0.2, y: 1.02, z: 0.24 },
+        footL: { x: -0.15, y: 0.53, z: 0.44 }, footR: { x: 0.15, y: 0.53, z: 0.44 },
+      },
+    },
+  },
+  {
+    id: 'lookup', name: '見上げ', builtin: true,
+    pose: { armLeftDeg: 20, armRightDeg: 20, headTiltDeg: -10, headPitchDeg: -30, camDistM: 2.2, camYawDeg: 25 },
+  },
+];
+
+export const MANNEQUIN_CAMERA_PRESETS = [
+  { id: 'front', name: '正面', camYawDeg: 0, camPitchDeg: 0 },
+  { id: 'oblique', name: '斜め', camYawDeg: 35, camPitchDeg: 0 },
+  { id: 'side', name: '横', camYawDeg: 90, camPitchDeg: 0 },
+  { id: 'low', name: 'アオリ', camYawDeg: 0, camPitchDeg: -30 },
+  { id: 'high', name: 'フカン', camYawDeg: 0, camPitchDeg: 35 },
+] as const;
+
+const asRecord = (value: unknown): Record<string, unknown> =>
+  value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+const finiteNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
+const boundedNumber = (value: unknown, fallback: number, min: number, max: number): number =>
+  finiteNumber(value) ? Math.max(min, Math.min(max, value)) : fallback;
+
+export function sanitizeMannequinCameraValue(key: keyof MannequinCameraPose, value: unknown): number {
+  const { min, max } = MANNEQUIN_CAMERA_LIMITS[key];
+  return boundedNumber(value, DEFAULT_MANNEQUIN_CAMERA[key], min, max);
+}
+
+export function sanitizeMannequinPose(raw: unknown): MannequinPose & MannequinCameraPose {
+  const src = asRecord(raw);
+  const targets = asRecord(src.ikTargets);
+  const ikTargets: Partial<Record<MannequinIkLimb, Vec3>> = {};
+  for (const [limb] of IK_CHAINS) {
+    const { x, y, z } = asRecord(targets[limb]);
+    if (finiteNumber(x) && finiteNumber(y) && finiteNumber(z)) ikTargets[limb] = { x, y, z };
+  }
+  return {
+    armLeftDeg: boundedNumber(src.armLeftDeg, 0, -90, 90),
+    armRightDeg: boundedNumber(src.armRightDeg, 0, -90, 90),
+    headTiltDeg: boundedNumber(src.headTiltDeg, 0, -45, 45),
+    ...(finiteNumber(src.headPitchDeg) ? { headPitchDeg: boundedNumber(src.headPitchDeg, 0, -45, 45) } : {}),
+    camDistM: sanitizeMannequinCameraValue('camDistM', src.camDistM),
+    camYawDeg: sanitizeMannequinCameraValue('camYawDeg', src.camYawDeg),
+    camPitchDeg: sanitizeMannequinCameraValue('camPitchDeg', src.camPitchDeg),
+    camFovDeg: sanitizeMannequinCameraValue('camFovDeg', src.camFovDeg),
+    ...(Object.keys(ikTargets).length > 0 ? { ikTargets } : {}),
+  };
+}
+
+/** ストレージ由来のカスタムプリセットを検証する。 */
+export function sanitizeMannequinPosePresets(raw: unknown): MannequinPosePreset[] {
+  if (!Array.isArray(raw)) return [];
+  const ids = new Set(MANNEQUIN_BUILTIN_POSE_PRESETS.map(({ id }) => id));
+  const presets: MannequinPosePreset[] = [];
+  for (const entry of raw) {
+    const { id, name, pose, builtin } = asRecord(entry);
+    if (builtin === true || typeof id !== 'string' || !id.trim() || ids.has(id)
+      || typeof name !== 'string' || !name.trim() || !pose || typeof pose !== 'object' || Array.isArray(pose)) continue;
+    ids.add(id);
+    presets.push({ id, name: name.trim(), pose: sanitizeMannequinPose(pose) });
+  }
+  return presets;
+}
+
+/** 腕・頭の傾き、IK とカメラを反映する。3D プレビューと LT 変換で共有する。 */
 export function poseMannequin(scene: MannequinScene, pose: MannequinPose): MannequinScene {
   const degByBone: Record<string, number> = {
     upperArmL: pose.armLeftDeg,
     upperArmR: -pose.armRightDeg,
     head: pose.headTiltDeg,
   };
+  const yawDeg = sanitizeMannequinCameraValue('camYawDeg', pose.camYawDeg);
+  const pitchDeg = sanitizeMannequinCameraValue('camPitchDeg', pose.camPitchDeg);
+  const fovYDeg = sanitizeMannequinCameraValue('camFovDeg', pose.camFovDeg);
+  const direction = orbitDirection(yawDeg * Math.PI / 180, pitchDeg * Math.PI / 180);
+  const position = vec3Add({ x: 0, y: 1, z: 0 }, vec3Scale(direction, pose.camDistM));
+  const headPitch = boundedNumber(pose.headPitchDeg, 0, -45, 45);
   const posed = {
     ...scene,
-    camera: { ...scene.camera, position: { ...scene.camera.position, z: pose.camDistM } },
-    bones: scene.bones.map((b) =>
-      b.id in degByBone
-        ? { ...b, rotation: quatFromAxisAngle({ x: 0, y: 0, z: 1 }, (degByBone[b.id] * Math.PI) / 180) }
-        : b,
-    ),
+    camera: { ...scene.camera, position, yawDeg, pitchDeg, fovYDeg },
+    bones: scene.bones.map((bone) => {
+      if (!(bone.id in degByBone)) return bone;
+      const tilt = quatFromAxisAngle({ x: 0, y: 0, z: 1 }, degByBone[bone.id] * Math.PI / 180);
+      const rotation = bone.id === 'head' && headPitch !== 0
+        ? quatMul(tilt, quatFromAxisAngle({ x: 1, y: 0, z: 0 }, headPitch * Math.PI / 180))
+        : tilt;
+      return { ...bone, rotation };
+    }),
   };
   if (!pose.ikTargets || Object.keys(pose.ikTargets).length === 0) return posed;
 

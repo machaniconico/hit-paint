@@ -5,12 +5,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   applyPhysiqueToMannequin,
   createDefaultMannequin,
+  createMannequinProjection,
   getMannequinLimbPositions,
+  MANNEQUIN_BUILTIN_POSE_PRESETS,
+  MANNEQUIN_CAMERA_PRESETS,
   MANNEQUIN_GENDER_PRESETS,
   poseMannequin,
   quatFromAxisAngle,
   quatNorm,
   quatRotateVec,
+  sanitizeMannequinPosePresets,
   vec3Add,
   vec3Len,
   vec3Sub,
@@ -78,6 +82,68 @@ describe('mannequin two-bone pose', () => {
         expect(-down.y).toBeGreaterThanOrEqual(Math.cos(limit.maxSwingRad) - 1e-10);
       }
     }
+  });
+});
+
+describe('mannequin camera projection', () => {
+  it('exactly matches the original front projection with omitted and explicit defaults', () => {
+    const focal = 90 / Math.tan((45 * Math.PI / 180) * 0.5);
+    for (const cameraPose of [standing, { ...standing, camYawDeg: 0, camPitchDeg: 0, camFovDeg: 45 }]) {
+      const { camera } = poseMannequin(base, cameraPose);
+      expect(camera).toEqual(base.camera);
+      const projection = createMannequinProjection(camera, 140, 180);
+      for (const point of [
+        { x: 0.4, y: 1.3, z: 0.25 },
+        { x: -0.4, y: 0.5, z: -0.25 },
+        { x: 0.05, y: 1, z: 3.5 },
+      ]) {
+        const z = Math.max(0.1, 3 - point.z);
+        expect(projection.project(point)).toEqual({
+          sx: 70 + point.x * focal / z, sy: 90 - (point.y - 1) * focal / z, z,
+        });
+      }
+    }
+  });
+
+  it('orbits the same target and projects horizontal, vertical and depth offsets at the chosen FOV', () => {
+    const { camera } = poseMannequin(base, { ...standing, camYawDeg: 90, camPitchDeg: 30, camFovDeg: 90 });
+    expect(camera.position.x).toBeCloseTo(3 * Math.sqrt(3) / 2);
+    expect(camera.position.y).toBeCloseTo(2.5);
+    expect(camera.position.z).toBeCloseTo(0);
+    expect(camera.fovYDeg).toBe(90);
+    const projection = createMannequinProjection(camera, 140, 180);
+    const target = projection.project({ x: 0, y: 1, z: 0 });
+    expect(target.sx).toBeCloseTo(70);
+    expect(target.sy).toBeCloseTo(90);
+    expect(target.z).toBeCloseTo(3);
+    const right = projection.project({ x: 0, y: 1, z: -1 });
+    expect(right.sx).toBeCloseTo(100);
+    expect(right.sy).toBeCloseTo(90);
+    const up = projection.project({ x: -0.5, y: 1 + Math.sqrt(3) / 2, z: 0 });
+    expect(up.sx).toBeCloseTo(70);
+    expect(up.sy).toBeCloseTo(60);
+    expect(projection.project({ x: 1, y: 1, z: 0 }).z).toBeCloseTo(3 - Math.sqrt(3) / 2);
+  });
+
+  it('recovers legacy and malformed saved pose data within the camera bounds', () => {
+    expect(sanitizeMannequinPosePresets([
+      null,
+      { id: 'stand', name: '組み込みと重複', pose: standing },
+      { id: 'legacy', name: ' 旧ポーズ ', pose: standing },
+      { id: 'legacy', name: '重複', pose: standing },
+      {
+        id: 'saved', name: '保存ポーズ', pose: {
+          camYawDeg: 500, camPitchDeg: -90, camFovDeg: 15, camDistM: '3',
+          ikTargets: { handL: { x: 0, y: 1, z: 0 }, handR: { x: 0, y: '1', z: 0 } },
+        },
+      },
+    ])).toEqual([
+      { id: 'legacy', name: '旧ポーズ', pose: { ...standing, camYawDeg: 0, camPitchDeg: 0, camFovDeg: 45 } },
+      {
+        id: 'saved', name: '保存ポーズ',
+        pose: { ...standing, camYawDeg: 180, camPitchDeg: -60, camFovDeg: 20, ikTargets: { handL: { x: 0, y: 1, z: 0 } } },
+      },
+    ]);
   });
 });
 
@@ -248,6 +314,122 @@ describe('Ex Studio mannequin IK controls', () => {
     nudge(handle('右足IK'), 'ArrowUp', true);
     for (const [index, label] of outputs.entries()) expect(await exportPixels(label)).not.toEqual(baseline[index]);
     click('IKリセット');
+    for (const [index, label] of outputs.entries()) expect(await exportPixels(label)).toEqual(baseline[index]);
+  });
+
+  const field = (label: string) => container.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+  const change = (input: HTMLInputElement, value: string) => act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const cameraValues = () => ['3D水平回転', '3D上下角度', '3D視野角', '3Dカメラ距離'].map((label) => Number(field(label).value));
+  const preview = () => container.querySelector<HTMLCanvasElement>('canvas[aria-label="3D人形プレビュー"]')!;
+
+  it('applies the five built-in poses and saves, reloads, applies and deletes a custom pose', async () => {
+    const baseline = latestPreview();
+    expect(MANNEQUIN_BUILTIN_POSE_PRESETS).toHaveLength(5);
+    for (const preset of MANNEQUIN_BUILTIN_POSE_PRESETS) {
+      click(preset.name);
+      await settle();
+      expect(Number(field('3D左腕').value)).toBe(preset.pose.armLeftDeg);
+      expect(active()).toHaveLength(Object.keys(preset.pose.ikTargets ?? {}).length);
+      if (preset.name === '立ち') expect(latestPreview()).toEqual(baseline);
+      else expect(latestPreview()).not.toEqual(baseline);
+    }
+    click('歩行');
+    click('フカン');
+    change(field('3D視野角'), '55');
+    const savedCamera = cameraValues();
+    await settle();
+    const savedPreview = latestPreview();
+    const key = 'hitpaint.mannequin-poses.v1';
+    const name = container.querySelector<HTMLInputElement>('input[type="text"][id]')!;
+    change(name, '  歩行のアイデア  ');
+    click('保存');
+    expect(JSON.parse(window.localStorage.getItem(key)!)).toEqual([
+      expect.objectContaining({ name: '歩行のアイデア', pose: expect.objectContaining({
+        camYawDeg: 0, camPitchDeg: 35, camFovDeg: 55, ikTargets: expect.objectContaining({ handL: expect.any(Object) }),
+      }) }),
+    ]);
+
+    act(() => root.unmount());
+    root = createRoot(container);
+    act(() => root.render(createElement(ExStudioDock)));
+    const select = () => container.querySelector<HTMLSelectElement>('select[aria-label="保存済みポーズ"]');
+    expect(select()?.selectedOptions[0].textContent).toBe('歩行のアイデア');
+    expect(cameraValues()).toEqual([0, 0, 45, 3]);
+    click('適用');
+    await settle();
+    expect(cameraValues()).toEqual(savedCamera);
+    expect(latestPreview()).toEqual(savedPreview);
+    click('削除');
+    expect(JSON.parse(window.localStorage.getItem(key)!)).toEqual([]);
+    expect(select()).toBeNull();
+    act(() => root.unmount());
+    root = createRoot(container);
+    act(() => root.render(createElement(ExStudioDock)));
+    expect(select()).toBeNull();
+  });
+
+  it('applies angles, orbits with only the captured pointer, zooms and resets', async () => {
+    const original = latestPreview();
+    for (const { name, camYawDeg, camPitchDeg } of MANNEQUIN_CAMERA_PRESETS) {
+      click(name);
+      expect(cameraValues()).toEqual([camYawDeg, camPitchDeg, 45, 3]);
+      expect(button(name).getAttribute('aria-pressed')).toBe('true');
+    }
+    click('正面');
+    const canvas = preview();
+    let captured: number | undefined;
+    canvas.setPointerCapture = (id) => { captured = id; };
+    canvas.hasPointerCapture = (id) => captured === id;
+    canvas.releasePointerCapture = () => { captured = undefined; };
+    const drag = (type: string, x: number, y: number, pointerId = 1) =>
+      act(() => canvas.dispatchEvent(Object.assign(new MouseEvent(type, {
+        clientX: x, clientY: y, bubbles: true,
+      }), { pointerId })));
+    drag('pointerdown', 20, 20);
+    expect(captured).toBe(1);
+    drag('pointermove', 45, 45, 2);
+    expect(cameraValues()).toEqual([0, 0, 45, 3]);
+    drag('pointermove', 45, 45);
+    expect(cameraValues()).toEqual([30, 20, 45, 3]);
+    expect(active()).toEqual([]);
+    await settle();
+    expect(latestPreview()).not.toEqual(original);
+    drag('pointercancel', 45, 45);
+    expect(captured).toBeUndefined();
+    drag('pointermove', 80, 80);
+    expect(cameraValues()).toEqual([30, 20, 45, 3]);
+
+    const wheel = (deltaY: number, ctrlKey = false) => {
+      const event = new WheelEvent('wheel', { deltaY, ctrlKey, bubbles: true, cancelable: true });
+      act(() => canvas.dispatchEvent(event));
+      return event.defaultPrevented;
+    };
+    expect(wheel(100, true)).toBe(false);
+    expect(cameraValues()[3]).toBe(3);
+    expect(wheel(-150)).toBe(true);
+    expect(cameraValues()[3]).toBeLessThan(3);
+    expect(wheel(10_000)).toBe(true);
+    expect(cameraValues()[3]).toBe(6);
+    change(field('3D視野角'), '70');
+    expect(cameraValues()).toEqual([30, 20, 70, 6]);
+    click('カメラリセット');
+    await settle();
+    expect(cameraValues()).toEqual([0, 0, 45, 3]);
+    expect(latestPreview()).toEqual(original);
+  });
+
+  it('uses the live orbit and FOV for both LT outputs and restores the front output on reset', async () => {
+    const outputs = ['LT線画出力', 'LTトーン出力'];
+    const baseline = [];
+    for (const label of outputs) baseline.push(await exportPixels(label));
+    click('斜め');
+    change(field('3D上下角度'), '-20');
+    change(field('3D視野角'), '60');
+    for (const [index, label] of outputs.entries()) expect(await exportPixels(label)).not.toEqual(baseline[index]);
+    click('カメラリセット');
     for (const [index, label] of outputs.entries()) expect(await exportPixels(label)).toEqual(baseline[index]);
   });
 });
