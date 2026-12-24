@@ -1842,6 +1842,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
               <MannequinBodyPicker
                 physique={physique}
                 pose={{ armLeftDeg, armRightDeg, headTiltDeg, camDistM, ikTargets }}
+                groundShadow={groundShadowOn}
                 onChange={setPhysique}
                 onStatus={setStatusMsg}
                 onIkTargetsChange={setIkTargets}
@@ -1858,9 +1859,10 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
                 <span>頭傾き ({headTiltDeg}°)</span>
                 <input type="range" aria-label="3D頭傾き" min={-45} max={45} value={headTiltDeg} onChange={(e) => setHeadTiltDeg(Number(e.target.value))} />
               </label>
-              <label className="ex-row">
-                <span>カメラ距離 ({camDistM.toFixed(1)}m)</span>
+              <label className="ex-row ex-row-value">
+                <span>カメラ距離</span>
                 <input type="range" aria-label="3Dカメラ距離" min={1.5} max={6.0} step={0.1} value={camDistM} onChange={(e) => setCamDistM(Number(e.target.value))} />
+                <span className="tabular-nums">{camDistM.toFixed(1)}m</span>
               </label>
               <div className="ex-row">
                 <button type="button" className="ex-btn" onClick={() => applyPosePreset('stand')}>立ち</button>
@@ -1878,7 +1880,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
               </label>
               <MannequinPhysiqueSliders physique={physique} onChange={setPhysique} />
               <label className="ex-row">
-                <span>接地影 (Ground Shadow)</span>
+                <span>接地影</span>
                 <input type="checkbox" aria-label="3D接地影" checked={groundShadowOn} onChange={(e) => setGroundShadowOn(e.target.checked)} />
               </label>
               <div className="ex-row">

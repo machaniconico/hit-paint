@@ -137,6 +137,18 @@
   flex: 1;
 }
 
+/* 値を右端に出すスライダー行。ラベルと値は折り返さず、スライダー側が縮む。 */
+.ex-row-value > span { flex: none; white-space: nowrap; }
+.ex-row-value > input { flex: 1; min-width: 0; }
+.ex-row-value > .tabular-nums { min-width: 4ch; text-align: right; }
+
+/* パース変形・メッシュ変形の実行中表示 */
+.transform-grid .mini[aria-pressed="true"] {
+  background: var(--studio-active-bg);
+  border-color: var(--studio-accent);
+  box-shadow: inset 0 0 0 1px var(--studio-accent);
+}
+
 .ex-btn {
   background: var(--studio-panel-2);
   color: var(--studio-text);
@@ -175,7 +187,12 @@
   background: var(--studio-bg);
   border: 1px solid var(--studio-border);
 }
-.ex-physique-preview canvas { display: block; }
+.ex-physique-preview canvas { display: block; position: relative; }
+/* 床: 透明なキャンバスの背面に敷く。面 → グリッド → 接地影の順。 */
+.ex-physique-floor { position: absolute; inset: 0; fill: none; pointer-events: none; }
+.ex-physique-floor rect { fill: var(--studio-panel-2); }
+.ex-physique-floor path { stroke: var(--studio-control-border); opacity: 0.45; }
+.ex-physique-floor ellipse { fill: var(--studio-bg); }
 .ex-ik-handle {
   position: absolute;
   display: grid;
@@ -192,19 +209,23 @@
 }
 .ex-ik-handle::after {
   content: '';
-  width: 9px;
-  height: 9px;
-  border: 1px solid var(--studio-text);
+  box-sizing: border-box;
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--studio-on-accent);
   border-radius: 50%;
-  background: var(--studio-bg);
+  background: var(--studio-accent-strong);
+  box-shadow: 0 0 0 1px var(--studio-bg);
   pointer-events: none;
 }
-.ex-ik-handle:hover::after, .ex-ik-handle[data-active='true']::after {
+.ex-ik-handle:hover::after { background: var(--studio-accent); }
+.ex-ik-handle[data-active='true']::after {
   background: var(--studio-accent);
-  border-color: var(--studio-bg);
+  box-shadow: 0 0 0 1px var(--studio-bg), 0 0 0 3px var(--studio-accent);
 }
-.ex-ik-handle:active { cursor: grabbing; }
-.ex-ik-handle:focus-visible { z-index: 1; outline: 2px solid var(--studio-accent); }
+.ex-ik-handle:active { z-index: 1; cursor: grabbing; }
+.ex-ik-handle:active::after { width: 18px; height: 18px; }
+.ex-ik-handle:focus-visible { z-index: 1; outline: 2px solid var(--studio-accent); outline-offset: 2px; }
 .ex-ik-reset { align-self: center; }
 .ex-physique {
   display: grid;
@@ -214,12 +235,16 @@
   justify-items: center;
   align-items: center;
   gap: 4px 6px;
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--studio-border);
 }
 .ex-physique-top { grid-area: top; }
 .ex-physique-left { grid-area: left; }
 .ex-physique-right { grid-area: right; }
 .ex-physique-bottom { grid-area: bottom; }
 .ex-physique-readout { grid-area: readout; }
+.ex-physique .ex-physique-readout { color: var(--studio-text); }
 .ex-physique-pad {
   grid-area: pad;
   position: relative;

@@ -138,9 +138,10 @@ function PhysiquePad({ physique, onChange }: { physique: MannequinPhysique; onCh
   );
 }
 
-function PhysiquePreview({ physique, pose, onIkTargetsChange }: {
+function PhysiquePreview({ physique, pose, groundShadow = true, onIkTargetsChange }: {
   physique: MannequinPhysique;
   pose: MannequinPose;
+  groundShadow?: boolean;
   onIkTargetsChange: SetIkTargets;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -151,6 +152,12 @@ function PhysiquePreview({ physique, pose, onIkTargetsChange }: {
     [base, armLeftDeg, armRightDeg, headTiltDeg, camDistM, ikTargets]);
   const positions = getMannequinLimbPositions(scene);
   const projection = createMannequinProjection(scene.camera, PREVIEW_W, PREVIEW_H);
+  // 床は IK で動かない立ち姿の足元に合わせる。カメラが寄って足が枠外でも下端に残す。
+  const restFoot = getMannequinLimbPositions(base).footL;
+  const floorY = Math.min(PREVIEW_H - 8, restFoot ? projection.project(restFoot).sy + 3 : PREVIEW_H);
+  const horizon = floorY - 16;
+  const floorLines = [horizon, floorY - 8, floorY + 6].map((y) => `M0 ${y}H${PREVIEW_W}`).join('')
+    + [-3, -2, -1, 0, 1, 2, 3].map((i) => `M${PREVIEW_W / 2 + i * 14} ${horizon}L${PREVIEW_W / 2 + i * 34} ${PREVIEW_H}`).join('');
 
   const finishDrag = () => {
     const drag = dragRef.current;
@@ -226,6 +233,11 @@ function PhysiquePreview({ physique, pose, onIkTargetsChange }: {
   return (
     <>
       <div className="ex-physique-preview">
+        <svg className="ex-physique-floor" width={PREVIEW_W} height={PREVIEW_H} aria-hidden="true">
+          <rect y={horizon} width={PREVIEW_W} height={PREVIEW_H - horizon} />
+          <path d={floorLines} />
+          {groundShadow !== false && <ellipse cx={PREVIEW_W / 2} cy={floorY} rx={24} ry={4} />}
+        </svg>
         <canvas ref={canvasRef} width={PREVIEW_W} height={PREVIEW_H} role="img" aria-label="3D人形プレビュー" />
         {IK_HANDLES.map(([limb, label]) => {
           const point = positions[limb];
@@ -267,9 +279,10 @@ function PhysiquePreview({ physique, pose, onIkTargetsChange }: {
 }
 
 /** カード先頭: 性別ベース切替・体型プレビュー・2D 体型パッド。 */
-export function MannequinBodyPicker({ physique, pose, onChange, onStatus, onIkTargetsChange }: {
+export function MannequinBodyPicker({ physique, pose, groundShadow = true, onChange, onStatus, onIkTargetsChange }: {
   physique: MannequinPhysique;
   pose: MannequinPose;
+  groundShadow?: boolean;
   onChange: SetPhysique;
   onStatus(message: string): void;
   onIkTargetsChange: SetIkTargets;
@@ -293,7 +306,7 @@ export function MannequinBodyPicker({ physique, pose, onChange, onStatus, onIkTa
           </button>
         ))}
       </div>
-      <PhysiquePreview physique={physique} pose={pose} onIkTargetsChange={onIkTargetsChange} />
+      <PhysiquePreview physique={physique} pose={pose} groundShadow={groundShadow} onIkTargetsChange={onIkTargetsChange} />
       <PhysiquePad physique={physique} onChange={onChange} />
     </>
   );

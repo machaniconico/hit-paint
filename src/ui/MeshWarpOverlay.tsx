@@ -216,15 +216,18 @@ export default function MeshWarpOverlay({ mode, close }: Props) {
       + (below ? `M${x} ${y}L${below.x} ${below.y}` : '');
   }).join('');
 
+  const view = { transformOrigin: '0 0', transform: `translate(${vp.panX}px,${vp.panY}px) rotate(${vp.rotation}rad) scale(${vp.zoom})` };
   return createPortal(<dialog className="selection-transform mesh-warp" role="dialog" aria-modal="true"
     aria-label={title} ref={dialog} onCancel={e => { e.preventDefault(); close(); }}>
     <div ref={stage} className="transform-stage">
-      <div style={{ transformOrigin: '0 0', transform: `translate(${vp.panX}px,${vp.panY}px) rotate(${vp.rotation}rad) scale(${vp.zoom})` }}>
+      <div className="mesh-warp-clip"><div style={view}>
         <canvas className="mesh-warp-preview" ref={preview} style={{ width, height }} aria-hidden="true" />
         <svg className="mesh-warp-grid" width={width} height={height} aria-hidden="true">
           <path d={lines} vectorEffect="non-scaling-stroke" />
           <path d={lines} vectorEffect="non-scaling-stroke" />
         </svg>
+      </div></div>
+      <div style={view}>
         {grid.points.map((p, index) => <button key={index} type="button" data-mesh-handle={index}
           aria-label={mode === 'mesh' ? `制御点 ${index + 1}` : CORNERS[index]}
           aria-pressed={index === selected}
@@ -260,8 +263,10 @@ export default function MeshWarpOverlay({ mode, close }: Props) {
         {[2, 3, 4].map(n => <option key={n} value={n}>{n}×{n}</option>)}
       </select></label>}
       <button className="mini" type="button" onClick={() => reset(grid.cols)}>リセット</button>
-      <button className="mini" type="button" onClick={close} aria-keyshortcuts="Escape">キャンセル</button>
-      <button className="mini mesh-warp-apply" type="submit" onClick={apply} aria-keyshortcuts="Enter">適用</button>
+      <span className="mesh-warp-commit">
+        <button className="mini" type="button" onClick={close} aria-keyshortcuts="Escape">キャンセル</button>
+        <button className="mini mesh-warp-apply" type="submit" onClick={apply} aria-keyshortcuts="Enter">適用</button>
+      </span>
     </footer>
   </dialog>, document.body);
 }

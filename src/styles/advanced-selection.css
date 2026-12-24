@@ -71,8 +71,12 @@ dialog.selection-transform {
 .mesh-warp-preview, .mesh-warp-grid { position: absolute; inset: 0 auto auto 0; pointer-events: none; }
 .mesh-warp-preview { background: var(--studio-on-accent); }
 .mesh-warp-grid { overflow: visible; fill: none; }
-.mesh-warp-grid path:first-child { stroke: var(--studio-bg); stroke-width: 3px; }
-.mesh-warp-grid path:last-child { stroke: var(--studio-on-accent); stroke-width: 1px; }
+/* 暗色の縁 + アクセントの芯: 白地でも黒線画の上でも追える */
+.mesh-warp-grid path:first-child { stroke: var(--studio-bg); stroke-width: 3.5px; }
+.mesh-warp-grid path:last-child { stroke: var(--studio-accent); stroke-width: 1.5px; }
+/* 外周ハンドルが半分欠けないよう、ハンドルだけステージ外へ逃がす。プレビューと線はステージ内で切る。 */
+.mesh-warp .transform-stage { overflow: visible; clip-path: inset(-16px); }
+.mesh-warp-clip { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
 .mesh-warp [data-mesh-handle] {
   position: absolute; display: grid; place-items: center; width: 24px; height: 24px;
   padding: 0; border: 0; border-radius: 4px; background: transparent; cursor: grab;
@@ -87,11 +91,15 @@ dialog.selection-transform {
 .mesh-warp [data-mesh-handle]:active { cursor: grabbing; }
 .mesh-warp footer label { display: flex; align-items: center; gap: 4px; }
 .mesh-warp footer select { min-height: 24px; }
+.mesh-warp .mesh-warp-commit {
+  display: flex; gap: 8px; margin-left: 8px; padding-left: 16px; border-left: 1px solid var(--studio-control-border);
+}
 .mesh-warp .mesh-warp-apply {
   background: var(--studio-accent-strong); border-color: var(--studio-accent); color: var(--studio-on-accent);
 }
 .mesh-warp .mesh-warp-apply:hover { box-shadow: inset 0 0 0 1px var(--studio-on-accent); }
 @media (pointer: coarse) {
+  .mesh-warp .transform-stage { clip-path: inset(-24px); }
   .mesh-warp [data-mesh-handle] { width: 44px; height: 44px; }
   .mesh-warp footer :is(button, select) { min-width: 44px; min-height: 44px; }
 }

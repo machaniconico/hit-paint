@@ -216,9 +216,9 @@ export function InspectorSections() {
               <button className="mini wide" disabled={!canTransformActive}
                 onClick={() => s.rotateActiveLayer('180')}>180度</button>
               <button className="mini wide" disabled={!canTransformActive}
-                aria-haspopup="dialog" onClick={() => setWarpMode('perspective')}>パース変形</button>
+                aria-haspopup="dialog" aria-pressed={warpMode === 'perspective'} onClick={() => setWarpMode('perspective')}>パース変形</button>
               <button className="mini wide" disabled={!canTransformActive}
-                aria-haspopup="dialog" onClick={() => setWarpMode('mesh')}>メッシュ変形</button>
+                aria-haspopup="dialog" aria-pressed={warpMode === 'mesh'} onClick={() => setWarpMode('mesh')}>メッシュ変形</button>
             </div>
             {warpMode && (
               <LazyPart fallback={<span role="status">読み込み中…</span>}>

@@ -144,6 +144,17 @@ describe('Ex Studio mannequin IK controls', () => {
     window.localStorage.clear();
   });
 
+  it('shows the preview ground shadow only while the ground shadow setting is enabled', () => {
+    const toggle = container.querySelector<HTMLInputElement>('input[aria-label="3D接地影"]')!;
+    const shadow = () => container.querySelector('.ex-physique-floor ellipse');
+
+    expect(shadow()).not.toBeNull();
+    act(() => toggle.click());
+    expect(shadow()).toBeNull();
+    act(() => toggle.click());
+    expect(shadow()).not.toBeNull();
+  });
+
   it('projects each handle, drags at the current depth, and redraws the preview on keyboard nudges', async () => {
     const gizmos = projectMannequinGizmos(base, 140, 180);
     for (const [label, bone] of [['左手IK', 'foreArmL'], ['右手IK', 'foreArmR'], ['左足IK', 'shinL'], ['右足IK', 'shinR']]) {
