@@ -10,8 +10,14 @@ import '../styles/advanced-selection.css';
 
 type Point = MeshGrid['points'][number];
 type Drag = { index: number; pointer: number; start: Point; original: Point };
+type Pan = { pointer: number; x: number; y: number; usesSpace: boolean };
 type Props = { mode: 'mesh' | 'perspective'; close: () => void };
 
+const FIT_MARGIN = 28;
+const FIT_BOTTOM = 80;
+const MIN_ZOOM = 0.05;
+const MAX_ZOOM = 32;
+const clampZoom = (zoom: number, min = MIN_ZOOM, max = MAX_ZOOM) => Math.max(min, Math.min(max, zoom));
 const CORNERS = ['左上', '右上', '左下', '右下'];
 const NUDGES: Record<string, Point | undefined> = {
   ArrowLeft: { x: -1, y: 0 },
@@ -19,6 +25,10 @@ const NUDGES: Record<string, Point | undefined> = {
   ArrowUp: { x: 0, y: -1 },
   ArrowDown: { x: 0, y: 1 },
 };
+
+function rotatePoint({ x, y }: Point, cos: number, sin: number): Point {
+  return { x: x * cos - y * sin, y: x * sin + y * cos };
+}
 
 function toQuad([p00, p10, p01, p11]: Point[]) {
   return {
@@ -73,6 +83,8 @@ export default function MeshWarpOverlay({ mode, close }: Props) {
   });
   const [selected, select] = useState<number | null>(null);
   const drag = useRef<Drag>();
+  const pan = useRef<Pan>();
+  const space = useRef(false);
   const dialog = useRef<HTMLDialogElement>(null);
   const stage = useRef<HTMLDivElement>(null);
   const hud = useRef<HTMLElement>(null);
@@ -100,6 +112,61 @@ export default function MeshWarpOverlay({ mode, close }: Props) {
       observer?.disconnect();
       window.removeEventListener('resize', position);
       element.close?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    const element = stage.current!;
+    const isSpace = (e: KeyboardEvent) => e.code === 'Space' || e.key === ' ';
+    const stopPan = () => {
+      const gesture = pan.current;
+      pan.current = undefined;
+      if (gesture && element.hasPointerCapture?.(gesture.pointer)) element.releasePointerCapture(gesture.pointer);
+    };
+    const keyDown = (e: KeyboardEvent) => {
+      if (!isSpace(e) || e.isComposing || e.ctrlKey || e.metaKey) return;
+      if (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.matches('input, textarea, select'))) return;
+      if (e.target instanceof HTMLButtonElement && !e.target.hasAttribute('data-mesh-handle')) return;
+      space.current = true;
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    const keyUp = (e: KeyboardEvent) => {
+      if (!isSpace(e)) return;
+      space.current = false;
+      if (pan.current?.usesSpace) stopPan();
+    };
+    const blur = () => {
+      space.current = false;
+      stopPan();
+    };
+    const wheel = (e: WheelEvent) => {
+      if (e.deltaY === 0) return;
+      e.preventDefault();
+      if (drag.current) return;
+      const { viewport, setViewport } = useStore.getState();
+      const rect = element.getBoundingClientRect();
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? rect.height : 1;
+      const currentZoom = viewport.zoom;
+      const zoom = clampZoom(currentZoom * Math.exp(-e.deltaY * unit * 0.0015),
+        Math.min(MIN_ZOOM, currentZoom), Math.max(MAX_ZOOM, currentZoom));
+      if (!Number.isFinite(zoom) || zoom === currentZoom) return;
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      const anchor = screenToDoc(x, y, viewport);
+      const rotated = rotatePoint(anchor, Math.cos(viewport.rotation), Math.sin(viewport.rotation));
+      setViewport({ zoom, panX: x - rotated.x * zoom, panY: y - rotated.y * zoom });
+    };
+    element.addEventListener('wheel', wheel, { passive: false });
+    window.addEventListener('keydown', keyDown, true);
+    window.addEventListener('keyup', keyUp, true);
+    window.addEventListener('blur', blur);
+    return () => {
+      element.removeEventListener('wheel', wheel);
+      window.removeEventListener('keydown', keyDown, true);
+      window.removeEventListener('keyup', keyUp, true);
+      window.removeEventListener('blur', blur);
+      blur();
     };
   }, []);
 
@@ -208,6 +275,48 @@ export default function MeshWarpOverlay({ mode, close }: Props) {
     setGrid(createMeshGrid(width, height, divisions, divisions));
   }
 
+  function fitViewport() {
+    const rect = stage.current!.getBoundingClientRect();
+    const availableWidth = rect.width - 2 * FIT_MARGIN;
+    const availableHeight = rect.height - FIT_MARGIN - FIT_BOTTOM;
+    if (availableWidth <= 0 || availableHeight <= 0) return;
+    const { viewport, setViewport } = useStore.getState();
+    const cos = Math.cos(viewport.rotation), sin = Math.sin(viewport.rotation);
+    const points = [...grid.points, { x: 0, y: 0 }, { x: width, y: 0 }, { x: 0, y: height }, { x: width, y: height }];
+    const rotated = points.map(p => rotatePoint(p, cos, sin));
+    const xs = rotated.map(p => p.x), ys = rotated.map(p => p.y);
+    const left = Math.min(...xs), right = Math.max(...xs);
+    const top = Math.min(...ys), bottom = Math.max(...ys);
+    const zoom = clampZoom(Math.min(availableWidth / (right - left), availableHeight / (bottom - top)));
+    setViewport({
+      zoom,
+      panX: FIT_MARGIN + (availableWidth - (left + right) * zoom) / 2,
+      panY: FIT_MARGIN + (availableHeight - (top + bottom) * zoom) / 2,
+    });
+  }
+
+  function startPan(e: PointerEvent<HTMLDivElement>) {
+    const usesSpace = e.button === 0 && space.current;
+    if ((!usesSpace && e.button !== 1) || drag.current || pan.current) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    pan.current = { pointer: e.pointerId, x: e.clientX, y: e.clientY, usesSpace };
+  }
+
+  function movePan(e: PointerEvent<HTMLDivElement>) {
+    const gesture = pan.current;
+    if (!gesture || gesture.pointer !== e.pointerId) return;
+    const { viewport, setViewport } = useStore.getState();
+    setViewport({ panX: viewport.panX + e.clientX - gesture.x, panY: viewport.panY + e.clientY - gesture.y });
+    gesture.x = e.clientX;
+    gesture.y = e.clientY;
+  }
+
+  function endPan(e: PointerEvent<HTMLDivElement>) {
+    if (pan.current?.pointer === e.pointerId) pan.current = undefined;
+  }
+
   const stride = grid.cols + 1;
   const lines = grid.points.map(({ x, y }, i) => {
     const right = i % stride < grid.cols && grid.points[i + 1];
@@ -219,7 +328,8 @@ export default function MeshWarpOverlay({ mode, close }: Props) {
   const view = { transformOrigin: '0 0', transform: `translate(${vp.panX}px,${vp.panY}px) rotate(${vp.rotation}rad) scale(${vp.zoom})` };
   return createPortal(<dialog className="selection-transform mesh-warp" role="dialog" aria-modal="true"
     aria-label={title} ref={dialog} onCancel={e => { e.preventDefault(); close(); }}>
-    <div ref={stage} className="transform-stage">
+    <div ref={stage} className="transform-stage" onPointerDownCapture={startPan} onPointerMove={movePan}
+      onPointerUp={endPan} onPointerCancel={endPan} onLostPointerCapture={endPan}>
       <div className="mesh-warp-clip"><div style={view}>
         <canvas className="mesh-warp-preview" ref={preview} style={{ width, height }} aria-hidden="true" />
         <svg className="mesh-warp-grid" width={width} height={height} aria-hidden="true">
@@ -234,7 +344,7 @@ export default function MeshWarpOverlay({ mode, close }: Props) {
           style={{ left: p.x, top: p.y, transform: `translate(-50%, -50%) rotate(${-vp.rotation}rad) scale(${1 / vp.zoom})` }}
           onFocus={() => select(index)} onClick={() => select(index)}
           onPointerDown={e => {
-            if (drag.current || e.button !== 0) return;
+            if (drag.current || pan.current || e.button !== 0) return;
             e.currentTarget.focus();
             e.currentTarget.setPointerCapture?.(e.pointerId);
             drag.current = { index, pointer: e.pointerId, start: point(e), original: p };
@@ -263,6 +373,7 @@ export default function MeshWarpOverlay({ mode, close }: Props) {
         {[2, 3, 4].map(n => <option key={n} value={n}>{n}×{n}</option>)}
       </select></label>}
       <button className="mini" type="button" onClick={() => reset(grid.cols)}>リセット</button>
+      <button className="mini" type="button" onClick={fitViewport}>全体表示</button>
       <span className="mesh-warp-commit">
         <button className="mini" type="button" onClick={close} aria-keyshortcuts="Escape">キャンセル</button>
         <button className="mini mesh-warp-apply" type="submit" onClick={apply} aria-keyshortcuts="Enter">適用</button>

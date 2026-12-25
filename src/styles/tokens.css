@@ -231,9 +231,9 @@
 }
 /* 床: 透明なキャンバスの背面に敷く。面 → グリッド → 接地影の順。 */
 .ex-physique-floor { position: absolute; inset: 0; fill: none; pointer-events: none; }
-.ex-physique-floor rect { fill: var(--studio-panel-2); }
-.ex-physique-floor path { stroke: var(--studio-control-border); opacity: 0.45; }
-.ex-physique-floor ellipse { fill: var(--studio-bg); }
+.ex-physique-floor polygon { fill: var(--studio-control-border); opacity: 0.42; }
+.ex-physique-floor path { stroke: var(--studio-text); opacity: 0.28; }
+.ex-physique-floor ellipse { fill: var(--studio-bg); opacity: 0.92; }
 .ex-ik-handle {
   position: absolute;
   display: grid;
@@ -251,9 +251,9 @@
 .ex-ik-handle::after {
   content: '';
   box-sizing: border-box;
-  width: 14px;
-  height: 14px;
-  border: 2px solid var(--studio-on-accent);
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid var(--studio-on-accent);
   border-radius: 50%;
   background: var(--studio-accent-strong);
   box-shadow: 0 0 0 1px var(--studio-bg);

@@ -6,6 +6,7 @@ import { useStore } from '../../src/state/store';
 import { createMeshGrid, meshWarp } from '../../src/tools/mesh-warp';
 import { perspectiveWarp } from '../../src/tools/perspective';
 import { InspectorSections } from '../../src/ui/palettes/InspectorSections';
+import { screenToDoc } from '../../src/ui/screen-to-doc';
 
 const WIDTH = 40;
 const HEIGHT = 32;
@@ -121,6 +122,153 @@ afterEach(() => {
 });
 
 describe('on-canvas raster transforms', () => {
+  it.each([
+    ['メッシュ変形', 0],
+    ['パース変形', Math.PI / 5],
+  ] as const)('fits the document and displaced handles in %s', async (title, rotation) => {
+    rect = new DOMRect(ORIGIN.x, ORIGIN.y, 500, 340);
+    await open(title);
+    expect(state().viewport).toEqual(VIEWPORT);
+    drag(handle(0), 0, 0, -24, 9);
+    drag(handle(title === 'メッシュ変形' ? 15 : 3), WIDTH, HEIGHT, WIDTH - 8, HEIGHT - 5);
+    act(() => state().setViewport({ rotation }));
+
+    const fit = button(overlay()!, '全体表示');
+    expect(fit.classList.contains('mini')).toBe(true);
+    act(() => fit.click());
+    const { zoom, panX, panY } = state().viewport;
+    expect(state().viewport.rotation).toBe(rotation);
+    expect(zoom).toBeGreaterThanOrEqual(0.1);
+    expect(zoom).toBeLessThanOrEqual(16);
+    const points = Array.from(overlay()!.querySelectorAll<HTMLElement>('[data-mesh-handle]'), position);
+    points.push([0, 0], [0, HEIGHT], [WIDTH, 0], [WIDTH, HEIGHT]);
+    const xs = points.map(([x, y]) => panX + zoom * (x * Math.cos(rotation) - y * Math.sin(rotation)));
+    const ys = points.map(([x, y]) => panY + zoom * (x * Math.sin(rotation) + y * Math.cos(rotation)));
+    expect(Math.min(...xs)).toBeGreaterThanOrEqual(28 - 1e-8);
+    expect(Math.max(...xs)).toBeLessThanOrEqual(rect.width - 28 + 1e-8);
+    expect(Math.min(...ys)).toBeGreaterThanOrEqual(28 - 1e-8);
+    expect(Math.max(...ys)).toBeLessThanOrEqual(rect.height - 80 + 1e-8);
+    expect((Math.min(...xs) + Math.max(...xs)) / 2).toBeCloseTo(rect.width / 2);
+    expect((Math.min(...ys) + Math.max(...ys)) / 2).toBeCloseTo((rect.height + 28 - 80) / 2);
+    expect(Math.max((Math.max(...xs) - Math.min(...xs)) / (rect.width - 56),
+      (Math.max(...ys) - Math.min(...ys)) / (rect.height - 108))).toBeCloseTo(1);
+  });
+
+  it('zooms at the cursor without Ctrl and clamps the zoom in both directions', async () => {
+    await open('メッシュ変形');
+    const stage = overlay()!.querySelector('.transform-stage')!;
+    const x = 130, y = 115;
+    const anchor = screenToDoc(x, y, state().viewport);
+    for (const [deltaY, zoom] of [[-100, VIEWPORT.zoom * Math.exp(0.15)], [-1e5, 32], [1e5, 0.05]]) {
+      const event = new WheelEvent('wheel', {
+        deltaY, clientX: rect.left + x, clientY: rect.top + y, bubbles: true, cancelable: true,
+      });
+      act(() => stage.dispatchEvent(event));
+      expect(event.defaultPrevented).toBe(true);
+      expect(state().viewport.zoom).toBeCloseTo(zoom);
+      const point = screenToDoc(x, y, state().viewport);
+      expect(point.x).toBeCloseTo(anchor.x);
+      expect(point.y).toBeCloseTo(anchor.y);
+    }
+  });
+
+  it.each([[32, -100], [32, 0], [2, 0], [40, -100], [0.025, 100]])(
+    'keeps the viewport at zoom %s for wheel deltaY %s', async (zoom, deltaY) => {
+      await open('メッシュ変形');
+      act(() => state().setViewport({ zoom }));
+      const before = state().viewport;
+      const event = new WheelEvent('wheel', {
+        deltaY, clientX: rect.left + 130, clientY: rect.top + 115, bubbles: true, cancelable: true,
+      });
+      act(() => overlay()!.querySelector('.transform-stage')!.dispatchEvent(event));
+      expect(state().viewport).toBe(before);
+      expect(event.defaultPrevented).toBe(deltaY !== 0);
+    },
+  );
+
+  it('fits every handle of a 4000×4000 document on a 500×340 stage', async () => {
+    state().newDocument(4000, 4000, 'Large Mesh Warp acceptance');
+    state().setViewport(VIEWPORT);
+    rect = new DOMRect(ORIGIN.x, ORIGIN.y, 500, 340);
+    await open('メッシュ変形');
+    act(() => button(overlay()!, '全体表示').click());
+
+    const { zoom, panX, panY, rotation } = state().viewport;
+    expect(zoom).toBeCloseTo((rect.height - 28 - 80) / 4000);
+    const points = overlay()!.querySelectorAll<HTMLElement>('[data-mesh-handle]');
+    expect(points).toHaveLength(16);
+    for (const point of points) {
+      const [x, y] = position(point);
+      const screenX = panX + zoom * (x * Math.cos(rotation) - y * Math.sin(rotation));
+      const screenY = panY + zoom * (x * Math.sin(rotation) + y * Math.cos(rotation));
+      expect(screenX).toBeGreaterThanOrEqual(28 - 1e-8);
+      expect(screenX).toBeLessThanOrEqual(rect.width - 28 + 1e-8);
+      expect(screenY).toBeGreaterThanOrEqual(28 - 1e-8);
+      expect(screenY).toBeLessThanOrEqual(rect.height - 80 + 1e-8);
+    }
+  });
+
+  it('allows Space to activate focused HUD buttons without arming pan', async () => {
+    await open('メッシュ変形');
+    const stage = overlay()!.querySelector('.transform-stage')!;
+    for (const label of ['全体表示', 'リセット', 'キャンセル', '適用']) {
+      const control = button(overlay()!, label);
+      act(() => control.focus());
+      expect(document.activeElement).toBe(control);
+      const event = new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true, cancelable: true });
+      act(() => control.dispatchEvent(event));
+      expect(event.defaultPrevented, label).toBe(false);
+      drag(stage, 0, 0, 12, 8);
+      expect(state().viewport).toEqual(VIEWPORT);
+    }
+  });
+
+  it('pans with middle or Space+left without moving a handle and clears Space on keyup and blur', async () => {
+    await open('メッシュ変形');
+    const stage = overlay()!.querySelector('.transform-stage')!;
+    const send = (target: Element, type: string, button: number, clientX: number, clientY: number, pointerId = 10) => {
+      const event = Object.assign(new MouseEvent(type, { button, clientX, clientY, bubbles: true, cancelable: true }), { pointerId });
+      act(() => target.dispatchEvent(event));
+    };
+    const pan = (button: number) => {
+      send(handle(0), 'pointerdown', button, 210, 180);
+      send(stage, 'pointermove', -1, 240, 156, 11);
+      send(stage, 'pointermove', -1, 238, 163);
+      send(stage, 'pointerup', button, 238, 163);
+      send(stage, 'pointermove', -1, 280, 200);
+    };
+    const space = (target: EventTarget) => {
+      const event = new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true, cancelable: true });
+      act(() => target.dispatchEvent(event));
+      return event.defaultPrevented;
+    };
+
+    pointer(handle(0), 'pointerdown', 0, 0);
+    pan(1);
+    expect(state().viewport).toEqual(VIEWPORT);
+    pointer(handle(0), 'pointerup', 0, 0);
+    pan(1);
+    expect(state().viewport).toEqual({ ...VIEWPORT, panX: VIEWPORT.panX + 28, panY: VIEWPORT.panY - 17 });
+    expect(space(overlay()!.querySelector('select')!)).toBe(false);
+    expect(space(stage)).toBe(true);
+    pan(0);
+    const panned = { ...VIEWPORT, panX: VIEWPORT.panX + 56, panY: VIEWPORT.panY - 34 };
+    expect(state().viewport).toEqual(panned);
+    expect(position(handle(0))).toEqual([0, 0]);
+
+    for (const event of [new KeyboardEvent('keyup', { key: ' ' }), new Event('blur')]) {
+      expect(space(stage)).toBe(true);
+      send(stage, 'pointerdown', 0, 210, 180);
+      act(() => window.dispatchEvent(event));
+      send(stage, 'pointermove', -1, 238, 163);
+      send(stage, 'pointerup', 0, 238, 163);
+      send(stage, 'pointerdown', 0, 210, 180);
+      send(stage, 'pointermove', -1, 238, 163);
+      send(stage, 'pointerup', 0, 238, 163);
+      expect(state().viewport).toEqual(panned);
+    }
+  });
+
   it('opens mesh from the inspector, redraws during drag, resets subdivisions and cancels without editing', async () => {
     await open('メッシュ変形');
     expect(overlay()!.querySelectorAll('[data-mesh-handle]')).toHaveLength(16);
