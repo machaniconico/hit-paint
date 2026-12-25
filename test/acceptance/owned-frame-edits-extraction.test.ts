@@ -1,4 +1,7 @@
 import { describe, it, expect } from 'vitest';
+import { createRasterLayer } from '../../src/core/document';
+import { History } from '../../src/core/history';
+import { createOwnedFrameEdits } from '../../src/state/owned-frame-edits';
 import * as storeModule from '../../src/state/store';
 
 const { useStore } = storeModule;
@@ -482,7 +485,7 @@ describe('OFE-08 publication survives a throwing subscriber', () => {
 });
 
 describe('OFE-09 copy counts for add, remove, commitEdit and flood fill', () => {
-  it('OFE-09 addLayer/undo/redo and removeLayer/undo/redo each clone the expected number of pixel buffers', () => {
+  it('OFE-09 addLayer and removeLayer preserve blank pixels through undo/redo without slicing them', () => {
     reset();
     const countAdd = countClampedSlices(() => st().addLayer());
     const addedId = activeLayer().id;
@@ -491,12 +494,81 @@ describe('OFE-09 copy counts for add, remove, commitEdit and flood fill', () => 
     const countRemove = countClampedSlices(() => st().removeLayer(addedId));
     const countUndoRemove = countClampedSlices(() => st().undo());
     const countRedoRemove = countClampedSlices(() => st().redo());
-    expect(countAdd).toBe(2);
-    expect(countUndoAdd).toBe(1);
-    expect(countRedoAdd).toBe(1);
-    expect(countRemove).toBe(1);
-    expect(countUndoRemove).toBe(1);
-    expect(countRedoRemove).toBe(1);
+    expect([countAdd, countUndoAdd, countRedoAdd, countRemove, countUndoRemove, countRedoRemove])
+      .toEqual([0, 0, 0, 0, 0, 0]);
+  });
+
+  it('stores a compact 4K blank insert through undo and restores independent pixels on each redo', () => {
+    const width = 3840;
+    const height = 2160;
+    st().newDocument(width, height, 'Blank 4K layer');
+    try {
+      expect(countClampedSlices(() => st().addLayer())).toBe(0);
+      const added = activeLayer();
+      const original = added.pixels!;
+      expect(original.byteLength).toBe(width * height * 4);
+      expect(countClampedSlices(() => st().undo())).toBe(0);
+      expect(st().doc.layers.some(layer => layer.id === added.id)).toBe(false);
+      original[0] = 255;
+      original[original.length - 1] = 75;
+
+      expect(countClampedSlices(() => st().redo())).toBe(0);
+      const restored = activeLayer();
+      expect(restored.id).toBe(added.id);
+      expect(restored).not.toBe(added);
+      expect(restored.pixels!.buffer).not.toBe(original.buffer);
+      expect(restored.pixels!.byteLength).toBe(original.byteLength);
+      expect(restored.pixels!.every(byte => byte === 0)).toBe(true);
+
+      restored.pixels![restored.pixels!.length - 1] = 23;
+      expect(countClampedSlices(() => st().undo())).toBe(1);
+      restored.pixels!.fill(0);
+      st().redo();
+      expect(activeLayer().pixels!.buffer).not.toBe(restored.pixels!.buffer);
+      expect(activeLayer().pixels![original.length - 1]).toBe(23);
+    } finally {
+      reset();
+    }
+  });
+
+  it('declines a blank insert redo collision when the pixels differ in length or content', () => {
+    reset();
+    st().addLayer();
+    const added = activeLayer();
+    st().undo();
+    const withoutAdded = st().doc.layers;
+    for (const pixels of [undefined, new Uint8ClampedArray(0), added.pixels!.slice()]) {
+      if (pixels?.length) pixels[pixels.length - 1] = 1;
+      replaceLayers([...withoutAdded, { ...added, pixels }]);
+      expect(observe(() => st().redo())).toMatchObject({ sameState: true, redo: true, events: [] });
+    }
+    replaceLayers([...withoutAdded, added]);
+    expect(observe(() => st().redo())).toMatchObject({ redo: false, events: [[1, 0, 0, 0]] });
+  });
+
+  it.each([0, 67])('keeps a shared raster independent when its original first byte is %i', (firstByte) => {
+    reset();
+    let state = st();
+    const { doc, timeline } = state;
+    const history = Object.assign(new History(), { maskOwners: {}, space: {} });
+    const owner = { pageId: doc.id, frameId: timeline.frames[0].id, pageHistory: history, width: doc.width, height: doc.height };
+    const get = () => state;
+    const { insertLayer } = createOwnedFrameEdits(get, () => history, () => owner, (_set, patch, stage) => {
+      stage?.commit?.();
+      state = { ...state, ...patch };
+    }, new WeakMap());
+    const source = createRasterLayer(doc.width, doc.height, 'Shared');
+    source.pixels![0] = firstByte;
+    insertLayer(get, () => {}, source.name, source, owner);
+    const inserted = state.doc.layers.find(layer => layer.id === source.id)!;
+    expect(inserted).not.toBe(source);
+    expect(inserted.pixels!.buffer).not.toBe(source.pixels!.buffer);
+    source.pixels![0] = 199;
+    expect(inserted.pixels![0]).toBe(firstByte);
+    history.undo();
+    inserted.pixels![0] = 38;
+    history.redo();
+    expect(state.doc.layers.find(layer => layer.id === source.id)?.pixels?.[0]).toBe(firstByte);
   });
 
   it('OFE-09 commitEdit clones both the previous-pixels input and the committed buffer, so later external mutation cannot change undo/redo bytes', () => {

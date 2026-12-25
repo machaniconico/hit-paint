@@ -112,7 +112,7 @@ export function accumulateCoverage(
 }
 
 export type StrokePreview = Pick<StoreStrokeEngine, 'width' | 'height' | 'getBounds' | 'isErase' | 'commit'>
-  & { coverage: ArrayLike<number> };
+  & { coverage: ArrayLike<number>; forEachCoverageBlock?: TiledCoverageBuffer['forEachCoverageBlock'] };
 
 interface TaperBounds {
   minX: number;
@@ -324,6 +324,7 @@ export class StoreStrokeEngine {
         return sparseCoverage;
       },
       getBounds: this.getBounds.bind(this),
+      forEachCoverageBlock: buf.forEachCoverageBlock.bind(buf),
       isErase: this.isErase.bind(this),
       commit: this.commit.bind(this),
     };

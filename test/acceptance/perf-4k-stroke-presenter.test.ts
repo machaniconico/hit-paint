@@ -3,9 +3,10 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { activeLayer, createDocument, createRasterLayer } from '../../src/core/document';
 import { pixelDiffCommand } from '../../src/core/history';
+import { TiledCoverageBuffer } from '../../src/engine/tiled-coverage';
 import * as compositor from '../../src/core/gpu-compositor';
 import { createZeroReadbackPresenter } from '../../src/platform/browser/viewport-presenter';
-import { getActiveStroke, useStore } from '../../src/state/store';
+import { getActiveStroke, getActiveStrokeForPreview, useStore } from '../../src/state/store';
 import { Canvas } from '../../src/ui/Canvas';
 import * as overlays from '../../src/ui/canvas-overlays';
 
@@ -29,6 +30,93 @@ function setup(size = 8) {
   store.setBrush({ size, pressureSize: false, hardness: 1, opacity: 1, flow: 1 });
   return store;
 }
+
+it.each(['brush', 'eraser'] as const)('renders a sparse diagonal %s with tiled coverage and reuses the overlay', async (tool) => {
+  const putImageData = vi.fn();
+  const drawImage = vi.fn();
+  const context = {
+    putImageData, drawImage, clearRect: vi.fn(), fillRect: vi.fn(), save: vi.fn(),
+    restore: vi.fn(), translate: vi.fn(), rotate: vi.fn(), scale: vi.fn(),
+  };
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
+    kind => kind === '2d' ? context as unknown as CanvasRenderingContext2D : null,
+  );
+  const materialize = vi.spyOn(TiledCoverageBuffer.prototype, 'materialize');
+  const blocks = vi.spyOn(TiledCoverageBuffer.prototype, 'forEachCoverageBlock');
+  const canvasWidth = vi.spyOn(HTMLCanvasElement.prototype, 'width', 'set');
+  const canvasHeight = vi.spyOn(HTMLCanvasElement.prototype, 'height', 'set');
+  const store = setup(5);
+  const width = 257;
+  const height = 193;
+  store.newDocument(width, height, 'Sparse edge tiles');
+  store.resetViewport();
+  store.setTool(tool);
+  const root = createRoot(document.createElement('div'));
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  try {
+    await act(async () => {
+      root.render(createElement(Canvas));
+    });
+    act(() => store.beginStroke({ x: 5, y: 3, pressure: 1, t: 0 }));
+    const engine = getActiveStrokeForPreview()!.engine;
+    const legacyGetter = vi.spyOn(engine, 'coverage', 'get');
+    act(() => store.extendStroke({ x: 254, y: 189, pressure: 1, t: 20 }));
+    expect(blocks).toHaveBeenCalled();
+    expect(materialize).not.toHaveBeenCalled();
+    expect(legacyGetter).not.toHaveBeenCalled();
+    const [image, , , , , w, h] = putImageData.mock.lastCall!;
+    const [overlay, sx, sy, sw, sh, left, top] = drawImage.mock.lastCall!;
+    expect([sx, sy, sw, sh]).toEqual([0, 0, w, h]);
+    expect(w * h).toBeGreaterThan(40_000);
+
+    const expected = new Uint8ClampedArray(image.data.length);
+    const coverage = engine.coverage;
+    for (let row = 0; row < h; row++) {
+      for (let col = 0; col < w; col++) {
+        const alpha = coverage[(top + row) * width + left + col];
+        if (alpha <= 0) continue;
+        expected.set(tool === 'eraser' ? [255, 255, 255, alpha * 128] : [255, 40, 20, alpha * 255],
+          (row * image.width + col) * 4);
+      }
+    }
+    expect(Buffer.from(image.data).equals(Buffer.from(expected))).toBe(true);
+    expect(expected.some(byte => byte !== 0)).toBe(true);
+
+    legacyGetter.mockClear();
+    canvasWidth.mockClear();
+    canvasHeight.mockClear();
+    act(() => store.extendStroke({ x: 252, y: 184, pressure: 1, t: 22 }));
+    expect(putImageData.mock.lastCall![0]).toBe(image);
+    expect(drawImage.mock.lastCall![0]).toBe(overlay);
+    expect(canvasWidth).not.toHaveBeenCalled();
+    expect(canvasHeight).not.toHaveBeenCalled();
+    expect(legacyGetter).not.toHaveBeenCalled();
+
+    // A document with a different row stride must still use flat legacy indexing.
+    const doc = useStore.getState().doc;
+    const narrowWidth = 100;
+    blocks.mockClear();
+    act(() => useStore.setState({ doc: { ...doc, width: narrowWidth } }));
+    expect(blocks).not.toHaveBeenCalled();
+    expect(legacyGetter).toHaveBeenCalledOnce();
+    expect(putImageData.mock.lastCall).toEqual([image, 0, 0, 0, 0, narrowWidth, height]);
+    expected.fill(0);
+    for (let row = 0; row < height; row++) {
+      for (let col = 0; col < narrowWidth; col++) {
+        const alpha = coverage[row * narrowWidth + col];
+        if (alpha <= 0) continue;
+        expected.set(tool === 'eraser' ? [255, 255, 255, alpha * 128] : [255, 40, 20, alpha * 255],
+          (row * image.width + col) * 4);
+      }
+    }
+    expect(Buffer.from(image.data).equals(Buffer.from(expected))).toBe(true);
+    act(() => useStore.setState({ doc }));
+  } finally {
+    act(() => root.unmount());
+    store.endStroke();
+    vi.unstubAllGlobals();
+  }
+});
 
 describe('Large stroke history', () => {
   it('borrows at begin and copies only the destination and bounded diff on commit', () => {
