@@ -368,15 +368,21 @@ export function createStageDragGuide(stage: HTMLElement, kind: 'gradient' | 'ell
   };
 }
 
+let browserPresenter: ReturnType<typeof createZeroReadbackPresenter> = null;
+let presenterInUse = false;
+
 /**
  * Lazily instantiate a Zero-Readback WebGL2 presenter on a dedicated canvas.
  */
 export function createBrowserZeroReadbackPresenter(): ZeroReadbackViewportPresenter | null {
   if (typeof document === 'undefined') return null;
   if (typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent)) return null;
+  if (presenterInUse) return null;
   try {
-    const glCanvas = document.createElement('canvas');
-    return createZeroReadbackPresenter(glCanvas);
+    if (browserPresenter) browserPresenter.resume();
+    else browserPresenter = createZeroReadbackPresenter(document.createElement('canvas'));
+    presenterInUse = browserPresenter !== null;
+    return browserPresenter;
   } catch {
     return null;
   }
@@ -426,7 +432,14 @@ export function unmountPresenter(presenter: ZeroReadbackViewportPresenter): void
   const { canvas } = presenter;
   canvas.parentElement?.style.removeProperty('--paint-stage-bg');
   canvas.remove();
-  presenter.dispose();
+  if (presenter === browserPresenter) {
+    browserPresenter.suspend();
+    // Release the large drawing buffer and retain the context for the next page session.
+    canvas.width = canvas.height = 1;
+    presenterInUse = false;
+  } else {
+    presenter.dispose();
+  }
 }
 
 export function tintEraserPreview(mask: CanvasRenderingContext2D, overlay: HTMLCanvasElement): void {

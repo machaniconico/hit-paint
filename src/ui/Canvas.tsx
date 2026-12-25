@@ -2,7 +2,9 @@ import { selectionBounds } from '../state/selectors/overlay';
 import { useSelectionSession } from './use-selection-session';
 import { useEffect, useRef, useCallback, useReducer, useState } from 'react';
 import { useStore, getActiveStrokeForPreview } from '../state/store';
+import { composite } from '../core/compositor';
 import { compositeAuto } from '../core/gpu-compositor';
+import { createCanvasImageData } from '../platform/browser/image-data';
 import { featherSelection, lassoSelection, translateSelection, type SelectionCombineMode } from '../tools/selection-core';
 import { polygonMask } from '../tools/marquee';
 import { gestureMode, marqueeDrag, movesBoundary, useDragSpace } from './selection-gesture-helpers';
@@ -33,7 +35,10 @@ export function Canvas() {
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
   const strokeOverlayRef = useRef<HTMLCanvasElement | null>(null);
   const overlayModRef = useRef<typeof import('./canvas-overlays') | null>(null);
-  const [presenter, setPresenter] = useState<import('./canvas-overlays').ZeroReadbackViewportPresenter | null>(null);
+  // The presenter is disabled in jsdom. Only the overlays need loading there.
+  const [presenter, setPresenter] = useState<import('./canvas-overlays').ZeroReadbackViewportPresenter | null | undefined>(
+    () => typeof navigator === 'undefined' || /jsdom/i.test(navigator.userAgent) ? null : undefined,
+  );
   const mod = overlayModRef.current;
   const lastDirtyRectRef = useRef<{
     rev: number;
@@ -88,7 +93,9 @@ export function Canvas() {
       overlayModRef.current = mod;
       setPresenter(gpu);
       forceDraw();
-    }).catch(() => {}); // Keep the fallback overlays if the chunk fails to load.
+    }, () => {
+      if (alive) setPresenter(null);
+    }).catch(() => {});
     return () => {
       alive = false;
       cleanup?.();
@@ -107,7 +114,8 @@ export function Canvas() {
     off.width = doc.width;
     off.height = doc.height;
     const octx = off.getContext('2d')!;
-    octx.putImageData(compositeAuto(doc), 0, 0);
+    // Only use the readback compositor after settling without a presenter.
+    octx.putImageData(presenter === null ? compositeAuto(doc) : createCanvasImageData(composite(doc)), 0, 0);
     // The display effect runs after recomposition.
   }, [doc.id, doc.width, doc.height, doc.layers, doc.activeLayerId, rev, presenter, gpuCtxRev]);
 

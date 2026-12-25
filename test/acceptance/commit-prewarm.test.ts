@@ -1,5 +1,7 @@
 /// <reference types="vite/client" />
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { activeLayer } from '../../src/core/document';
+import { connectStrokeDestination } from '../../src/platform/browser/stroke-destination';
 import * as snapshotTimerModule from '../../src/state/snapshot-timer';
 import { useStore } from '../../src/state/store';
 
@@ -14,6 +16,8 @@ const candidateModule = Object.values(candidateModules)[0];
 type ScratchPrimer = {
   prime: (byteLength: number) => void;
   takeIfReady: (source: Uint8ClampedArray) => Uint8ClampedArray | undefined;
+  precopy: (source: Uint8ClampedArray) => boolean;
+  invalidateCopy: () => void;
   invalidate: () => void;
   dispose: () => void;
 };
@@ -66,6 +70,13 @@ function reply(record: FakeWorkerRecord, gen: number, byteLength: number): void 
   record.worker.onmessage?.({ data: { gen, buffer: new ArrayBuffer(byteLength) } });
 }
 
+function spyOnNativeCopy() {
+  const set = Uint8ClampedArray.prototype.set as unknown as {
+    call(target: Uint8ClampedArray, source: Uint8ClampedArray, offset?: number): void;
+  };
+  return vi.spyOn(set, 'call');
+}
+
 describe('createScratchPrimer (forthcoming src/platform/browser/stroke-destination.ts)', () => {
   it('cold: before any reply, takeIfReady returns undefined and exactly one allocation is requested', () => {
     const { factory, workers } = makeWorkerFactory();
@@ -105,6 +116,74 @@ describe('createScratchPrimer (forthcoming src/platform/browser/stroke-destinati
     expect(Array.from(taken!)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
 
     primer.dispose();
+  });
+
+  it('hands off a fully pre-copied view without another native copy', () => {
+    const { factory, workers } = makeWorkerFactory();
+    const primer = createScratchPrimer({ workerFactory: factory });
+    const source = new Uint8ClampedArray([99, 5, 6, 7, 99]).subarray(1, 4);
+    primer.prime(source.length);
+    reply(workers[0], workers[0].sent[0].gen, source.length);
+    expect(primer.precopy(source)).toBe(false);
+
+    const copy = spyOnNativeCopy();
+    try {
+      const pixels = primer.takeIfReady(source)!;
+      expect(copy).not.toHaveBeenCalled();
+      expect(pixels).toEqual(source);
+      expect(pixels.buffer).not.toBe(source.buffer);
+      pixels[0] = 42;
+      expect(source[0]).toBe(5);
+    } finally {
+      copy.mockRestore();
+    }
+  });
+
+  it('copies only the remaining tail for the same source', () => {
+    const { factory, workers } = makeWorkerFactory();
+    const primer = createScratchPrimer({ workerFactory: factory });
+    const chunk = 4 * 1024 * 1024;
+    const source = new Uint8ClampedArray(chunk + 3).fill(8);
+    primer.prime(source.length);
+    reply(workers[0], workers[0].sent[0].gen, source.length);
+    expect(primer.precopy(source)).toBe(true);
+
+    const copy = spyOnNativeCopy();
+    try {
+      const pixels = primer.takeIfReady(source)!;
+      expect(copy).toHaveBeenCalledOnce();
+      const [target, tail, offset] = copy.mock.calls[0];
+      expect(target === pixels).toBe(true);
+      expect(tail).toEqual(new Uint8ClampedArray([8, 8, 8]));
+      expect(offset).toBe(chunk);
+      expect([pixels[0], pixels[chunk - 1], pixels[chunk + 2]]).toEqual([8, 8, 8]);
+    } finally {
+      copy.mockRestore();
+    }
+  });
+
+  it('reuses the ready allocation but discards prepared bytes for a different source or explicit invalidation', () => {
+    const { factory, workers } = makeWorkerFactory();
+    const primer = createScratchPrimer({ workerFactory: factory });
+    const source = new Uint8ClampedArray([1, 2, 3, 4]);
+    const next = new Uint8ClampedArray([4, 3, 2, 1]);
+    primer.prime(source.length);
+    reply(workers[0], workers[0].sent[0].gen, source.length);
+    primer.precopy(source);
+    expect(primer.takeIfReady(next)).toEqual(next);
+
+    primer.prime(source.length);
+    const requests = workers[0].sent;
+    const request = requests[requests.length - 1];
+    const buffer = new ArrayBuffer(source.length);
+    workers[0].worker.onmessage?.({ data: { gen: request.gen, buffer } });
+    primer.precopy(source);
+    source[0] = 9;
+    primer.invalidateCopy();
+    const pixels = primer.takeIfReady(source)!;
+    expect(pixels.buffer).toBe(buffer);
+    expect(pixels).toEqual(source);
+    expect(workers[0].sent).toHaveLength(2);
   });
 
   it('size mismatch: a ready buffer whose length disagrees with the live source falls back without throwing or consuming it', () => {
@@ -372,6 +451,108 @@ afterEach(() => {
 });
 
 describe('registerStrokeDestination headless port on endStroke publication', () => {
+  it('drops pre-copied bytes on a same-reference edit before a reentrant subscriber can consume them', () => {
+    const { factory, workers } = makeWorkerFactory();
+    const idle: IdleRequestCallback[] = [];
+    vi.stubGlobal('Worker', function () { return factory(); });
+    vi.stubGlobal('requestIdleCallback', (callback: IdleRequestCallback) => idle.push(callback));
+    const state = useStore.getState;
+    state().newDocument(2048, 2048, 'Revision invalidation');
+    const source = activeLayer(state().doc)!.pixels!;
+    const before = source.slice();
+    let result: Uint8ClampedArray | undefined;
+    const off = useStore.subscribe((next, previous) => {
+      if (next.rev !== previous.rev) result = snapshotTimerModule.tryCopyStrokeDestination(source);
+    });
+    const flushIdle = () => {
+      while (idle.length) idle.shift()!({ didTimeout: false, timeRemaining: () => 0 });
+    };
+    try {
+      connectStrokeDestination(useStore, registerStrokeDestination);
+      flushIdle();
+      const [{ gen, byteLength }] = workers[0].sent;
+      const buffer = new ArrayBuffer(byteLength);
+      workers[0].worker.onmessage?.({ data: { gen, buffer } });
+      flushIdle();
+      expect(new Uint8ClampedArray(buffer)[5]).toBe(source[5]);
+      source[5] = 127;
+      state().commitEdit('In-place edit', state().doc.activeLayerId!, before);
+      expect(result?.buffer).toBe(buffer);
+      expect(result?.[5]).toBe(127);
+    } finally {
+      off();
+      dispatchEvent(new Event('pagehide'));
+      vi.unstubAllGlobals();
+    }
+  });
+
+  function withPrecopiedLayer(check: (p: Uint8ClampedArray, scratch: Uint8ClampedArray) => void) {
+    const { factory, workers } = makeWorkerFactory();
+    const idle: IdleRequestCallback[] = [];
+    vi.stubGlobal('Worker', function () { return factory(); });
+    vi.stubGlobal('requestIdleCallback', (callback: IdleRequestCallback) => idle.push(callback));
+    const store = useStore.getState();
+    store.newDocument(2048, 2048, 'Out-of-stroke edit');
+    store.setTool('brush');
+    const p = activeLayer(useStore.getState().doc)!.pixels!;
+    const flushIdle = () => {
+      while (idle.length) idle.shift()!({ didTimeout: false, timeRemaining: () => 0 });
+    };
+
+    try {
+      connectStrokeDestination(useStore, registerStrokeDestination);
+      flushIdle();
+      const [{ gen, byteLength }] = workers[0].sent;
+      const buffer = new ArrayBuffer(byteLength);
+      const scratch = new Uint8ClampedArray(buffer);
+      scratch.fill(91, -4);
+      workers[0].worker.onmessage?.({ data: { gen, buffer } });
+      flushIdle();
+      expect(scratch.slice(-4)).toEqual(p.slice(-4));
+
+      check(p, scratch);
+    } finally {
+      dispatchEvent(new Event('pagehide'));
+      vi.unstubAllGlobals();
+    }
+  }
+
+  it('preserves an out-of-stroke tail fill after the idle pre-copy completes', () => {
+    withPrecopiedLayer((p, scratch) => {
+      const store = useStore.getState();
+      const rev = store.rev;
+      p.fill(200, -4);
+      expect(useStore.getState().rev).toBe(rev);
+      store.beginStroke({ x: 10, y: 10, pressure: 1, t: 0 });
+      store.endStroke();
+
+      const committed = activeLayer(useStore.getState().doc)!.pixels!;
+      expect(committed.buffer).toBe(scratch.buffer);
+      expect(Array.from(committed.slice(-4))).toEqual([200, 200, 200, 200]);
+      expect(Object.getOwnPropertyDescriptor(p, 'fill')).toBeUndefined();
+    });
+  });
+
+  it('endStroke preserves an indexed write when only the store rev changes after idle pre-copy', () => {
+    withPrecopiedLayer((p, scratch) => {
+      const { doc, rev, bump, beginStroke, endStroke } = useStore.getState();
+      const index = p.length - 1;
+      p[index] = 127;
+      expect(scratch[index]).not.toBe(127);
+      bump();
+      expect(useStore.getState().rev).toBe(rev + 1);
+      expect(useStore.getState().doc === doc).toBe(true);
+      expect(activeLayer(doc)!.pixels === p).toBe(true);
+
+      beginStroke({ x: 10, y: 10, pressure: 1, t: 0 });
+      endStroke();
+
+      const committed = activeLayer(useStore.getState().doc)!.pixels!;
+      expect(committed.buffer).toBe(scratch.buffer);
+      expect(committed[index]).toBe(127);
+    });
+  });
+
   it('endStroke uses the registered copy for the published pixels when it returns a buffer of matching dimensions', () => {
     const st = () => useStore.getState();
     st().newDocument(8, 8, 'prewarm-copy');

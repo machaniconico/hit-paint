@@ -2,13 +2,14 @@ import { quickMask } from './slices/selection-slice';
 import type { LayerId, RGBA } from '../types';
 import { activeLayer, findLayer } from '../core/document';
 import { pixelDiffCommand } from '../core/history';
+import { watchPixelWrites } from '../core/pixel-write-guard';
 import type { StoreStrokeEngine as StoreStrokeEngineBase, StrokePreview } from '../engine/store-stroke-engine';
 import type { AppState } from './app-state';
 import { pixelsEqual, withLayerPatch } from './layer-snapshots';
 import type { createMaskDab } from './mask-dab';
 import type { createOwnedFrameEdits } from './owned-frame-edits';
 import { paintLiquifyDab } from './slices/raster-slice';
-import { scheduleSnapshotRelease, tryCopyStrokeDestination } from './snapshot-timer';
+import { invalidateStrokeDestination, scheduleSnapshotRelease, tryCopyStrokeDestination } from './snapshot-timer';
 import { matchesFrame, type FrameOwner, type GetAppState, type MaskStroke, type PageHistory, type SetAppState, type StoreStage } from './state-publication';
 
 const SNAPSHOT_COW_THRESHOLD = 1024 * 1024;
@@ -45,6 +46,7 @@ export function createStrokeLifecycle(
   /** 可変なライブストローク状態を返す。呼び出し時点で現ストロークを露出済みとして扱う。 */
   const getActiveStroke = () => {
     if (activeStroke) {
+      invalidateStrokeDestination?.();
       activeStroke.before ??= activeStroke.pixelsAtStart.slice();
       activeStroke.coverageExposed = true;
     }
@@ -58,19 +60,9 @@ export function createStrokeLifecycle(
   function guardWrites() {
     if (!activeStroke || activeStroke.before) return;
     const pixels = activeStroke.pixelsAtStart;
-    if (!Object.isExtensible(pixels)) return;
-    const remove: (() => void)[] = [];
-    for (const key of ['set', 'fill', 'copyWithin', 'reverse', 'sort'] as const) {
-      if (Object.getOwnPropertyDescriptor(pixels, key)) continue;
-      const original = pixels[key];
-      function write(this: Uint8ClampedArray, ...args: unknown[]) {
-        if (this === pixels && activeStroke?.pixelsAtStart === pixels) getActiveStroke();
-        return Reflect.apply(original, this, args);
-      }
-      Object.defineProperty(pixels, key, { value: write, configurable: true, writable: true });
-      remove.push(() => { if (pixels[key] === write) Reflect.deleteProperty(pixels, key); });
-    }
-    unguard = () => remove.forEach(fn => fn());
+    unguard = watchPixelWrites(pixels, () => {
+      if (activeStroke?.pixelsAtStart === pixels) getActiveStroke();
+    }).detach;
   }
 
   function clearActiveStrokes() {
@@ -290,7 +282,7 @@ export function createStrokeLifecycle(
           // A bounded commit is safe while the coverage buffer stays private.
           const { before, engine, coverageExposed } = st;
           const source = before && layer.pixels !== st.pixelsAtStart ? layer.pixels.slice() : before;
-          const pixels = tryCopyStrokeDestination(layer.pixels) ?? layer.pixels.slice();
+          const pixels = (!coverageExposed ? tryCopyStrokeDestination(layer.pixels) : undefined) ?? layer.pixels.slice();
           engine.finishStroke();
           engine.commit(pixels, st.color, doc.selection?.mask ?? null, !coverageExposed);
           const b = !before && engine.width === doc.width && engine.getBounds();
