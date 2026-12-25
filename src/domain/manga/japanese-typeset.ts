@@ -49,9 +49,22 @@ const LINE_END_FORBIDDEN = new Set('「『【（〔〈《'.split(''));
 const ROTATE_90_CHARS = new Set('ー―～…‥「」『』【】（）〔〕〈〉《》()-='.split(''));
 const CORNER_PUNCT_CHARS = new Set('。、，．'.split(''));
 
-function isKanjiChar(ch: string): boolean {
-  const code = ch.charCodeAt(0);
-  return (code >= 0x4e00 && code <= 0x9fff) || (code >= 0x3400 && code <= 0x4dbf) || ch === '々';
+const GLYPH_CLUSTER = /[^\n]\p{M}*|\n/uy;
+const KANJI_START = /^[\p{Unified_Ideograph}々]/u;
+
+function readGlyph(text: string, index: number): string {
+  GLYPH_CLUSTER.lastIndex = index;
+  return GLYPH_CLUSTER.exec(text)?.[0] ?? '';
+}
+
+export function splitGlyphs(text: string): string[] {
+  const glyphs: string[] = [];
+  for (let i = 0; i < text.length;) {
+    const glyph = readGlyph(text, i);
+    glyphs.push(glyph);
+    i += glyph.length;
+  }
+  return glyphs;
 }
 
 /**
@@ -61,8 +74,10 @@ function isKanjiChar(ch: string): boolean {
 export function parseRubyText(input: string, enableTatechuyoko = true): RubyToken[] {
   const tokens: RubyToken[] = [];
   let i = 0;
+  let kanjiRunEnd = 0;
 
   while (i < input.length) {
+    const glyph = readGlyph(input, i);
     // Explicit ruby: ｜base《ruby》
     if (input[i] === '｜' || input[i] === '|') {
       const open = input.indexOf('《', i + 1);
@@ -77,9 +92,14 @@ export function parseRubyText(input: string, enableTatechuyoko = true): RubyToke
     }
 
     // Implicit kanji ruby: 漢字《ruby》
-    if (isKanjiChar(input[i])) {
-      let j = i;
-      while (j < input.length && isKanjiChar(input[j])) j++;
+    if (i >= kanjiRunEnd && KANJI_START.test(glyph)) {
+      let j = i + glyph.length;
+      while (j < input.length) {
+        const kanji = readGlyph(input, j);
+        if (!KANJI_START.test(kanji)) break;
+        j += kanji.length;
+      }
+      kanjiRunEnd = j;
       if (input[j] === '《') {
         const close = input.indexOf('》', j + 1);
         if (close > j + 1) {
@@ -91,19 +111,20 @@ export function parseRubyText(input: string, enableTatechuyoko = true): RubyToke
     }
 
     // Tatechuyoko: 2-digit numbers or !? / !! / ?!
-    if (enableTatechuyoko && i + 1 < input.length) {
+    if (enableTatechuyoko && glyph.length === 1 && i + 1 < input.length) {
       const pair = input.slice(i, i + 2);
       const prevIsDigit = i > 0 && /[0-9]/.test(input[i - 1]);
       const nextIsDigit = i + 2 < input.length && /[0-9]/.test(input[i + 2]);
-      if ((/^[0-9]{2}$/.test(pair) && !prevIsDigit && !nextIsDigit) || /^(!\?|\?!|!!|\?\?)$/.test(pair)) {
+      if (((/^[0-9]{2}$/.test(pair) && !prevIsDigit && !nextIsDigit) || /^[!?]{2}$/.test(pair))
+        && readGlyph(input, i + 1).length === 1) {
         tokens.push({ base: pair, isTatechuyoko: true });
         i += 2;
         continue;
       }
     }
 
-    tokens.push({ base: input[i], isTatechuyoko: false });
-    i += 1;
+    tokens.push({ base: glyph, isTatechuyoko: false });
+    i += glyph.length;
   }
 
   return tokens;
@@ -127,7 +148,7 @@ export function layoutVerticalJapanese(
   const enableTatechuyoko = opts.enableTatechuyoko ?? true;
 
   const rawTokens = parseRubyText(text, enableTatechuyoko);
-  // Expand multi-char non-ruby tokens into individual char units, keeping ruby spans attached
+  // Keep clusters intact when expanding ruby base spans into glyphs.
   interface Unit {
     chars: string[];
     ruby?: string;
@@ -141,7 +162,7 @@ export function layoutVerticalJapanese(
     } else if (tok.isTatechuyoko) {
       units.push({ chars: [tok.base], ruby: tok.ruby, isTatechuyoko: true, newline: false });
     } else {
-      units.push({ chars: Array.from(tok.base), ruby: tok.ruby, isTatechuyoko: false, newline: false });
+      units.push({ chars: tok.ruby ? splitGlyphs(tok.base) : [tok.base], ruby: tok.ruby, isTatechuyoko: false, newline: false });
     }
   }
 
@@ -220,7 +241,7 @@ export function layoutVerticalJapanese(
       }
 
       if (unit.ruby) {
-        const rubyChars = Array.from(unit.ruby);
+        const rubyChars = splitGlyphs(unit.ruby);
         const spanH = Math.max(stepY, y - startY);
         const rubyStep = Math.min(rubyFontSize, spanH / Math.max(1, rubyChars.length));
         const rubyStartY = startY + (spanH - rubyStep * rubyChars.length) * 0.5;

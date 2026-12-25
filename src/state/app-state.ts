@@ -7,21 +7,14 @@ import type { RasterSlice } from './slices/raster-slice';
 import type { EditableLayerSlice } from './slices/editable-layer-slice';
 import type { DocumentSlice } from './slices/document-slice';
 import type { BookSlice } from './slices/book-slice';
-import type { HistorySlice } from './slices/history-slice';
+import type { HistoryEditSnapshot, HistorySlice } from './slices/history-slice';
 import type {
   Layer, LayerId, PaintBook, PaintDocument, PointerSample, RGBA,
 } from '../types';
-import type { ShapeData } from '../vector/shape';
-import type { VectorLayerData } from '../vector/vector-layer';
 import type { VectorPath } from '../vector/path';
 import type { ShapeSideRepair } from '../io/project';
 
-export interface LayerEditDataSnapshot {
-  /** Source geometry for callers that hold a pixel snapshot across updates. */
-  sourceDims?: { width: number; height: number };
-  shapeData?: ShapeData;
-  vectorData?: VectorLayerData;
-}
+export type LayerEditDataSnapshot = HistoryEditSnapshot;
 
 export interface AppState extends ToolSlice, SelectionSlice, ClipboardSlice, AnimationSlice, LayerSlice, FilterSlice, RasterSlice, EditableLayerSlice, DocumentSlice, BookSlice, HistorySlice<LayerEditDataSnapshot> {
   pageSession: number;

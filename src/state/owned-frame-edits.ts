@@ -12,6 +12,15 @@ import {
   type StoreStage,
 } from './state-publication';
 
+function cloneBalloonData(data: Layer['balloonData']): Layer['balloonData'] {
+  return data && {
+    ...data,
+    tails: data.tails.map((tail) => ({ ...tail })),
+    fillColor: { ...data.fillColor },
+    strokeColor: { ...data.strokeColor },
+  };
+}
+
 interface FrameChange {
   layers: Layer[];
   activeLayerId?: LayerId | null;
@@ -170,7 +179,7 @@ export function createOwnedFrameEdits(
     label: string,
     layerId: LayerId,
     before: LayerEditDataSnapshot & { pixels?: Uint8ClampedArray; textData?: TextLayerData },
-    changed?: Pick<Layer, 'pixels' | 'textData' | 'shapeData' | 'vectorData'>,
+    changed?: Partial<Pick<Layer, 'pixels' | 'textData' | 'shapeData' | 'vectorData' | 'balloonData' | 'name' | 'role'>>,
     finishStroke?: boolean,
   ): void {
     const state = get();
@@ -185,11 +194,17 @@ export function createOwnedFrameEdits(
     const hasText = !!(before.textData && layer.textData);
     const hasShape = !!(before.shapeData && layer.shapeData);
     const hasVector = !!(before.vectorData && layer.vectorData);
+    const hasBalloon = 'balloonData' in before && (!changed || 'balloonData' in changed);
+    const hasName = hasBalloon && before.name !== undefined && layer.name !== undefined && before.name !== layer.name;
+    const hasRole = hasBalloon && 'role' in before && (!changed || 'role' in changed) && before.role !== layer.role;
     const snapshot = (pixels: Uint8ClampedArray, data: LayerEditDataSnapshot & { textData?: TextLayerData }) => ({
       pixels: pixels.slice(),
       textData: hasText && data.textData ? cloneTextLayerData(data.textData) : undefined,
       shapeData: hasShape && data.shapeData ? cloneShapeData(data.shapeData) : undefined,
       vectorData: hasVector && data.vectorData ? cloneVectorLayerData(data.vectorData) : undefined,
+      balloonData: hasBalloon ? cloneBalloonData(data.balloonData) : undefined,
+      name: hasName ? data.name : undefined,
+      role: hasRole ? data.role : undefined,
     });
     const old = snapshot(before.pixels, before);
     const updated = snapshot(layer.pixels, layer);
@@ -199,6 +214,9 @@ export function createOwnedFrameEdits(
       if (saved.textData) next.textData = cloneTextLayerData(saved.textData);
       if (saved.shapeData) next.shapeData = cloneShapeData(saved.shapeData);
       if (saved.vectorData) next.vectorData = cloneVectorLayerData(saved.vectorData);
+      if (hasBalloon) next.balloonData = cloneBalloonData(saved.balloonData);
+      if (saved.name !== undefined) next.name = saved.name;
+      if (hasRole) next.role = saved.role;
       return next;
     });
     const publication = changed ? apply(updated) : prepareHistoryPublication(set, owner.pageHistory, {
@@ -274,7 +292,9 @@ export function createOwnedFrameEdits(
         if (patch.mask && maskViews.has(patch.mask)) patch = { ...patch, mask: layer?.mask };
         const owner = frameOwner(state);
         const name = patch.name;
-        if (!owner || !layer || name === undefined || name === layer.name) {
+        // Balloon renders use commitEdit for pixels and their accompanying metadata.
+        const balloonRender = patch.pixels && 'balloonData' in patch;
+        if (!owner || !layer || name === undefined || name === layer.name || balloonRender) {
           set({ doc: withLayerPatch(doc, layer, patch), rev: state.rev + 1 });
           return;
         }

@@ -120,7 +120,7 @@ function translateLayer(
     return next;
   };
 
-  const { textData, shapeData, vectorData } = layer;
+  const { textData, shapeData, vectorData, balloonData } = layer;
   const translated: Layer = {
     ...layer,
     // Text path points are relative to the text origin.
@@ -133,6 +133,16 @@ function translateLayer(
       ...shapeData,
       x: translate(shapeData.x, dx, 'shape.x'),
       y: translate(shapeData.y, dy, 'shape.y'),
+    },
+    balloonData: balloonData && {
+      ...balloonData,
+      cx: translate(balloonData.cx, dx, 'balloon.cx'),
+      cy: translate(balloonData.cy, dy, 'balloon.cy'),
+      tails: balloonData.tails.map((tail, index) => ({
+        ...tail,
+        tipX: translate(tail.tipX, dx, 'balloon.' + index + '.tipX'),
+        tipY: translate(tail.tipY, dy, 'balloon.' + index + '.tipY'),
+      })),
     },
     vectorData: vectorData && {
       ...vectorData,

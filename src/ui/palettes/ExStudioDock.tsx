@@ -17,7 +17,7 @@ import { cloneLayerSnapshots } from '../../state/layer-snapshots';
 import { createRasterLayer, uid } from '../../core/document';
 import { notifyStudio } from '../studio-notify';
 import { blendLabel } from '../blend-mode-labels';
-import { BLEND_MODES, type BlendMode, type PaintDocument, type RGBA, type VectorLayerData } from '../../types';
+import { BLEND_MODES, type BlendMode, type Layer, type PaintDocument, type RGBA, type VectorLayerData } from '../../types';
 import type { ScreentoneShape } from '../../domain/manga/screentone';
 import type { PanelTemplateId, RectPanel } from '../../domain/manga/panel-auto-layout';
 import type { BalloonBodyShape, BalloonSpec, BalloonTailStyle } from '../../domain/manga/balloon';
@@ -318,13 +318,10 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   const [balloonShape, setBalloonShape] = useState<BalloonBodyShape>('ellipse');
   const [balloonTail, setBalloonTail] = useState<BalloonTailStyle>('straight');
   const [balloonText, setBalloonText] = useState('セリフ');
-  const [activeBalloon, setActiveBalloon] = useState<BalloonSpec | null>(null);
-  const [balloonLayerId, setBalloonLayerId] = useState<string | null>(null);
+  const [balloonVertical, setBalloonVertical] = useState(true);
   const [handlesVisible, setHandlesVisible] = useState(true);
   const draggingHandleRef = useRef<CanvasHandle | null>(null);
   const panelsRef = useRef<RectPanel[]>([]);
-  const balloonRef = useRef<BalloonSpec | null>(null);
-  balloonRef.current = activeBalloon;
   const [storySearch, setStorySearch] = useState('');
   const [storyReplace, setStoryReplace] = useState('');
 
@@ -418,6 +415,22 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   const gotoAnimFrame = useStore((s) => s.gotoAnimFrame);
 
   const activeLayer = doc.layers.find((l) => l.id === doc.activeLayerId) ?? null;
+  const activeBalloon = activeLayer?.locked ? undefined : activeLayer?.balloonData;
+  const balloonLayerId = activeLayer?.id;
+  const savedBalloonShape = activeBalloon?.shape;
+  const savedBalloonTail = activeBalloon?.tails[0]?.style;
+  const savedBalloonText = activeBalloon?.text;
+  const savedBalloonVertical = activeBalloon?.vertical;
+  const savedBalloonFont = activeBalloon?.fontFamily;
+  useEffect(() => {
+    if (savedBalloonShape !== undefined) setBalloonShape(savedBalloonShape);
+    if (savedBalloonTail !== undefined) setBalloonTail(savedBalloonTail);
+    if (savedBalloonText !== undefined) setBalloonText(savedBalloonText);
+    if (savedBalloonVertical !== undefined) setBalloonVertical(savedBalloonVertical);
+  }, [balloonLayerId, savedBalloonShape, savedBalloonTail, savedBalloonText, savedBalloonVertical]);
+  useEffect(() => {
+    if (savedBalloonFont) setMangaFont(savedBalloonFont);
+  }, [balloonLayerId, savedBalloonFont]);
   const panelLayer = activeLayer?.role === 'panel-folder' && activeLayer.vectorData ? activeLayer
     : [...doc.layers].reverse().find((layer) => layer.role === 'panel-folder' && layer.vectorData);
   const panelLayerId = panelLayer?.id;
@@ -522,6 +535,18 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   useEffect(() => {
     let cancelled = false;
     let lockedAxis: 'x' | 'y' | 'z' | null = null;
+    let balloonDrag: { before: Layer; frameId: string } | undefined;
+    const finishBalloonDrag = () => {
+      if (!balloonDrag) return;
+      const { before, frameId } = balloonDrag;
+      balloonDrag = undefined;
+      const state = useStore.getState();
+      const layer = state.doc.layers.find((item) => item.id === before.id);
+      if (state.doc.id === doc.id && state.timeline.frames[state.timeline.currentIndex]?.id === frameId
+        && before.pixels && layer?.pixels && !layer.locked && layer.pixels !== before.pixels) {
+        state.commitEdit('フキダシ移動', before.id, before.pixels, undefined, { balloonData: before.balloonData });
+      }
+    };
 
     let smartFillFn: typeof import('../../tools/smart-fill').floodFillAdvanced | null = null;
     let vectorEraseFn: typeof import('../../vector/vector-eraser').eraseVectorLayer | null = null;
@@ -534,9 +559,9 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
       import('../../vector/pressure-vector'),
       import('../../domain/canvas-handles'),
       import('../../domain/manga/panel-auto-layout'),
-      import('../../domain/manga/balloon'),
+      import('./balloon-render'),
       perspSnapOn ? import('../../domain/scene3d/perspective-ruler') : Promise.resolve(null),
-    ]).then(([sf, ve, vl, ch, pal, bal, pr]) => {
+    ]).then(([sf, ve, vl, ch, pal, { renderBalloonWithText }, pr]) => {
       if (cancelled) return;
       smartFillFn = sf.floodFillAdvanced;
       vectorEraseFn = ve.eraseVectorLayer;
@@ -551,9 +576,9 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
         if (panelsRef.current.length > 1) {
           all.push(...ch.extractPanelGutterHandles(panelsRef.current, panelGutter));
         }
-        if (balloonRef.current) {
-          all.push(...ch.extractBalloonHandles(balloonRef.current));
-        }
+        const { doc } = useStore.getState();
+        const layer = doc.layers.find((item) => item.id === doc.activeLayerId);
+        if (layer?.balloonData && !layer.locked) all.push(...ch.extractBalloonHandles(layer.balloonData));
         return all;
       };
 
@@ -634,6 +659,16 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
             ctx.lineWidth = 1.5 / zoom;
             for (const hd of handles) {
               ctx.beginPath();
+              if (hd.kind === 'balloon-center') {
+                ctx.save();
+                ctx.lineWidth = 1 / zoom;
+                ctx.strokeStyle = '#fb923c';
+                ctx.setLineDash([2 / zoom, 2 / zoom]);
+                ctx.arc(hd.x, hd.y, 8 / zoom, 0, Math.PI * 2);
+                ctx.stroke();
+                ctx.restore();
+                continue;
+              }
               ctx.arc(hd.x, hd.y, r, 0, Math.PI * 2);
               ctx.fillStyle = hd.kind === 'panel-gutter' ? '#38bdf8' : '#fb923c';
               ctx.fill();
@@ -665,23 +700,24 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
               }
               return true;
             }
-            if ((active.kind === 'balloon-center' || active.kind === 'balloon-tail') && balloonRef.current && balloonLayerId) {
-              const nextBal = ch.dragBalloonHandle(balloonRef.current, active, x, y);
-              const layer = s.doc.layers.find((l) => l.id === balloonLayerId);
-              if (layer?.pixels) {
-                const rgba = bal.rasterizeBalloon(nextBal, s.doc.width, s.doc.height);
-                layer.pixels.set(rgba);
-                balloonRef.current = nextBal;
-                setActiveBalloon(nextBal);
-                s.bump();
-              }
-              return true;
+            const layer = s.doc.layers.find((item) => item.id === s.doc.activeLayerId);
+            const frameId = s.timeline.frames[s.timeline.currentIndex]?.id;
+            if (layer?.pixels && layer.balloonData && !layer.locked && frameId
+              && (!balloonDrag || balloonDrag.frameId === frameId)
+              && active.id.startsWith(`${layer.balloonData.id}:`) && s.doc.id === doc.id) {
+              balloonDrag ??= { before: layer, frameId };
+              const next = ch.dragBalloonHandle(layer.balloonData, active, x, y);
+              const { fontFamily } = layer.balloonData;
+              const balloonData = { ...next, fontFamily };
+              const pixels = renderBalloonWithText(balloonData, s.doc.width, s.doc.height, fontFamily);
+              s.setLayerProps(layer.id, { pixels, balloonData });
             }
             return true;
           }
           if (phase === 'up') {
             if (!draggingHandleRef.current) return false;
             draggingHandleRef.current = null;
+            finishBalloonDrag();
             setStatusMsg('ハンドル操作を確定しました');
             return true;
           }
@@ -738,10 +774,12 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
 
     return () => {
       cancelled = true;
+      draggingHandleRef.current = null;
+      finishBalloonDrag();
       registerCanvasRulerBridge(null);
       if (perspSnapOn) useStore.setState(({ previewRev }) => ({ previewRev: previewRev + 1 }));
     };
-  }, [perspSnapOn, perspCamera, smartFillOn, gapClosePx, areaScalingPx, vectorEraserMode, handlesVisible, panelGutter, panelLayerId, balloonLayerId, doc.id]);
+  }, [perspSnapOn, perspCamera, smartFillOn, gapClosePx, areaScalingPx, vectorEraserMode, handlesVisible, panelGutter, panelLayerId, doc.id]);
 
   const recordMacroStep = (action: string, params?: Record<string, unknown>) => {
     if (isRecordingAction) {
@@ -975,15 +1013,12 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   };
 
   const handleAddBalloon = async () => {
-    const { rasterizeBalloon } = await import('../../domain/manga/balloon');
-    addLayer();
-    const state = useStore.getState();
-    const layer = state.doc.layers.find((l) => l.id === state.doc.activeLayerId);
-    if (!layer?.pixels) return;
-    const { width, height } = state.doc;
-    const before = layer.pixels.slice();
+    const { renderBalloonWithText } = await import('./balloon-render');
+    const { doc: currentDoc } = useStore.getState();
+    if (currentDoc.id !== doc.id) return;
+    const { width, height } = currentDoc;
     const spec: BalloonSpec = {
-      id: `balloon-${Date.now()}`,
+      id: uid('balloon'),
       shape: balloonShape,
       cx: width * 0.5,
       cy: height * 0.42,
@@ -1000,15 +1035,52 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
       strokeColor: { r: 0, g: 0, b: 0, a: 255 },
       strokeWidth: 2,
       text: balloonText,
-      vertical: true,
+      vertical: balloonVertical,
     };
-    const rgba = rasterizeBalloon(spec, width, height);
-    layer.pixels.set(rgba);
-    setActiveBalloon(spec);
-    setBalloonLayerId(layer.id);
-    setLayerProps(layer.id, { name: `フキダシ(${balloonText.slice(0, 6)})`, role: 'balloon' });
-    commitEdit('フキダシ作成', layer.id, before);
+    const pixels = renderBalloonWithText(spec, width, height, mangaFont);
+    addLayer();
+    const state = useStore.getState();
+    const layer = state.doc.layers.find((l) => l.id === state.doc.activeLayerId);
+    if (!layer?.pixels || layer.id === currentDoc.activeLayerId) return;
+    state.setLayerProps(layer.id, {
+      pixels, balloonData: { ...spec, fontFamily: mangaFont },
+      name: `フキダシ(${balloonText.slice(0, 6)})`, role: 'balloon',
+    });
+    state.commitEdit('フキダシ作成', layer.id, layer.pixels, undefined, {
+      balloonData: layer.balloonData, name: layer.name, role: layer.role,
+    });
     setStatusMsg(`フキダシを作成 (${balloonShape}/${balloonTail})`);
+  };
+
+  const handleEditBalloon = async (action: 'add' | 'remove' | 'update') => {
+    const [{ renderBalloonWithText }, { addBalloonTail, removeBalloonTail }] = await Promise.all([
+      import('./balloon-render'), import('../../domain/manga/balloon'),
+    ]);
+    const state = useStore.getState();
+    const layer = state.doc.layers.find((l) => l.id === activeLayer?.id);
+    const spec = layer?.balloonData;
+    if (!spec || !layer.pixels || layer.locked || state.doc.id !== doc.id || layer.id !== state.doc.activeLayerId) return;
+    const update = action === 'update';
+    let next: BalloonSpec;
+    if (update) {
+      next = {
+        ...spec, shape: balloonShape, text: balloonText, vertical: balloonVertical,
+        tails: spec.tails.length === 1 ? [{ ...spec.tails[0], style: balloonTail }] : spec.tails,
+      };
+    } else {
+      next = action === 'add' ? addBalloonTail(spec, balloonTail) : removeBalloonTail(spec);
+    }
+    if (next === spec) return;
+    const fontFamily = update ? mangaFont : spec.fontFamily;
+    const pixels = renderBalloonWithText(next, state.doc.width, state.doc.height, fontFamily);
+    const label = action === 'add' ? 'しっぽ追加' : action === 'remove' ? 'しっぽ削除' : 'フキダシ更新';
+    state.setLayerProps(layer.id, {
+      pixels, balloonData: { ...next, fontFamily }, role: 'balloon',
+      name: update ? `フキダシ(${next.text.slice(0, 6)})` : layer.name,
+    });
+    state.commitEdit(label, layer.id, layer.pixels, undefined, {
+      balloonData: layer.balloonData, name: layer.name, role: layer.role,
+    });
   };
 
   const handleGenerateEffectLines = async (kind: 'focus' | 'speed') => {
@@ -2119,7 +2191,19 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
                 </select>
                 <button type="button" className="ex-btn" onClick={() => reportRejection(handleLoadLocalFonts())}>書体取得</button>
               </div>
-              <button type="button" className="ex-btn" onClick={() => reportRejection(handleAddBalloon())}>フキダシを配置</button>
+              <div className="ex-row">
+                <button type="button" className={balloonVertical ? 'ex-btn primary' : 'ex-btn'} aria-pressed={balloonVertical} onClick={() => setBalloonVertical(true)}>縦書き</button>
+                <button type="button" className={!balloonVertical ? 'ex-btn primary' : 'ex-btn'} aria-pressed={!balloonVertical} onClick={() => setBalloonVertical(false)}>横書き</button>
+              </div>
+              <div className="ex-row" style={{ flexWrap: 'wrap' }}>
+                <button type="button" className="ex-btn" onClick={() => reportRejection(handleAddBalloon())}>フキダシを配置</button>
+                <button type="button" className="ex-btn" disabled={!activeBalloon} onClick={() => reportRejection(handleEditBalloon('update'))}>フキダシ更新</button>
+              </div>
+              <div className="ex-row" style={{ flexWrap: 'wrap' }}>
+                <button type="button" className="ex-btn" disabled={!activeBalloon || activeBalloon.tails.length >= 4} onClick={() => reportRejection(handleEditBalloon('add'))}>しっぽ追加</button>
+                <button type="button" className="ex-btn" disabled={!activeBalloon?.tails.length} onClick={() => reportRejection(handleEditBalloon('remove'))}>しっぽ削除</button>
+                {activeBalloon && <span className="ex-status" role="status" style={{ whiteSpace: 'nowrap' }}>しっぽ {activeBalloon.tails.length}/4</span>}
+              </div>
               <div className="ex-row">
                 <button type="button" className="ex-btn" onClick={() => reportRejection(handleGenerateEffectLines('focus'))}>集中線</button>
                 <button type="button" className="ex-btn" onClick={() => reportRejection(handleGenerateEffectLines('speed'))}>流線</button>
