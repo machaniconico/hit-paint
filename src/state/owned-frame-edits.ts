@@ -304,12 +304,19 @@ export function createOwnedFrameEdits(
             return { layers: restored, activeLayerId };
           }
           if (currentIndex < 0 || layers.length <= 1) return HISTORY_CONFLICT;
+          const current = layers[currentIndex];
+          const blankPixelLength = snapshot?.blankPixelLength;
+          const reuseSnapshot = blankPixelLength !== undefined && matchesLayer(current, snapshot);
+          if (!reuseSnapshot && blankPixelLength !== undefined
+            && (current.pixels?.length !== blankPixelLength || hasInk(current.pixels))) return HISTORY_CONFLICT;
           const remaining = layers.filter((_, i) => i !== currentIndex);
           const activeLayerId = active && currentDoc.activeLayerId === id ? remaining[remaining.length - 1].id : undefined;
           return {
             layers: remaining,
             activeLayerId,
-            stage: { commit: saveRemovedLayer(layers[currentIndex], (saved) => { snapshot = saved; }) },
+            stage: reuseSnapshot ? undefined : {
+              commit: saveRemovedLayer(current, (saved) => { snapshot = saved; }),
+            },
           };
         });
 
