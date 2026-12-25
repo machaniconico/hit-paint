@@ -268,7 +268,7 @@
 .ex-ik-handle:active::after { width: 18px; height: 18px; }
 .ex-ik-handle:focus-visible { z-index: 1; outline: 2px solid var(--studio-accent); outline-offset: 2px; }
 .ex-ik-reset { align-self: center; }
-.ex-ik-reset + .ex-status { align-self: center; }
+.ex-ik-reset + .ex-status { align-self: center; color: var(--studio-text); }
 .ex-physique {
   display: grid;
   grid-template-columns: auto 132px auto;

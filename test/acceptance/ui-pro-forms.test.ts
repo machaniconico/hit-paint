@@ -273,6 +273,18 @@ describe('AC-01 Dark Graphite form controls', () => {
     expect(computed(button, { coarse: true })).toMatchObject({ 'min-width': '44px', 'min-height': '44px' });
   });
 
+  it('uses the brighter text token for the mannequin drag and wheel hint', () => {
+    fixtures.innerHTML = `
+      <div class="ex-card">
+        <button class="ex-btn ex-ik-reset">IKリセット</button>
+        <span class="ex-status">ドラッグで回転・ホイールでズーム</span>
+      </div>`;
+    const card = fixtures.querySelector('.ex-card')!;
+    const hint = card.querySelector('.ex-status')!;
+    expect(computed(hint).color).toBe('var(--studio-text)');
+    expect(computed(card).background).toBe('var(--studio-panel)');
+  });
+
   it('AC-01: restyles selects, text, number and textarea fields for both the inspector and the EX dock', () => {
     for (const context of contexts()) {
       for (const key of ['select', 'text', 'number', 'textarea'] as const) {
