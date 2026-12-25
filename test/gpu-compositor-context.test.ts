@@ -80,6 +80,7 @@ it('reuses the WebGL renderer and falls back to CPU until a lost context restore
   }) as HTMLCanvasElement['getContext']);
 
   try {
+    await vi.dynamicImportSettled();
     const { compositeAuto } = await import('../src/core/gpu-compositor');
     const first = createDocument(4, 4);
     const resized = createDocument(5, 3);

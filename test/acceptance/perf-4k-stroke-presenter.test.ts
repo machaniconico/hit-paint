@@ -1,8 +1,9 @@
-import { act, createElement } from 'react';
+import { act, createElement, StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { activeLayer, createDocument, createRasterLayer } from '../../src/core/document';
 import { pixelDiffCommand } from '../../src/core/history';
+import * as compositor from '../../src/core/gpu-compositor';
 import { createZeroReadbackPresenter } from '../../src/platform/browser/viewport-presenter';
 import { getActiveStroke, useStore } from '../../src/state/store';
 import { Canvas } from '../../src/ui/Canvas';
@@ -122,7 +123,7 @@ describe('Large stroke history', () => {
 function mockWebGL() {
   const calls = {
     texImage2D: vi.fn(), texSubImage2D: vi.fn(), scissor: vi.fn(), drawArrays: vi.fn(),
-    pixelStorei: vi.fn(), deleteTexture: vi.fn(),
+    pixelStorei: vi.fn(), deleteTexture: vi.fn(), readPixels: vi.fn(),
   };
   const gl = new Proxy<Record<string, unknown>>({
     ...calls, getParameter: () => null, getError: () => 'NO_ERROR', isContextLost: () => false,
@@ -222,6 +223,72 @@ describe('Cached WebGL2 chain', () => {
 });
 
 describe('WebGL2 canvas mount', () => {
+  it('draws the loading fallback on the CPU and reuses one WebGL2 context across page sessions', async () => {
+    const context = {
+      putImageData: vi.fn(), drawImage: vi.fn(), clearRect: vi.fn(), fillRect: vi.fn(),
+      save: vi.fn(), restore: vi.fn(), translate: vi.fn(), rotate: vi.fn(), scale: vi.fn(),
+    };
+    const { gl, calls } = mockWebGL();
+    const request = vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation((kind) => kind === '2d'
+        ? context as unknown as CanvasRenderingContext2D : gl as unknown as WebGL2RenderingContext);
+    const auto = vi.spyOn(compositor, 'compositeAuto');
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Test Browser');
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const host = document.createElement('div');
+    const root = createRoot(host);
+    const store = useStore.getState();
+    store.newDocument(32, 16, 'Initial');
+    const render = () => root.render(createElement(StrictMode, null,
+      createElement(Canvas, { key: useStore.getState().pageSession })));
+    const webglRequests = () => request.mock.calls.filter(([kind]) => kind === 'webgl2');
+    try {
+      act(render);
+      expect(context.putImageData).toHaveBeenCalled();
+      expect(webglRequests()).toHaveLength(0);
+      await act(() => vi.dynamicImportSettled());
+      const gpuCanvas = host.querySelector('.paint-gpu-canvas');
+      expect(gpuCanvas).toBeInstanceOf(HTMLCanvasElement);
+      expect(webglRequests()).toHaveLength(1);
+
+      act(() => {
+        store.newDocument(64, 32, 'Next page session');
+        render();
+      });
+      await act(() => vi.dynamicImportSettled());
+      expect(host.querySelector('.paint-gpu-canvas')).toBe(gpuCanvas);
+      expect(webglRequests()).toHaveLength(1);
+      expect(auto).not.toHaveBeenCalled();
+      expect(calls.readPixels).not.toHaveBeenCalled();
+    } finally {
+      act(() => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('prevents context loss while the cached presenter is unmounted and recovers on remount', () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Test Browser');
+    const { gl } = mockWebGL();
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(gl as unknown as WebGL2RenderingContext);
+    const presenter = overlays.createBrowserZeroReadbackPresenter()!;
+    const doc = createDocument(32, 16);
+    let remounted: typeof presenter | null = null;
+    try {
+      unmountPresenter(presenter);
+      const lost = new Event('webglcontextlost', { cancelable: true });
+      presenter.canvas.dispatchEvent(lost);
+      expect(lost.defaultPrevented).toBe(true);
+
+      remounted = overlays.createBrowserZeroReadbackPresenter();
+      expect(remounted).toBe(presenter);
+      expect(presenter.setDocument(doc, doc.activeLayerId)).toBe(false);
+      presenter.canvas.dispatchEvent(new Event('webglcontextrestored'));
+      expect(presenter.setDocument(doc, doc.activeLayerId)).toBe(true);
+    } finally {
+      unmountPresenter(remounted ?? presenter);
+    }
+  });
+
   it('observes both context events until unsubscribed', () => {
     const canvas = document.createElement('canvas');
     const onChange = vi.fn();

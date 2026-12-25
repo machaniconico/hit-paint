@@ -3,13 +3,8 @@ import { createGpuComposite, isBrowserWebGLAvailable } from './gpu-compositor';
 import { createCanvasImageData } from './image-data';
 import type { connectStrokeDestination } from './stroke-destination';
 
-interface DocumentSource {
-  getState(): { doc: { width: number; height: number } };
-  subscribe(listener: (state: ReturnType<DocumentSource['getState']>) => void): () => void;
-}
-
 export function installRenderAccelerators(
-  source: DocumentSource,
+  source: Parameters<typeof connectStrokeDestination>[0],
   registerStrokeDestination: Parameters<typeof connectStrokeDestination>[1],
   canUseWorker: () => boolean,
 ): void {
@@ -20,7 +15,8 @@ export function installRenderAccelerators(
   });
   if (!canUseWorker()) return;
 
-  const start = ({ doc }: ReturnType<DocumentSource['getState']>) => {
+  const start = () => {
+    const { doc } = source.getState();
     const bytes = doc.width * doc.height * 4;
     if (bytes < 16 * 1024 * 1024 || bytes > 64 * 1024 * 1024) return;
     unsubscribe();
@@ -28,7 +24,7 @@ export function installRenderAccelerators(
       if (!canUseWorker()) return;
       void import('./stroke-destination')
         .then(({ connectStrokeDestination }) => {
-          if (canUseWorker()) connectStrokeDestination(() => source.getState().doc, registerStrokeDestination);
+          if (canUseWorker()) connectStrokeDestination(source, registerStrokeDestination);
         })
         .catch(() => {});
     };
@@ -36,5 +32,5 @@ export function installRenderAccelerators(
     else setTimeout(load, 0);
   };
   const unsubscribe = source.subscribe(start);
-  start(source.getState());
+  start();
 }

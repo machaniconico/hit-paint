@@ -52,7 +52,10 @@ function uploadRGBA(
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
 }
 
-export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): ZeroReadbackViewportPresenter | null {
+export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): (ZeroReadbackViewportPresenter & {
+  suspend(): void;
+  resume(): void;
+}) | null {
   const gl = displayCanvas.getContext('webgl2', {
     alpha: true,
     antialias: false,
@@ -156,6 +159,12 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): Z
     // 旧ハンドルは全て無効。次の setDocument で ensureInit が作り直す
     resetHandles();
     contextLost = false;
+  };
+  const resume = (): void => {
+    if (gl.isContextLost()) {
+      contextLost = true;
+      resetHandles();
+    }
   };
   displayCanvas.addEventListener('webglcontextlost', onContextLost, false);
   displayCanvas.addEventListener('webglcontextrestored', onContextRestored, false);
@@ -551,6 +560,8 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): Z
     updateActivePreview(pixels, dirtyRect) {
       return updateActive(pixels, clampDirtyRect(dirtyRect));
     },
+    suspend: releaseResources,
+    resume,
     dispose() {
       displayCanvas.removeEventListener('webglcontextlost', onContextLost, false);
       displayCanvas.removeEventListener('webglcontextrestored', onContextRestored, false);
