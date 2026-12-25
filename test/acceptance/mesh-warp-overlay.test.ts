@@ -154,6 +154,27 @@ describe('on-canvas raster transforms', () => {
       (Math.max(...ys) - Math.min(...ys)) / (rect.height - 108))).toBeCloseTo(1);
   });
 
+  it('centers asymmetrically dragged handles exactly and clears a tall HUD', async () => {
+    rect = new DOMRect(ORIGIN.x, ORIGIN.y, 500, 332);
+    await open('メッシュ変形');
+    const hud = overlay()!.querySelector('footer')!;
+    vi.spyOn(hud, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 300, 119.5));
+    drag(handle(0), 0, 0, -24, 9);
+    drag(handle(15), WIDTH, HEIGHT, 48, 40);
+    act(() => state().setViewport({ rotation: 0 }));
+    act(() => button(overlay()!, '全体表示').click());
+
+    const { zoom, panX, panY } = state().viewport;
+    const points = Array.from(overlay()!.querySelectorAll<HTMLElement>('[data-mesh-handle]'), position);
+    points.push([0, 0], [WIDTH, HEIGHT]);
+    const xs = points.map(([x]) => panX + zoom * x);
+    const ys = points.map(([, y]) => panY + zoom * y);
+    expect(Math.min(...xs)).toBe(106);
+    expect(rect.width - Math.max(...xs)).toBe(106);
+    expect(Math.min(...ys)).toBeCloseTo(28, 10);
+    expect(Math.max(...ys)).toBeCloseTo(rect.height - 144, 10);
+  });
+
   it('zooms at the cursor without Ctrl and clamps the zoom in both directions', async () => {
     await open('メッシュ変形');
     const stage = overlay()!.querySelector('.transform-stage')!;

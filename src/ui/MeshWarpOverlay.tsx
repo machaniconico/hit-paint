@@ -277,8 +277,10 @@ export default function MeshWarpOverlay({ mode, close }: Props) {
 
   function fitViewport() {
     const rect = stage.current!.getBoundingClientRect();
+    const hudHeight = hud.current ? Math.ceil(hud.current.getBoundingClientRect().height) : 0;
+    const bottomMargin = Math.max(FIT_BOTTOM, hudHeight > 0 ? hudHeight + 24 : 0);
     const availableWidth = rect.width - 2 * FIT_MARGIN;
-    const availableHeight = rect.height - FIT_MARGIN - FIT_BOTTOM;
+    const availableHeight = rect.height - FIT_MARGIN - bottomMargin;
     if (availableWidth <= 0 || availableHeight <= 0) return;
     const { viewport, setViewport } = useStore.getState();
     const cos = Math.cos(viewport.rotation), sin = Math.sin(viewport.rotation);
@@ -290,7 +292,7 @@ export default function MeshWarpOverlay({ mode, close }: Props) {
     const zoom = clampZoom(Math.min(availableWidth / (right - left), availableHeight / (bottom - top)));
     setViewport({
       zoom,
-      panX: FIT_MARGIN + (availableWidth - (left + right) * zoom) / 2,
+      panX: (rect.width - (left + right) * zoom) / 2,
       panY: FIT_MARGIN + (availableHeight - (top + bottom) * zoom) / 2,
     });
   }
