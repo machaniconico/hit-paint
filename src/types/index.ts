@@ -263,6 +263,33 @@ export interface AdjustmentSpec {
   gradientStops?: GradientMapStop[];
 }
 
+export type BalloonBodyShape = 'ellipse' | 'rounded-rect' | 'cloud' | 'flash';
+export type BalloonTailStyle = 'straight' | 'curved' | 'thought';
+
+export interface BalloonTail {
+  readonly style: BalloonTailStyle;
+  readonly baseAngleRad: number;
+  readonly baseWidthPx: number;
+  readonly tipX: number;
+  readonly tipY: number;
+  readonly curveOffset?: number;
+}
+
+export interface BalloonSpec {
+  readonly id: string;
+  readonly shape: BalloonBodyShape;
+  readonly cx: number;
+  readonly cy: number;
+  readonly rx: number;
+  readonly ry: number;
+  readonly tails: readonly BalloonTail[];
+  readonly fillColor: RGBA;
+  readonly strokeColor: RGBA;
+  readonly strokeWidth: number;
+  readonly text: string;
+  readonly vertical: boolean;
+}
+
 /**
  * A raster layer holds a full-document-sized RGBA pixel buffer.
  * (We keep layers document-sized for simplicity of compositing; offset is
@@ -283,6 +310,8 @@ export interface Layer {
   pixels?: Uint8ClampedArray;
   /** これを持つ raster レイヤーは textData から pixels を再生成できる再編集テキストレイヤー。 */
   textData?: TextLayerData;
+  /** Live Manga EX geometry and typeface for the balloon layer. */
+  balloonData?: BalloonSpec & { readonly fontFamily: string };
   /** これを持つ raster レイヤーは vectorData から pixels を再生成できる再編集ベクターレイヤー。 */
   vectorData?: VectorLayerData;
   /** これを持つ raster レイヤーは shapeData から pixels を再生成できる再編集シェイプレイヤー。 */

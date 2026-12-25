@@ -178,7 +178,7 @@
   color: var(--studio-on-accent);
 }
 
-.ex-btn[aria-pressed="true"] {
+.ex-btn[aria-pressed="true"]:where(:not(.primary)) {
   background: var(--studio-active-bg);
   border-color: var(--studio-accent);
 }

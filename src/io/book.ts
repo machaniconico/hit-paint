@@ -2,7 +2,7 @@ import { uid } from '../core/document';
 import { BLEND_MODES } from '../types';
 import type { Layer, PaintBook, PaintDocument } from '../types';
 import { fitsShapeVertexBudget } from '../vector/shape';
-import { decodeProjectValue, encodeProjectValue, repairLegacyShapeSides, type ShapeSideRepair } from './project';
+import { decodeProjectValue, encodeProjectValue, repairLegacyShapeSides, validBalloonData, type ShapeSideRepair } from './project';
 import { validTextOptions } from './text-data';
 
 // Chromium CanvasRenderingContextHost::IsValidImageSize bounds.
@@ -69,7 +69,10 @@ function validPath(value: unknown): boolean {
 }
 
 function validateEditableLayer(layer: Layer, isExtendedAdjustment?: (value: Layer['adjustment']) => boolean): void {
-  const { textData, shapeData, vectorData, adjustment } = layer;
+  const { textData, balloonData, shapeData, vectorData, adjustment } = layer;
+  if (balloonData !== undefined && !validBalloonData(balloonData)) {
+    throw new Error('Invalid book: malformed balloon layer data');
+  }
   if (textData !== undefined && (
     !isRecord(textData) || typeof textData.text !== 'string' || !finite(textData.x) || !finite(textData.y) || !validColor(textData.color)
     || !validTextOptions(textData)

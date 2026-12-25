@@ -12,6 +12,7 @@ import { alignOffset, opaqueBounds, translatePixels, type AlignMode } from '../.
 import { blendBuffer } from '../../core/compositor';
 import { pixelsEqual, withLayerPatch } from '../layer-snapshots';
 import { flipHorizontal, flipVertical, rotate180, rotate90CCW, rotate90CW } from '../../tools/layer-transform';
+import type { HistorySlice } from './history-slice';
 
 export function editableRasterLayer(doc: PaintDocument): (Layer & { pixels: Uint8ClampedArray }) | undefined {
   const layer = activeLayer(doc);
@@ -81,7 +82,7 @@ export interface LayerSlice {
 type LayerState = LayerSlice & {
   doc: PaintDocument;
   rev: number;
-  commitEdit: (label: string, layerId: LayerId, before: Uint8ClampedArray) => void;
+  commitEdit: HistorySlice['commitEdit'];
 };
 type LayerSet = (
   update:
@@ -89,6 +90,23 @@ type LayerSet = (
     | ((state: LayerState) => Partial<LayerState>),
 ) => void;
 type LayerGet = () => LayerState;
+
+function commitRasterTransform(
+  set: LayerSet,
+  get: LayerGet,
+  layer: Layer & { pixels: Uint8ClampedArray },
+  pixels: Uint8ClampedArray,
+  label: string,
+): void {
+  const before = layer.pixels.slice();
+  const { balloonData } = layer;
+  if (balloonData) {
+    set({ doc: withLayerPatch(get().doc, layer, { pixels, balloonData: undefined }) });
+  } else {
+    layer.pixels.set(pixels);
+  }
+  get().commitEdit(label, layer.id, before, undefined, balloonData && { balloonData });
+}
 
 export const createLayerSlice = (set: LayerSet, get: LayerGet): LayerSlice => ({
   maskEditMode: false,
@@ -116,19 +134,16 @@ export const createLayerSlice = (set: LayerSet, get: LayerGet): LayerSlice => ({
     const layer = editableRasterLayer(doc);
     if (!layer) return;
 
-    const before = layer.pixels.slice();
     const next = axis === 'h'
       ? flipHorizontal(layer.pixels, doc.width, doc.height)
       : flipVertical(layer.pixels, doc.width, doc.height);
-    layer.pixels.set(next);
-    get().commitEdit(axis === 'h' ? '左右反転' : '上下反転', layer.id, before);
+    commitRasterTransform(set, get, layer, next, axis === 'h' ? '左右反転' : '上下反転');
   },
   rotateActiveLayer: (dir) => {
     const { doc } = get();
     const layer = editableRasterLayer(doc);
     if (!layer) return;
 
-    const before = layer.pixels.slice();
     const next = dir === '180'
       ? rotate180(layer.pixels, doc.width, doc.height).pixels
       : fitRotatedPixels(
@@ -138,8 +153,7 @@ export const createLayerSlice = (set: LayerSet, get: LayerGet): LayerSlice => ({
         doc.width,
         doc.height,
       );
-    layer.pixels.set(next);
-    get().commitEdit(dir === 'cw' ? '時計回りに回転' : dir === 'ccw' ? '反時計回りに回転' : '180度回転', layer.id, before);
+    commitRasterTransform(set, get, layer, next, dir === 'cw' ? '時計回りに回転' : dir === 'ccw' ? '反時計回りに回転' : '180度回転');
   },
   alignActiveLayer: (mode) => {
     const { doc } = get();
@@ -152,9 +166,8 @@ export const createLayerSlice = (set: LayerSet, get: LayerGet): LayerSlice => ({
     const offset = alignOffset(bounds, { w: doc.width, h: doc.height }, mode);
     if (offset.dx === 0 && offset.dy === 0) return;
 
-    const before = layer.pixels.slice();
-    layer.pixels.set(translatePixels(layer.pixels, doc.width, doc.height, offset.dx, offset.dy));
-    get().commitEdit('レイヤー整列', layer.id, before);
+    const pixels = translatePixels(layer.pixels, doc.width, doc.height, offset.dx, offset.dy);
+    commitRasterTransform(set, get, layer, pixels, 'レイヤー整列');
   },
   setMaskEditMode: (on) => set({ maskEditMode: on }),
   addGroup: () => {

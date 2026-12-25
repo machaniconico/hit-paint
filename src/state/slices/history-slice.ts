@@ -1,14 +1,19 @@
 import type { Timeline } from '../../anim/timeline';
-import type { LayerId } from '../../types';
+import type { Layer, LayerId } from '../../types';
 import type { TextLayerData } from '../../text/text-layer';
 import type { History, HistoryDecline } from '../../core/history';
 import type { ShapeData } from '../../vector/shape';
 import type { VectorLayerData } from '../../vector/vector-layer';
 
 export interface HistoryEditSnapshot {
+  /** Source geometry for callers that hold a pixel snapshot across updates. */
   sourceDims?: { width: number; height: number };
   shapeData?: ShapeData;
   vectorData?: VectorLayerData;
+  /** Explicit undefined records a change to or from a layer without a balloon. */
+  balloonData?: Layer['balloonData'];
+  name?: Layer['name'];
+  role?: Layer['role'];
 }
 
 export interface HistorySlice<Snapshot extends HistoryEditSnapshot = HistoryEditSnapshot> {

@@ -1,6 +1,7 @@
 import type { BrushSettings, Layer, LayerId, PaintDocument, RGBA } from '../../types';
 import { activeLayer } from '../../core/document';
 import { editableRasterLayer } from './layer-slice';
+import type { HistorySlice } from './history-slice';
 import type { LiquifyMode } from './tool-slice';
 import { bloatDab, pinchDab, pushDab } from '../../tools/liquify';
 import { cloneStampDab, type CloneStampOptions } from '../../tools/clone-stamp';
@@ -50,7 +51,7 @@ type RasterState = RasterSlice & {
   secondary: RGBA;
   penPath: VectorPath | null;
   rev: number;
-  commitEdit: (label: string, layerId: LayerId, before: Uint8ClampedArray) => void;
+  commitEdit: HistorySlice['commitEdit'];
 };
 type RasterSet = (
   update:
@@ -249,9 +250,24 @@ export const createRasterSlice = (
     const layer = activeLayer(doc);
     if (!layer?.pixels || layer.locked) return;
     const before = layer.pixels.slice();
-    const moved = moveLayerPixels(layer.pixels, doc.width, doc.height, Math.round(dx), Math.round(dy));
-    layer.pixels.set(moved);
-    get().commitEdit('レイヤー移動', layer.id, before);
+    const x = Math.round(dx);
+    const y = Math.round(dy);
+    const pixels = moveLayerPixels(layer.pixels, doc.width, doc.height, x, y);
+    const { balloonData } = layer;
+    if (balloonData) {
+      set({ doc: deps.withLayerPatch(doc, layer, {
+        pixels,
+        balloonData: {
+          ...balloonData,
+          cx: balloonData.cx + x,
+          cy: balloonData.cy + y,
+          tails: balloonData.tails.map((tail) => ({ ...tail, tipX: tail.tipX + x, tipY: tail.tipY + y })),
+        },
+      }) });
+    } else {
+      layer.pixels.set(pixels);
+    }
+    get().commitEdit('レイヤー移動', layer.id, before, undefined, balloonData && { balloonData });
   },
   applyGradient: (x0, y0, x1, y1) => {
     const { doc, primary, secondary } = get();

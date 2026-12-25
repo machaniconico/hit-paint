@@ -145,8 +145,8 @@ function canMergeDown(doc: PaintDocument): boolean {
   const bottom = doc.layers[i - 1];
   if (!top?.pixels || !bottom?.pixels) return false;
   if (bottom.kind !== 'raster' || top.kind === 'group' || top.kind === 'adjustment') return false;
-  // テキスト / ベクター / シェイプも kind は raster。実体から画素を再生成するので、焼き込んだ分が消える。
-  if (bottom.textData || bottom.vectorData || bottom.shapeData) return false;
+  // 編集可能な raster は実体から画素を再生成するので、焼き込んだ分が消える。
+  if (bottom.textData || bottom.vectorData || bottom.shapeData || bottom.balloonData) return false;
   if (!top.visible || !bottom.visible || top.locked || bottom.locked || top.clipping) return false;
   // 上の合成モードは結合後に失われる。下の透明部分では背景との合成結果が変わるので normal のみ許す。
   if (top.blendMode !== 'normal') return false;

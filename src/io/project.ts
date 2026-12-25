@@ -17,6 +17,8 @@ export interface ProjectJSON {
 const PROJECT_VERSION = 1;
 const INVALID_BASE64_CHAR = /[^A-Za-z0-9+/]/;
 const LAYER_KINDS = ['raster', 'group', 'adjustment'] as const;
+const BALLOON_SHAPES = ['ellipse', 'rounded-rect', 'cloud', 'flash'];
+const BALLOON_TAIL_STYLES = ['straight', 'curved', 'thought'];
 // A multiple of 3 keeps padding confined to the final encoding chunk.
 const BASE64_BYTE_CHUNK = 8190;
 const BASE64_TEXT_CHUNK = BASE64_BYTE_CHUNK / 3 * 4;
@@ -163,6 +165,38 @@ function validateOptionalData(record: Record<string, unknown>, key: string, subj
   }
 }
 
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function validBalloonColor(value: unknown): boolean {
+  return isRecord(value) && [value.r, value.g, value.b, value.a].every((channel) =>
+    isFiniteNumber(channel) && Number.isInteger(channel) && channel >= 0 && channel <= 255,
+  );
+}
+
+function validBalloonTail(value: unknown): boolean {
+  return isRecord(value)
+    && typeof value.style === 'string' && BALLOON_TAIL_STYLES.includes(value.style)
+    && [value.tipX, value.tipY, value.baseAngleRad].every(isFiniteNumber)
+    && isFiniteNumber(value.baseWidthPx) && value.baseWidthPx > 0
+    && (!hasOwn(value, 'curveOffset') || isFiniteNumber(value.curveOffset));
+}
+
+export function validBalloonData(value: unknown): boolean {
+  return isRecord(value)
+    && typeof value.id === 'string'
+    && typeof value.shape === 'string' && BALLOON_SHAPES.includes(value.shape)
+    && [value.cx, value.cy].every(isFiniteNumber)
+    && isFiniteNumber(value.rx) && value.rx > 0
+    && isFiniteNumber(value.ry) && value.ry > 0
+    && isFiniteNumber(value.strokeWidth) && value.strokeWidth >= 0
+    && validBalloonColor(value.fillColor) && validBalloonColor(value.strokeColor)
+    && Array.isArray(value.tails) && value.tails.every(validBalloonTail)
+    && typeof value.text === 'string' && typeof value.fontFamily === 'string'
+    && typeof value.vertical === 'boolean';
+}
+
 function validateLayer(value: unknown, index: number): Layer {
   if (!isRecord(value)) fail(`Invalid project: layers[${index}] must be an object`);
 
@@ -193,6 +227,9 @@ function validateLayer(value: unknown, index: number): Layer {
   validateOptionalData(value, 'textData', subject);
   if (isRecord(value.textData) && !validTextOptions(value.textData)) {
     fail(`Invalid project: ${subject}.textData has malformed text options`);
+  }
+  if (hasOwn(value, 'balloonData') && !validBalloonData(value.balloonData)) {
+    fail(`Invalid project: ${subject}.balloonData is malformed`);
   }
   validateOptionalData(value, 'vectorData', subject);
   validateOptionalData(value, 'shapeData', subject);
