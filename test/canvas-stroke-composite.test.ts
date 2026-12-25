@@ -284,12 +284,13 @@ it.each([
   act(() => store.extendStroke({ ...last, x: 16, y: 6 }));
 
   const image = putImageData.mock.lastCall?.[0] as ImageData;
-  const [, left, top] = drawImage.mock.lastCall ?? [];
+  const [, , , width, height, left, top] = drawImage.mock.lastCall ?? [];
   const coverage = getActiveStroke()!.engine.coverage;
-  expect(image.width * image.height).toBeLessThan(40 * 20);
+  expect(width * height).toBeLessThan(40 * 20);
   const expanded = new Uint8ClampedArray(40 * 20 * 4);
-  for (let row = 0; row < image.height; row++) {
-    expanded.set(image.data.subarray(row * image.width * 4, (row + 1) * image.width * 4), ((top + row) * 40 + left) * 4);
+  for (let row = 0; row < height; row++) {
+    const offset = row * image.width * 4;
+    expanded.set(image.data.subarray(offset, offset + width * 4), ((top + row) * 40 + left) * 4);
   }
   const reference = new Uint8ClampedArray(expanded.length);
   for (let pixel = 0; pixel < coverage.length; pixel++) {

@@ -8,7 +8,7 @@ import { createCanvasImageData } from '../platform/browser/image-data';
 import { featherSelection, lassoSelection, translateSelection, type SelectionCombineMode } from '../tools/selection-core';
 import { polygonMask } from '../tools/marquee';
 import { gestureMode, marqueeDrag, movesBoundary, useDragSpace } from './selection-gesture-helpers';
-import type { PointerSample } from '../types';
+import type { PointerSample, RGBA } from '../types';
 import { screenToDoc } from './screen-to-doc';
 
 type Gesture =
@@ -30,10 +30,36 @@ export function registerCanvasRulerBridge(bridge: CanvasRulerBridge | null): voi
   activeRulerBridge = bridge;
 }
 
+type OverlayRect = { x: number; y: number; w: number; h: number };
+
+/** Write positive coverage into a cleared RGBA destination with a pixel stride. */
+function writeCoverageRgba(
+  target: Uint8ClampedArray, stride: number, rect: OverlayRect, color: RGBA,
+  data: ArrayLike<number>, x: number, y: number, width: number, height: number,
+): void {
+  const left = Math.max(x, rect.x);
+  const right = Math.min(x + width, rect.x + rect.w);
+  const bottom = Math.min(y + height, rect.y + rect.h);
+  for (let py = Math.max(y, rect.y); py < bottom; py += 1) {
+    const srcRow = (py - y) * width - x;
+    const dstRow = (py - rect.y) * stride - rect.x;
+    const end = Math.min(right, data.length - srcRow);
+    for (let px = left; px < end; px += 1) {
+      const a = data[srcRow + px];
+      if (a <= 0) continue;
+      const i = (dstRow + px) * 4;
+      target[i] = color.r;
+      target[i + 1] = color.g;
+      target[i + 2] = color.b;
+      target[i + 3] = a * color.a;
+    }
+  }
+}
+
 export function Canvas() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
-  const strokeOverlayRef = useRef<HTMLCanvasElement | null>(null);
+  const strokeOverlayRef = useRef<{ canvas: HTMLCanvasElement; image: ImageData; w: number; h: number } | null>(null);
   const overlayModRef = useRef<typeof import('./canvas-overlays') | null>(null);
   // The presenter is disabled in jsdom. Only the overlays need loading there.
   const [presenter, setPresenter] = useState<import('./canvas-overlays').ZeroReadbackViewportPresenter | null | undefined>(
@@ -146,7 +172,6 @@ export function Canvas() {
     const st = getActiveStrokeForPreview();
     const bounds = st?.engine.getBounds() ?? null;
     if (st && bounds) {
-      const coverage = st.engine.coverage;
       const erase = st.engine.isErase();
       // Mid-stroke resize retains the legacy flat coverage indexing.
       const sizeMismatch = st.engine.width !== doc.width || st.engine.height !== doc.height;
@@ -158,34 +183,34 @@ export function Canvas() {
       const w = x1 - x0;
       const h = y1 - y0;
       if (w > 0 && h > 0) {
-        const overlay = new Uint8ClampedArray(w * h * 4);
-        const red = erase ? 255 : st.color.r;
-        const green = erase ? 255 : st.color.g;
-        const blue = erase ? 255 : st.color.b;
-        const alpha = erase ? 128 : 255;
-        for (let py = 0; py < h; py += 1) {
-          const srcRow = (y0 + py) * doc.width + x0;
-          const dstRow = py * w;
-          const rowWidth = Math.min(w, coverage.length - srcRow);
-          for (let px = 0; px < rowWidth; px += 1) {
-            const a = coverage[srcRow + px];
-            if (a <= 0) continue;
-            const offset = (dstRow + px) * 4;
-            overlay[offset] = red;
-            overlay[offset + 1] = green;
-            overlay[offset + 2] = blue;
-            overlay[offset + 3] = a * alpha;
-          }
+        let scratch = strokeOverlayRef.current;
+        if (!scratch || w > scratch.image.width || h > scratch.image.height) {
+          const tmp = scratch?.canvas ?? document.createElement('canvas');
+          const width = Math.min(doc.width, Math.max(w, (scratch?.image.width ?? 0) * 2));
+          const height = Math.min(doc.height, Math.max(h, (scratch?.image.height ?? 0) * 2));
+          if (tmp.width !== width) tmp.width = width;
+          if (tmp.height !== height) tmp.height = height;
+          scratch = strokeOverlayRef.current = { canvas: tmp, image: new ImageData(width, height), w: 0, h: 0 };
         }
-        if (!strokeOverlayRef.current) strokeOverlayRef.current = document.createElement('canvas');
-        const tmp = strokeOverlayRef.current;
-        if (tmp.width !== w) tmp.width = w;
-        if (tmp.height !== h) tmp.height = h;
+        const { canvas: tmp, image } = scratch;
+        image.data.fill(0, 0, h * image.width * 4);
+        const rect = { x: x0, y: y0, w, h };
+        const color = erase ? { r: 255, g: 255, b: 255, a: 128 } : { ...st.color, a: 255 };
+        if (!sizeMismatch && st.engine.forEachCoverageBlock) {
+          st.engine.forEachCoverageBlock((data, x, y, width, height) => {
+            writeCoverageRgba(image.data, image.width, rect, color, data, x, y, width, height);
+          });
+        } else {
+          writeCoverageRgba(image.data, image.width, rect, color, st.engine.coverage, 0, 0, doc.width, doc.height);
+        }
         const preview = tmp.getContext('2d')!;
-        preview.putImageData(new ImageData(overlay, w, h), 0, 0);
+        if (w < scratch.w || h < scratch.h) preview.clearRect(0, 0, scratch.w, scratch.h);
+        scratch.w = w;
+        scratch.h = h;
+        preview.putImageData(image, 0, 0, 0, 0, w, h);
         if (erase && ready) mod?.tintEraserPreview(preview, canvas);
         ctx.globalCompositeOperation = erase && !ready ? 'destination-out' : 'source-over';
-        ctx.drawImage(tmp, x0, y0);
+        ctx.drawImage(tmp, 0, 0, w, h, x0, y0, w, h);
         ctx.globalCompositeOperation = 'source-over';
       }
     }

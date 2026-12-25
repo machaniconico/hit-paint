@@ -27,6 +27,36 @@ interface FrameChange {
   stage?: Pick<StoreStage, 'commit'>;
 }
 
+interface LayerSnapshot {
+  layer: Layer;
+  blankPixelLength?: number;
+}
+
+function hasInk(pixels: Uint8ClampedArray): boolean {
+  for (let i = 0; i < pixels.length; i++) if (pixels[i] !== 0) return true;
+  return false;
+}
+
+function captureLayer(layer: Layer, knownBlank = false): LayerSnapshot {
+  const { pixels } = layer;
+  if (layer.kind === 'raster' && pixels && (knownBlank || !hasInk(pixels))) {
+    return { layer: cloneLayerSnapshot({ ...layer, pixels: undefined }), blankPixelLength: pixels.length };
+  }
+  return { layer: cloneLayerSnapshot(layer) };
+}
+
+function restoreLayer({ layer, blankPixelLength }: LayerSnapshot): Layer {
+  const restored = cloneLayerSnapshot(layer);
+  if (blankPixelLength !== undefined) restored.pixels = new Uint8ClampedArray(blankPixelLength);
+  return restored;
+}
+
+function matchesLayer(layer: Layer, { layer: saved, blankPixelLength }: LayerSnapshot): boolean {
+  if (blankPixelLength === undefined) return layerContentEquals(layer, saved);
+  return layer.pixels?.length === blankPixelLength && !hasInk(layer.pixels)
+    && layerContentEquals({ ...layer, pixels: undefined }, saved);
+}
+
 export function createOwnedFrameEdits(
   getPublishedState: GetAppState,
   getHistory: () => PageHistory,
@@ -88,8 +118,8 @@ export function createOwnedFrameEdits(
     return prepareHistoryPublication(set, owner.pageHistory, patch, change?.stage);
   }
 
-  function saveRemovedLayer(removed: Layer, save: (snapshot: Layer) => void): () => void {
-    const snapshot = cloneLayerSnapshot(removed);
+  function saveRemovedLayer(removed: Layer, save: (snapshot: LayerSnapshot) => void): () => void {
+    const snapshot = captureLayer(removed);
     return () => save(snapshot);
   }
 
@@ -97,8 +127,8 @@ export function createOwnedFrameEdits(
     owner: FrameOwner,
     label: string,
     apply: (undo: boolean) => ReturnType<typeof prepareOwnedFrame>,
+    publication = apply(false),
   ): void {
-    const publication = apply(false);
     if (typeof publication !== 'object') return;
     owner.pageHistory.push({ label, ownerFrame: owner.frameId, undo: () => apply(true), redo: () => apply(false) }, publication);
   }
@@ -106,21 +136,24 @@ export function createOwnedFrameEdits(
   /** Initial application and history replay use the same ID-addressed patch. */
   function insertLayer(get: GetAppState, set: SetAppState, label: string, layer: Layer, owner: FrameOwner,
     clipboard?: { cut?: { before: Uint8ClampedArray; after: Uint8ClampedArray } },
+    freshBlank = false,
   ): void {
     const { doc } = get();
     const cut = clipboard?.cut;
     const previousActiveLayerId = doc.activeLayerId;
     const anchorIndex = previousActiveLayerId === null ? -1 : layerIndex(doc, previousActiveLayerId);
     const insertAt = anchorIndex >= 0 ? anchorIndex + 1 : doc.layers.length;
-    let snapshot = cloneLayerSnapshot(layer);
+    // Only addLayer transfers an unexposed layer. Replay only captures the snapshot.
+    let snapshot = captureLayer(layer, freshBlank);
+    const { id } = layer;
 
-    const apply = (undo: boolean) => prepareOwnedFrame(get, set, owner, (layers, currentDoc, active) => {
+    const apply = (undo: boolean, initial?: Layer) => prepareOwnedFrame(get, set, owner, (layers, currentDoc, active) => {
       // Keep clipboard siblings in the same groups on insert, undo and redo.
       if (clipboard && previousActiveLayerId) {
         layers = layers.map(group => {
-          if (group.kind !== 'group' || !group.children?.includes(undo ? snapshot.id : previousActiveLayerId)) return group;
-          const children = group.children.filter(id => id !== snapshot.id);
-          if (!undo) children.splice(children.indexOf(previousActiveLayerId) + 1, 0, snapshot.id);
+          if (group.kind !== 'group' || !group.children?.includes(undo ? id : previousActiveLayerId)) return group;
+          const children = group.children.filter(child => child !== id);
+          if (!undo) children.splice(children.indexOf(previousActiveLayerId) + 1, 0, id);
           return { ...group, children };
         });
       }
@@ -131,12 +164,12 @@ export function createOwnedFrameEdits(
         layers = layers.slice();
         layers[source] = { ...layers[source], pixels: (undo ? cut.before : cut.after).slice() };
       }
-      const index = uniqueOwnerIndex(layers, snapshot.id);
+      const index = uniqueOwnerIndex(layers, id);
       if (index === -2) return HISTORY_CONFLICT;
       if (index >= 0) {
-        if (!undo) return layerContentEquals(layers[index], snapshot) ? null : HISTORY_CONFLICT;
+        if (!undo) return matchesLayer(layers[index], snapshot) ? null : HISTORY_CONFLICT;
         const next = layers.filter((_, itemIndex) => itemIndex !== index);
-        const activeLayerId = active && currentDoc.activeLayerId === snapshot.id
+        const activeLayerId = active && currentDoc.activeLayerId === id
           ? previousActiveLayerId === null ? null : validActiveLayerId(next, previousActiveLayerId)
           : undefined;
         return {
@@ -148,11 +181,11 @@ export function createOwnedFrameEdits(
       if (undo) return HISTORY_CONFLICT;
       const anchor = layers.findIndex((item) => item.id === previousActiveLayerId);
       const next = [...layers];
-      next.splice(anchor >= 0 ? anchor + 1 : Math.min(insertAt, layers.length), 0, cloneLayerSnapshot(snapshot));
-      return { layers: next, activeLayerId: snapshot.id };
+      next.splice(anchor >= 0 ? anchor + 1 : Math.min(insertAt, layers.length), 0, initial ?? restoreLayer(snapshot));
+      return { layers: next, activeLayerId: id };
     });
 
-    publishLayerChange(owner, label, apply);
+    publishLayerChange(owner, label, apply, apply(false, freshBlank ? layer : undefined));
   }
 
   function replaceOwnedLayer(
@@ -242,7 +275,7 @@ export function createOwnedFrameEdits(
         const owner = frameOwner(state);
         if (!owner) return;
         const layer = createRasterLayer(doc.width, doc.height, 'レイヤー ' + doc.layers.length);
-        insertLayer(get, set, 'レイヤー作成', layer, owner);
+        insertLayer(get, set, 'レイヤー作成', layer, owner, undefined, true);
       },
       removeLayer: (id) => {
         const state = get();
@@ -250,7 +283,7 @@ export function createOwnedFrameEdits(
         const owner = frameOwner(state);
         const index = layerIndex(doc, id);
         if (!owner || index < 0 || doc.layers.length <= 1) return;
-        let snapshot = doc.layers[index];
+        let snapshot: LayerSnapshot;
         const beforeId = doc.layers[index - 1]?.id;
         const afterId = doc.layers[index + 1]?.id;
         const wasActive = doc.activeLayerId === id;
@@ -261,12 +294,12 @@ export function createOwnedFrameEdits(
           const currentIndex = uniqueOwnerIndex(layers, id);
           if (currentIndex === -2) return HISTORY_CONFLICT;
           if (undo) {
-            if (currentIndex >= 0) return layerContentEquals(layers[currentIndex], snapshot) ? null : HISTORY_CONFLICT;
+            if (currentIndex >= 0) return matchesLayer(layers[currentIndex], snapshot) ? null : HISTORY_CONFLICT;
             const anchor = layers.findIndex((layer) => layer.id === beforeId);
             const successor = layers.findIndex((layer) => layer.id === afterId);
             const restored = [...layers];
             const insertAt = anchor >= 0 ? anchor + 1 : successor >= 0 ? successor : Math.min(index, layers.length);
-            restored.splice(insertAt, 0, cloneLayerSnapshot(snapshot));
+            restored.splice(insertAt, 0, restoreLayer(snapshot));
             const activeLayerId = active && wasActive && currentDoc.activeLayerId === fallbackId ? id : undefined;
             return { layers: restored, activeLayerId };
           }

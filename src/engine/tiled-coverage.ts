@@ -208,6 +208,21 @@ export class TiledCoverageBuffer {
     return state instanceof Float32Array ? state.some(visible) : state?.tiles.some(tile => tile?.some(visible)) ?? false;
   }
 
+  /** Visit allocated coverage tiles, or one contiguous block for dense coverage. */
+  forEachCoverageBlock(visit: (data: ArrayLike<number>, x: number, y: number, width: number, height: number) => void): void {
+    const state = this.planes[0];
+    if (state instanceof Float32Array) {
+      visit(state, 0, 0, this.width, this.height);
+    } else if (state) {
+      state.tiles.forEach((tile, index) => {
+        if (!tile) return;
+        const row = Math.floor(index / this.tileCols);
+        const col = index % this.tileCols;
+        visit(tile, col * TILE_SIZE, row * TILE_SIZE, this.tileWidth(col), this.tileHeight(row));
+      });
+    }
+  }
+
   /** Update exposed coverage only in tiles of the two private, sparse replays. */
   applyReplayedCoverage(previous: TiledCoverageBuffer, corrected: TiledCoverageBuffer): void {
     const before = previous.planes[0];
