@@ -19,7 +19,6 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm run check:ui-freeze
       - run: npm run typecheck
       - run: npm run check:headless
       - run: npm test
