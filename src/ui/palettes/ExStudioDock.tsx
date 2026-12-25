@@ -23,6 +23,7 @@ import type { PanelTemplateId, RectPanel } from '../../domain/manga/panel-auto-l
 import type { BalloonBodyShape, BalloonSpec, BalloonTailStyle } from '../../domain/manga/balloon';
 import type { CanvasHandle } from '../../domain/canvas-handles';
 import type { Mesh3D } from '../../domain/scene3d/mesh-loader';
+import type { Camera3DSpec } from '../../domain/scene3d/perspective-ruler';
 import type { ExpressionColorMode } from '../../domain/workflow/layer-expression';
 import type { AutoActionSet } from '../../domain/workflow/auto-action';
 import type { VectorEraserMode } from '../../vector/vector-eraser';
@@ -329,6 +330,9 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
 
   // Perspective Ruler Snap & 3D Mannequin / OBJ Mesh
   const [perspSnapOn, setPerspSnapOn] = useState(false);
+  const [perspCamera, setPerspCamera] = useState<Pick<Camera3DSpec, 'yawDeg' | 'pitchDeg' | 'fovYDeg'>>({
+    yawDeg: 30, pitchDeg: -10, fovYDeg: 45,
+  });
   const [mannequinBodyPose, setMannequinBodyPose] = useState<Omit<MannequinPose, keyof MannequinCameraPose>>({
     armLeftDeg: 0, armRightDeg: 0, headTiltDeg: 0,
   });
@@ -383,6 +387,16 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   // Color History
   const [colorHistory, setColorHistory] = useState<RGBA[]>([]);
   const [statusMsg, setStatusMsg] = useState('EX Studio Ready');
+  const syncPerspectiveRuler = () => {
+    const { width, height } = useStore.getState().doc;
+    void import('../../domain/scene3d/perspective-ruler').then(({ mannequinCameraToRulerSpec }) => {
+      const { yawDeg, pitchDeg, fovYDeg } = mannequinCameraToRulerSpec(mannequinCamera, width, height);
+      setPerspCamera({ yawDeg, pitchDeg, fovYDeg });
+      setPerspSnapOn(true);
+      const { camYawDeg, camPitchDeg, camFovDeg } = mannequinCamera;
+      setStatusMsg(`3Dカメラをパース定規へ同期 (${camYawDeg}° / ${camPitchDeg}° / FOV ${camFovDeg}°)`);
+    }).catch(reportImportError);
+  };
 
   const doc = useStore((s) => s.doc);
   const project = useStore((s) => s.project);
@@ -512,8 +526,6 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
     let smartFillFn: typeof import('../../tools/smart-fill').floodFillAdvanced | null = null;
     let vectorEraseFn: typeof import('../../vector/vector-eraser').eraseVectorLayer | null = null;
     let rasterizeVecFn: typeof import('../../vector/pressure-vector').rasterizeVectorLayerWithPressure | null = null;
-    let perspBuildFn: typeof import('../../domain/scene3d/perspective-ruler').buildPerspectiveRuler | null = null;
-    let perspSnapFn: typeof import('../../domain/scene3d/perspective-ruler').snapPointToPerspectiveRuler | null = null;
 
     void Promise.all([
       import('../../tools/smart-fill'),
@@ -529,10 +541,9 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
       smartFillFn = sf.floodFillAdvanced;
       vectorEraseFn = ve.eraseVectorLayer;
       rasterizeVecFn = vl.rasterizeVectorLayerWithPressure;
-      if (pr) {
-        perspBuildFn = pr.buildPerspectiveRuler;
-        perspSnapFn = pr.snapPointToPerspectiveRuler;
-      }
+      const buildRuler = (widthPx: number, heightPx: number) => pr?.buildPerspectiveRuler({
+        widthPx, heightPx, ...perspCamera, rollDeg: 0, orthographic: false,
+      });
 
       const collectHandles = (): CanvasHandle[] => {
         if (!handlesVisible) return [];
@@ -547,37 +558,73 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
       };
 
       registerCanvasRulerBridge({
-        snapPoint: perspSnapOn
+        snapPoint: pr
           ? (anchor, pt) => {
-              if (!anchor || !perspBuildFn || !perspSnapFn) {
+              if (!anchor) {
                 lockedAxis = null;
                 return pt;
               }
               const { width, height } = useStore.getState().doc;
-              const ruler = perspBuildFn({
-                widthPx: width,
-                heightPx: height,
-                yawDeg: 30,
-                pitchDeg: -10,
-                rollDeg: 0,
-                fovYDeg: 45,
-                orthographic: false,
-              });
-              const res = perspSnapFn(ruler, anchor, pt, lockedAxis);
+              const ruler = buildRuler(width, height)!;
+              const res = pr.snapPointToPerspectiveRuler(ruler, anchor, pt, lockedAxis);
               lockedAxis = res.axis;
               return res.snapped;
             }
           : undefined,
         drawOverlay: (ctx, w, h, zoom) => {
-          if (perspSnapOn) {
+          const ruler = buildRuler(w, h);
+          if (pr && ruler) {
+            const horizon = pr.clipLineToRect(ruler.horizonLine, w, h);
             ctx.save();
-            ctx.lineWidth = 1 / zoom;
-            ctx.strokeStyle = '#a855f7';
-            ctx.setLineDash([4 / zoom, 4 / zoom]);
-            ctx.beginPath();
-            ctx.moveTo(0, h * 0.5);
-            ctx.lineTo(w, h * 0.5);
-            ctx.stroke();
+            if (horizon) {
+              ctx.lineWidth = 1.5 / zoom;
+              ctx.strokeStyle = '#7c3aed';
+              ctx.setLineDash([4 / zoom, 4 / zoom]);
+              const [start, end] = horizon;
+              ctx.beginPath();
+              ctx.moveTo(start.x, start.y);
+              ctx.lineTo(end.x, end.y);
+              ctx.stroke();
+            }
+            // Symmetric 4-quadrant + center anchors keep guides balanced across all 3 axes.
+            const anchors = [
+              { x: w * 0.2, y: h * 0.25 },
+              { x: w * 0.8, y: h * 0.25 },
+              { x: w * 0.5, y: h * 0.5 },
+              { x: w * 0.2, y: h * 0.75 },
+              { x: w * 0.8, y: h * 0.75 },
+            ];
+            const axisColors = { x: '#7c3aed', y: '#0d9488', z: '#2563eb' };
+            ctx.lineWidth = 1.25 / zoom;
+            ctx.setLineDash([]);
+            const r = 4 / zoom;
+            for (const vp of ruler.vanishingPoints) {
+              ctx.strokeStyle = axisColors[vp.axis];
+              ctx.globalAlpha = 0.85;
+              ctx.beginPath();
+              for (const anchor of anchors) {
+                const { dx, dy } = pr.rayDirectionToVP(anchor, vp);
+                const segment = pr.clipLineToRect({ a: -dy, b: dx, c: dy * anchor.x - dx * anchor.y }, w, h);
+                if (!segment) continue;
+                const [start, end] = segment;
+                ctx.moveTo(start.x, start.y);
+                ctx.lineTo(end.x, end.y);
+              }
+              ctx.stroke();
+
+              const { x, y } = vp;
+              if (vp.w === 1 && x >= 0 && x <= w && y >= 0 && y <= h) {
+                ctx.globalAlpha = 1;
+                ctx.beginPath();
+                ctx.moveTo(x + r, y);
+                ctx.arc(x, y, r, 0, Math.PI * 2);
+                ctx.moveTo(x - r, y);
+                ctx.lineTo(x + r, y);
+                ctx.moveTo(x, y - r);
+                ctx.lineTo(x, y + r);
+                ctx.stroke();
+              }
+            }
             ctx.restore();
           }
           const handles = collectHandles();
@@ -686,13 +733,15 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
           return true;
         },
       });
+      if (pr) useStore.setState(({ previewRev }) => ({ previewRev: previewRev + 1 }));
     }).catch(reportImportError);
 
     return () => {
       cancelled = true;
       registerCanvasRulerBridge(null);
+      if (perspSnapOn) useStore.setState(({ previewRev }) => ({ previewRev: previewRev + 1 }));
     };
-  }, [perspSnapOn, smartFillOn, gapClosePx, areaScalingPx, vectorEraserMode, handlesVisible, panelGutter, panelLayerId, balloonLayerId, doc.id]);
+  }, [perspSnapOn, perspCamera, smartFillOn, gapClosePx, areaScalingPx, vectorEraserMode, handlesVisible, panelGutter, panelLayerId, balloonLayerId, doc.id]);
 
   const recordMacroStep = (action: string, params?: Record<string, unknown>) => {
     if (isRecordingAction) {
@@ -1855,7 +1904,11 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
                 onIkTargetsChange={setIkTargets}
                 onCameraChange={setMannequinCamera}
               />
-              <MannequinCameraControls camera={mannequinCamera} onCameraChange={setMannequinCamera}>
+              <MannequinCameraControls
+                camera={mannequinCamera}
+                onCameraChange={setMannequinCamera}
+                onSyncPerspectiveRuler={syncPerspectiveRuler}
+              >
                 <label className="ex-row ex-row-value">
                   <span>カメラ距離</span>
                   <input

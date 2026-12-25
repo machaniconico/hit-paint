@@ -521,9 +521,10 @@ const CAMERA_SLIDERS = [
   ['camFovDeg', '視野角'],
 ] as const;
 
-export function MannequinCameraControls({ camera, onCameraChange, children }: {
+export function MannequinCameraControls({ camera, onCameraChange, onSyncPerspectiveRuler, children }: {
   camera: MannequinCameraPose;
   onCameraChange: SetCamera;
+  onSyncPerspectiveRuler?: () => void;
   children: ReactNode;
 }) {
   return (
@@ -567,6 +568,9 @@ export function MannequinCameraControls({ camera, onCameraChange, children }: {
       <button type="button" className="ex-btn" onClick={() => onCameraChange(DEFAULT_MANNEQUIN_CAMERA)}>
         カメラリセット
       </button>
+      {onSyncPerspectiveRuler && (
+        <button type="button" className="ex-btn" onClick={onSyncPerspectiveRuler}>パース定規へ同期</button>
+      )}
     </fieldset>
   );
 }
