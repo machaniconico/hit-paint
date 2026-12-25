@@ -20,7 +20,14 @@ import {
   vec3Sub,
 } from '../../src/domain/scene3d/mannequin';
 import { computeMannequinWorldBones, projectMannequinGizmos } from '../../src/domain/scene3d/scene3d-software-gbuffer';
+import {
+  buildPerspectiveRuler,
+  clipLineToRect,
+  mannequinCameraToRulerSpec,
+  snapPointToPerspectiveRuler,
+} from '../../src/domain/scene3d/perspective-ruler';
 import { useStore } from '../../src/state/store';
+import * as canvasRuler from '../../src/ui/Canvas';
 import { ExStudioDock } from '../../src/ui/palettes/ExStudioDock';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -144,6 +151,59 @@ describe('mannequin camera projection', () => {
         pose: { ...standing, camYawDeg: 180, camPitchDeg: -60, camFovDeg: 20, ikTargets: { handL: { x: 0, y: 1, z: 0 } } },
       },
     ]);
+  });
+});
+
+describe('mannequin perspective ruler geometry', () => {
+  it('preserves the public ruler yaw convention for the X vanishing point', () => {
+    const ruler = buildPerspectiveRuler({
+      widthPx: 1024, heightPx: 768, yawDeg: 30, pitchDeg: 0, rollDeg: 0, fovYDeg: 45, orthographic: false,
+    });
+    const x = ruler.vanishingPoints.find((vp) => vp.axis === 'x')!;
+    expect(x.w).toBe(1);
+    expect(x.x).toBeCloseTo(-1093.7, 1);
+  });
+
+  it.each([
+    ['斜め', 35, 0, 45, ['x', 'z']],
+    ['フカン', 0, 35, 80, ['y', 'z']],
+    ['フカン (FOV 45°)', 0, 35, 45, ['y', 'z']],
+    ['アオリ', 0, -30, 52, ['y', 'z']],
+    ['斜めのフカン', -37, 23, 63, ['x', 'y', 'z']],
+  ] as const)('matches the %s camera projection within 1 px', (_name, camYawDeg, camPitchDeg, camFovDeg, finiteAxes) => {
+    const cameraPose = { ...standing, camYawDeg, camPitchDeg, camFovDeg };
+    const { camera } = poseMannequin(base, cameraPose);
+    const projection = createMannequinProjection(camera, 1024, 768);
+    const ruler = buildPerspectiveRuler(mannequinCameraToRulerSpec(cameraPose, 1024, 768));
+    const finite = ruler.vanishingPoints.filter((vp) => vp.w === 1);
+    expect(finite.map(({ axis }) => axis)).toEqual(finiteAxes);
+    for (const vp of finite) {
+      // Project both signs of the far axis and use the point in front of the camera.
+      const far = { x: 0, y: 0, z: 0 };
+      far[vp.axis] = 1e7;
+      const positive = projection.project(far);
+      far[vp.axis] = -1e7;
+      const projected = positive.z > 0.1 ? positive : projection.project(far);
+      expect(projected.z).toBeGreaterThan(0.1);
+      expect(Math.hypot(projected.sx - vp.x, projected.sy - vp.y), vp.axis).toBeLessThan(1);
+    }
+  });
+
+  it('clips horizontal, vertical, edge-aligned and diagonal lines to their exact endpoints', () => {
+    expect(clipLineToRect({ a: 0, b: 1, c: -20 }, 100, 60)).toEqual([{ x: 0, y: 20 }, { x: 100, y: 20 }]);
+    expect(clipLineToRect({ a: 1, b: 0, c: -100 }, 100, 60)).toEqual([{ x: 100, y: 0 }, { x: 100, y: 60 }]);
+    expect(clipLineToRect({ a: 1, b: -2, c: 0 }, 100, 50)).toEqual([{ x: 0, y: 0 }, { x: 100, y: 50 }]);
+    expect(clipLineToRect({ a: 1, b: 1, c: -50 }, 100, 60)).toEqual([{ x: 0, y: 50 }, { x: 50, y: 0 }]);
+    expect(clipLineToRect({ a: Number.MAX_VALUE, b: -Number.MAX_VALUE, c: 0 }, 100, 60))
+      .toEqual([{ x: 0, y: 0 }, { x: 60, y: 60 }]);
+  });
+
+  it('rejects lines without a visible segment and non-finite inputs', () => {
+    expect(clipLineToRect({ a: 0, b: 1, c: -61 }, 100, 60)).toBeNull();
+    expect(clipLineToRect({ a: 1, b: 1, c: 0 }, 100, 60)).toBeNull();
+    expect(clipLineToRect({ a: 0, b: 0, c: 0 }, 100, 60)).toBeNull();
+    expect(clipLineToRect({ a: 0, b: 1, c: NaN }, 100, 60)).toBeNull();
+    expect(clipLineToRect({ a: 0, b: 1, c: -20 }, Infinity, 60)).toBeNull();
   });
 });
 
@@ -406,6 +466,127 @@ describe('Ex Studio mannequin IK controls', () => {
 
     click('見上げ');
     expect(button('見上げ').getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('clears the walking preset pressed state after one IK handle nudge', () => {
+    click('歩行');
+    expect(button('歩行').getAttribute('aria-pressed')).toBe('true');
+    const hand = handle('左手IK');
+    const start = position(hand);
+    nudge(hand, 'ArrowRight');
+    expect(position(hand).x).toBeGreaterThan(start.x);
+    expect(button('歩行').getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('enables and updates canvas snapping and guides when the 3D/LT camera is synced', async () => {
+    const register = vi.spyOn(canvasRuler, 'registerCanvasRulerBridge');
+    click('ツール');
+    expect(field('パース定規スナップ').checked).toBe(false);
+    click('3D/LT');
+
+    const width = 140;
+    const height = 180;
+    const anchor = { x: 61, y: 39 };
+    const point = { x: 119, y: 107 };
+    for (const [preset, yaw, pitch, fov] of [['フカン', 0, 35, 80], ['斜め', 35, 0, 57]] as const) {
+      click(preset);
+      change(field('3D視野角'), String(fov));
+      click('パース定規へ同期');
+      await settle();
+
+      expect(container.querySelector('[role="status"]')?.textContent).toBe(
+        `3Dカメラをパース定規へ同期 (${yaw}° / ${pitch}° / FOV ${fov}°)`,
+      );
+      click('ツール');
+      expect(field('パース定規スナップ').checked).toBe(true);
+      click('3D/LT');
+
+      const bridge = register.mock.lastCall?.[0];
+      const expected = buildPerspectiveRuler({
+        widthPx: width, heightPx: height, yawDeg: yaw, pitchDeg: -pitch, fovYDeg: fov, rollDeg: 0, orthographic: false,
+      });
+      expect(bridge?.snapPoint?.(anchor, point)).toEqual(snapPointToPerspectiveRuler(expected, anchor, point, null).snapped);
+
+      const ctx = {
+        save: vi.fn(), restore: vi.fn(), beginPath: vi.fn(), stroke: vi.fn(),
+        moveTo: vi.fn(), lineTo: vi.fn(), setLineDash: vi.fn(), arc: vi.fn(),
+      };
+      bridge?.drawOverlay?.(ctx as unknown as CanvasRenderingContext2D, width, height, 2);
+      const horizonY = height / 2 - height / 2 * Math.tan(pitch * Math.PI / 180) / Math.tan(fov * Math.PI / 360);
+      expect(ctx.moveTo.mock.calls[0][0]).toBe(0);
+      expect(ctx.moveTo.mock.calls[0][1]).toBeCloseTo(horizonY);
+      expect(ctx.lineTo.mock.calls[0][0]).toBe(width);
+      expect(ctx.lineTo.mock.calls[0][1]).toBeCloseTo(horizonY);
+      const visible = expected.vanishingPoints.filter(({ x, y, w }) =>
+        w === 1 && x >= 0 && x <= width && y >= 0 && y <= height);
+      expect(ctx.arc).toHaveBeenCalledTimes(visible.length);
+      expect(ctx.lineTo.mock.calls.length).toBeGreaterThan(1 + 2 * visible.length);
+      for (const { x, y } of visible) {
+        expect(ctx.lineTo).toHaveBeenCalledWith(x + 2, y);
+        expect(ctx.lineTo).toHaveBeenCalledWith(x, y + 2);
+        expect(ctx.arc).toHaveBeenCalledWith(x, y, 2, 0, 2 * Math.PI);
+      }
+    }
+  });
+
+  it('draws clipped guides for all three axes when the overhead horizon is outside the canvas', async () => {
+    const register = vi.spyOn(canvasRuler, 'registerCanvasRulerBridge');
+    click('フカン');
+    change(field('3D視野角'), '45');
+    click('パース定規へ同期');
+    await settle();
+
+    const { width, height } = useStore.getState().doc;
+    const ruler = buildPerspectiveRuler({
+      widthPx: width, heightPx: height, yawDeg: 0, pitchDeg: -35, rollDeg: 0, fovYDeg: 45, orthographic: false,
+    });
+    expect(clipLineToRect(ruler.horizonLine, width, height)).toBeNull();
+    const segments: { color: string; start: [number, number]; end: [number, number] }[] = [];
+    const ctx = {
+      strokeStyle: '',
+      save: vi.fn(), restore: vi.fn(), beginPath: vi.fn(), stroke: vi.fn(),
+      moveTo: vi.fn<(x: number, y: number) => void>(), setLineDash: vi.fn(), arc: vi.fn(),
+      lineTo(x: number, y: number) {
+        segments.push({ color: this.strokeStyle, start: this.moveTo.mock.lastCall!, end: [x, y] });
+      },
+    };
+    register.mock.lastCall?.[0]?.drawOverlay?.(ctx as unknown as CanvasRenderingContext2D, width, height, 2);
+
+    expect(ctx.arc).not.toHaveBeenCalled();
+    expect(ctx.setLineDash.mock.calls).toEqual([[[]]]);
+    const colors = { x: '#7c3aed', y: '#0d9488', z: '#2563eb' };
+    for (const vp of ruler.vanishingPoints) {
+      const guides = segments.filter(({ color }) => color === colors[vp.axis]);
+      expect(new Set(guides.map(({ start, end }) => JSON.stringify([start, end]))).size, vp.axis).toBeGreaterThan(1);
+      for (const { start, end } of guides) {
+        for (const [x, y] of [start, end]) {
+          expect(x).toBeGreaterThanOrEqual(0);
+          expect(x).toBeLessThanOrEqual(width);
+          expect(y).toBeGreaterThanOrEqual(0);
+          expect(y).toBeLessThanOrEqual(height);
+          expect(x === 0 || x === width || y === 0 || y === height).toBe(true);
+        }
+        const dx = end[0] - start[0];
+        const dy = end[1] - start[1];
+        const vx = vp.x - vp.w * start[0];
+        const vy = vp.y - vp.w * start[1];
+        expect(Math.abs(dx * vy - dy * vx) / Math.hypot(dx, dy), vp.axis).toBeLessThan(1e-6);
+      }
+    }
+  });
+
+  it('retains the original snap directions when the ruler is enabled before camera sync', async () => {
+    const register = vi.spyOn(canvasRuler, 'registerCanvasRulerBridge');
+    click('ツール');
+    act(() => field('パース定規スナップ').click());
+    await settle();
+    const legacyRuler = buildPerspectiveRuler({
+      widthPx: 140, heightPx: 180, yawDeg: 30, pitchDeg: -10, fovYDeg: 45, rollDeg: 0, orthographic: false,
+    });
+    const anchor = { x: 61, y: 39 };
+    const point = { x: 119, y: 48 };
+    expect(register.mock.lastCall?.[0]?.snapPoint?.(anchor, point))
+      .toEqual(snapPointToPerspectiveRuler(legacyRuler, anchor, point, null).snapped);
   });
 
   it('applies the five built-in poses and saves, reloads, applies and deletes a custom pose', async () => {

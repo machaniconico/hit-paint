@@ -3,7 +3,7 @@
  * Handles finite vanishing points, infinite parallel directions (w = 0, orthographic / parallel axes),
  * rolled horizon line, < 1e-6 normalized incidence residual, < 0.01 px snap error, and hysteresis lock.
  */
-import type { Vec3 } from './mannequin';
+import type { MannequinCameraPose, Vec3 } from './mannequin';
 
 export interface Camera3DSpec {
   readonly widthPx: number;
@@ -27,6 +27,60 @@ export interface PerspectiveRuler {
   readonly vanishingPoints: readonly [HomogeneousVP, HomogeneousVP, HomogeneousVP];
   /** Horizon line in ax + by + c = 0 form (screen pixels). */
   readonly horizonLine: { a: number; b: number; c: number };
+}
+
+export function mannequinCameraToRulerSpec(
+  camera: Pick<MannequinCameraPose, 'camYawDeg' | 'camPitchDeg' | 'camFovDeg'>,
+  widthPx: number,
+  heightPx: number,
+): Camera3DSpec {
+  return {
+    widthPx,
+    heightPx,
+    yawDeg: camera.camYawDeg,
+    pitchDeg: -camera.camPitchDeg,
+    rollDeg: 0,
+    fovYDeg: camera.camFovDeg,
+    orthographic: false,
+  };
+}
+
+/** Intersect a line with the rectangle edges to obtain a nonzero visible segment. */
+export function clipLineToRect(
+  { a, b, c }: { a: number; b: number; c: number },
+  width: number,
+  height: number,
+): [{ x: number; y: number }, { x: number; y: number }] | null {
+  if (![a, b, c, width, height].every(Number.isFinite) || width < 0 || height < 0 || (a === 0 && b === 0)) {
+    return null;
+  }
+
+  const points: { x: number; y: number }[] = [];
+  const add = (x: number, y: number) => {
+    if (x >= 0 && x <= width && y >= 0 && y <= height && !points.some((p) => p.x === x && p.y === y)) {
+      points.push({ x: x || 0, y: y || 0 });
+    }
+  };
+  const intersect = (normal: number, edge: number, divisor: number) => {
+    const numerator = normal * edge + c;
+    // Divide first when large but finite coefficients overflow the numerator.
+    return Number.isFinite(numerator) ? -numerator / divisor : -(normal / divisor * edge + c / divisor);
+  };
+  if (b !== 0) {
+    add(0, -c / b);
+    add(width, intersect(a, width, b));
+  }
+  if (a !== 0) {
+    add(-c / a, 0);
+    add(intersect(b, height, a), height);
+  }
+  if (points.length < 2) return null;
+  // Roundoff near a corner can yield two candidates for that corner.
+  if (points.length > 2) {
+    const axis = Math.abs(b) >= Math.abs(a) ? 'x' : 'y';
+    points.sort((p, q) => p[axis] - q[axis]);
+  }
+  return [points[0], points[points.length - 1]];
 }
 
 /** Rotate world direction vector into camera space (yaw -> pitch -> roll). */
