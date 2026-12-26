@@ -1,4 +1,5 @@
 import type { AppState, LayerEditDataSnapshot } from './app-state';
+import type { DirtyRect } from './dirty-rect-hint';
 import { createRasterLayer, findLayer, layerIndex } from '../core/document';
 import { HISTORY_CONFLICT, SOURCE_DIMS_DECLINED, HistoryPublication } from '../core/history';
 import type { TextLayerData } from '../text/text-layer';
@@ -24,7 +25,7 @@ function cloneBalloonData(data: Layer['balloonData']): Layer['balloonData'] {
 interface FrameChange {
   layers: Layer[];
   activeLayerId?: LayerId | null;
-  stage?: Pick<StoreStage, 'commit'>;
+  stage?: Pick<StoreStage, 'commit' | 'dirtyRect'>;
 }
 
 interface LayerSnapshot {
@@ -194,15 +195,16 @@ export function createOwnedFrameEdits(
     owner: FrameOwner,
     layerId: LayerId,
     prepare: (layer: Layer) => Layer | undefined,
+    rect?: DirtyRect,
   ): HistoryPublication | typeof HISTORY_CONFLICT | typeof SOURCE_DIMS_DECLINED {
-    return prepareOwnedFrame(get, set, owner, (layers) => {
+    return prepareOwnedFrame(get, set, owner, (layers, _doc, active) => {
       const index = uniqueOwnerIndex(layers, layerId);
       if (index < 0) return HISTORY_CONFLICT;
       const layer = prepare(layers[index]);
       if (!layer) return HISTORY_CONFLICT;
       const next = [...layers];
       next[index] = layer;
-      return { layers: next };
+      return { layers: next, stage: active && rect ? { dirtyRect: { layerId, rect } } : undefined };
     });
   }
 
@@ -241,6 +243,8 @@ export function createOwnedFrameEdits(
     });
     const old = snapshot(before.pixels, before);
     const updated = snapshot(layer.pixels, layer);
+    const rect = hasText || hasShape || hasVector || hasBalloon ? undefined
+      : { x: 0, y: 0, width: state.doc.width, height: state.doc.height };
     const apply = (saved: typeof updated) => replaceOwnedLayer(get, set, owner, layerId, (target) => {
       if (target.pixels?.length !== saved.pixels.length) return undefined;
       const next = { ...target, pixels: saved.pixels.slice() };
@@ -251,11 +255,11 @@ export function createOwnedFrameEdits(
       if (saved.name !== undefined) next.name = saved.name;
       if (hasRole) next.role = saved.role;
       return next;
-    });
+    }, rect);
     const publication = changed ? apply(updated) : prepareHistoryPublication(set, owner.pageHistory, {
       rev: state.rev + 1,
       ...(finishStroke && { isStroking: false }),
-    });
+    }, rect ? { dirtyRect: { layerId, rect } } : undefined);
     if (typeof publication !== 'object') return;
     owner.pageHistory.push({
       label,

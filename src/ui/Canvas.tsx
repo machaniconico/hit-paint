@@ -2,6 +2,7 @@ import { selectionBounds } from '../state/selectors/overlay';
 import { useSelectionSession } from './use-selection-session';
 import { useEffect, useRef, useCallback, useReducer, useState } from 'react';
 import { useStore, getActiveStrokeForPreview } from '../state/store';
+import { getDirtyRectHint, type DirtyRect } from '../state/dirty-rect-hint';
 import { composite } from '../core/compositor';
 import { compositeAuto } from '../core/gpu-compositor';
 import { createCanvasImageData } from '../platform/browser/image-data';
@@ -68,12 +69,16 @@ export function Canvas() {
   const mod = overlayModRef.current;
   const lastDirtyRectRef = useRef<{
     rev: number;
-    rect: { x: number; y: number; width: number; height: number };
+    rect: DirtyRect;
   } | null>(null);
   const gpuReadyRef = useRef(false);
+  const lastPresentation = useRef<{
+    presenter: typeof presenter; docId: string; pageSession: number; gpuCtxRev: number; rev: number;
+  } | null>(null);
   const hoverPtRef = useRef<{ x: number; y: number } | null>(null);
   const antsPhaseRef = useRef(0);
   const doc = useStore((s) => s.doc);
+  const pageSession = useStore(s => s.pageSession);
   const showOverlay = useStore(s => s.showSelectionOverlay);
   const viewport = useStore((s) => s.viewport);
   const rev = useStore((s) => s.rev);
@@ -129,7 +134,10 @@ export function Canvas() {
       if (!alive) return;
       const gpu = mod.createBrowserZeroReadbackPresenter();
       if (gpu) {
-        const unsubscribe = mod.watchPresenterContext(gpu.canvas, bumpGpuCtx);
+        const unsubscribe = mod.watchPresenterContext(gpu.canvas, () => {
+          gpuReadyRef.current = false;
+          bumpGpuCtx();
+        });
         cleanup = () => {
           unsubscribe();
           mod.unmountPresenter(gpu);
@@ -151,7 +159,13 @@ export function Canvas() {
   useEffect(() => {
     const pending = lastDirtyRectRef.current;
     lastDirtyRectRef.current = null;
-    const dirtyRect = pending?.rev === rev ? pending.rect : null;
+    const previous = lastPresentation.current;
+    // A bounded edit only covers one revision of an existing GPU presentation.
+    const canReuse = gpuReadyRef.current && previous?.rev === rev - 1
+      && previous.docId === doc.id && previous.pageSession === pageSession
+      && previous.presenter === presenter && previous.gpuCtxRev === gpuCtxRev;
+    const dirtyRect = canReuse ? (pending?.rev === rev ? pending.rect : getDirtyRectHint(rev, doc)) : null;
+    lastPresentation.current = { presenter, docId: doc.id, pageSession, gpuCtxRev, rev };
     gpuReadyRef.current = presenter?.setDocument(doc, doc.activeLayerId, dirtyRect) ?? false;
     if (gpuReadyRef.current) return;
     if (!offscreenRef.current) offscreenRef.current = document.createElement('canvas');
@@ -162,7 +176,7 @@ export function Canvas() {
     // Only use the readback compositor after settling without a presenter.
     octx.putImageData(presenter === null ? compositeAuto(doc) : createCanvasImageData(composite(doc)), 0, 0);
     // The display effect runs after recomposition.
-  }, [doc.id, doc.width, doc.height, doc.layers, doc.activeLayerId, rev, presenter, gpuCtxRev]);
+  }, [doc.id, doc.width, doc.height, doc.layers, doc.activeLayerId, rev, presenter, gpuCtxRev, pageSession]);
 
   const draw = useCallback(() => {
     const canvas = canvasRef.current;

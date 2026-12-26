@@ -5,6 +5,7 @@ import { pixelDiffCommand } from '../core/history';
 import { watchPixelWrites } from '../core/pixel-write-guard';
 import type { StoreStrokeEngine as StoreStrokeEngineBase, StrokePreview } from '../engine/store-stroke-engine';
 import type { AppState } from './app-state';
+import type { DirtyRect } from './dirty-rect-hint';
 import { pixelsEqual, withLayerPatch } from './layer-snapshots';
 import type { createMaskDab } from './mask-dab';
 import type { createOwnedFrameEdits } from './owned-frame-edits';
@@ -167,6 +168,7 @@ export function createStrokeLifecycle(
       after: Uint8ClampedArray,
       release: typeof parkSnapshot | undefined,
       borrowed: boolean,
+      rect: DirtyRect,
       range?: { start: number; end: number },
     ) {
       const pixelLength = after.length;
@@ -181,7 +183,7 @@ export function createStrokeLifecycle(
         } finally {
           replayPixels = undefined;
         }
-      });
+      }, rect);
       return {
         label,
         ownerFrame: owner.frameId,
@@ -290,6 +292,8 @@ export function createStrokeLifecycle(
           const command = rasterStrokeCommand(
             owner, layerId, engine.isErase() ? '消しゴム' : 'ブラシ',
             source ?? layer.pixels, pixels, source && !coverageExposed ? parkSnapshot : undefined, !source,
+            b ? { x: b.x, y: b.y, width: b.w, height: b.h }
+              : { x: 0, y: 0, width: doc.width, height: doc.height },
             b ? { start: Math.max(0, b.y) * stride, end: Math.min(doc.height, b.y + b.h) * stride } : undefined,
           );
           const publication = prepareHistoryPublication(set, pageHistory, {
