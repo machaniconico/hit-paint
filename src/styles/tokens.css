@@ -18,6 +18,18 @@
   --studio-warn: #e0b04a;
   --studio-active-bg: #263040;
   --studio-control-border: #808a9c;
+  --studio-scrollbar-thumb: #7b869e;
+  --studio-scrollbar-track: #1c1f26;
+  --studio-scrollbar-thumb-wk: rgba(178, 188, 205, 0.55);
+  --studio-scrollbar-thumb-wk-hover: rgba(208, 218, 235, 0.8);
+  --studio-scrollbar-track-wk: rgba(255, 255, 255, 0.04);
+  --studio-btn-bg: #353b4a;
+  --studio-btn-hover: #41495c;
+  --studio-btn-border: #555f75;
+  --studio-btn-text: #f0f4fa;
+  --studio-btn-disabled-bg: #20242d;
+  --studio-btn-disabled-border: #323746;
+  --studio-btn-disabled-text: #8f99ad;
 
   /* Map legacy CSS variables onto Dark Graphite Studio tokens */
   --bg: var(--studio-bg);
@@ -101,7 +113,7 @@
   min-height: 0;
   overflow-y: auto;
   scrollbar-width: thin;
-  scrollbar-color: var(--studio-border) transparent;
+  scrollbar-color: var(--studio-scrollbar-thumb) var(--studio-scrollbar-track);
   scrollbar-gutter: stable;
   padding: 8px 8px 28px;
   display: flex;
@@ -109,6 +121,15 @@
   gap: 8px;
 }
 .ex-dock-body > * { flex-shrink: 0; }
+
+/* Non-auto standard values override scrollbar pseudo-elements in Chromium. */
+@supports selector(::-webkit-scrollbar) {
+  .ex-dock-body { scrollbar-width: auto; scrollbar-color: auto; }
+  .ex-dock-body::-webkit-scrollbar { width: 8px; }
+  .ex-dock-body::-webkit-scrollbar-track { background: var(--studio-scrollbar-track-wk); }
+  .ex-dock-body::-webkit-scrollbar-thumb { background: var(--studio-scrollbar-thumb-wk); border-radius: 3px; }
+  .ex-dock-body::-webkit-scrollbar-thumb:hover { background: var(--studio-scrollbar-thumb-wk-hover); }
+}
 
 .ex-card {
   background: var(--studio-panel);
@@ -154,9 +175,9 @@
 }
 
 .ex-btn {
-  background: var(--studio-panel-2);
-  color: var(--studio-text);
-  border: 1px solid var(--studio-border);
+  background: var(--studio-btn-bg);
+  color: var(--studio-btn-text);
+  border: 1px solid var(--studio-btn-border);
   border-radius: 4px;
   padding: 4px 8px;
   min-height: 24px;
@@ -169,8 +190,10 @@
 .ex-btn:not(:disabled):hover {
   border-color: var(--studio-accent);
 }
+.ex-btn:not(:disabled):hover:where(:not(.primary, [aria-pressed="true"])) {
+  background: var(--studio-btn-hover);
+}
 
-.ex-btn:disabled { opacity: 1; color: var(--studio-muted); background: var(--studio-panel); border-color: var(--studio-border); cursor: default; }
 .ex-btn:focus-visible { outline: 2px solid var(--studio-accent); outline-offset: 1px; }
 
 .ex-btn.primary {
@@ -182,6 +205,14 @@
 .ex-btn[aria-pressed="true"]:where(:not(.primary)) {
   background: var(--studio-active-bg);
   border-color: var(--studio-accent);
+}
+
+.ex-btn:disabled {
+  opacity: 1;
+  background: var(--studio-btn-disabled-bg);
+  border-color: var(--studio-btn-disabled-border);
+  color: var(--studio-btn-disabled-text);
+  cursor: default;
 }
 
 /* 3D 人形の体型プレビューと 2D 体型パッド(細身↔ふくよか × 華奢↔筋肉質) */

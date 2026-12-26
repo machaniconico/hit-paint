@@ -570,17 +570,20 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
         widthPx, heightPx, ...perspCamera, rollDeg: 0, orthographic: false,
       });
 
-      const collectHandles = (): CanvasHandle[] => {
-        if (!handlesVisible) return [];
-        const all: CanvasHandle[] = [];
+      const collectHandles = () => {
+        const handles: CanvasHandle[] = [];
+        if (!handlesVisible) return { handles };
         if (panelsRef.current.length > 1) {
-          all.push(...ch.extractPanelGutterHandles(panelsRef.current, panelGutter));
+          handles.push(...ch.extractPanelGutterHandles(panelsRef.current, panelGutter));
         }
         const { doc } = useStore.getState();
         const layer = doc.layers.find((item) => item.id === doc.activeLayerId);
-        if (layer?.balloonData && !layer.locked) all.push(...ch.extractBalloonHandles(layer.balloonData));
-        return all;
+        const balloon = layer?.locked ? undefined : layer?.balloonData;
+        if (balloon) handles.push(...ch.extractBalloonHandles(balloon));
+        return { handles, balloon };
       };
+      const hitHandle = (x: number, y: number) => ch.hitTestCanvasHandles(collectHandles().handles, x, y, 14);
+      let hoveredBalloonHandle: string | undefined;
 
       registerCanvasRulerBridge({
         snapPoint: pr
@@ -652,19 +655,24 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
             }
             ctx.restore();
           }
-          const handles = collectHandles();
+          const { handles, balloon } = collectHandles();
           if (handles.length > 0 && typeof ctx.arc === 'function') {
             ctx.save();
             const r = 6 / zoom;
             ctx.lineWidth = 1.5 / zoom;
             for (const hd of handles) {
               ctx.beginPath();
-              if (hd.kind === 'balloon-center') {
+              // Keep the text behind a tail tip readable when its marker overlaps the body.
+              const tailOverBody = hd.kind === 'balloon-tail' && balloon
+                && Math.abs(hd.x - balloon.cx) <= balloon.rx + r
+                && Math.abs(hd.y - balloon.cy) <= balloon.ry + r;
+              if (hd.kind === 'balloon-center' || tailOverBody) {
+                const highlighted = (draggingHandleRef.current?.id ?? hoveredBalloonHandle) === hd.id;
                 ctx.save();
-                ctx.lineWidth = 1 / zoom;
-                ctx.strokeStyle = '#fb923c';
-                ctx.setLineDash([2 / zoom, 2 / zoom]);
-                ctx.arc(hd.x, hd.y, 8 / zoom, 0, Math.PI * 2);
+                ctx.lineWidth = (highlighted ? 1.5 : 1) / zoom;
+                ctx.strokeStyle = '#c65a1b';
+                ctx.globalAlpha = highlighted ? 0.95 : 0.46;
+                ctx.arc(hd.x, hd.y, hd.kind === 'balloon-center' ? 8 / zoom : r, 0, Math.PI * 2);
                 ctx.stroke();
                 ctx.restore();
                 continue;
@@ -678,9 +686,17 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
             ctx.restore();
           }
         },
+        hoverHandle: (point) => {
+          if (draggingHandleRef.current) return false;
+          const hit = point && hitHandle(point.x, point.y);
+          const next = hit && (hit.kind === 'balloon-center' || hit.kind === 'balloon-tail') ? hit.id : undefined;
+          if (next === hoveredBalloonHandle) return false;
+          hoveredBalloonHandle = next;
+          return true;
+        },
         onHandle: (phase, x, y) => {
           if (phase === 'down') {
-            const hit = ch.hitTestCanvasHandles(collectHandles(), x, y, 14);
+            const hit = hitHandle(x, y);
             if (!hit) return false;
             draggingHandleRef.current = hit;
             return true;
