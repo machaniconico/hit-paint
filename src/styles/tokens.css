@@ -7,7 +7,7 @@
   --studio-panel-2: #2f3440;
   --studio-border: #3c4252;
   --studio-text: #e8ecf2;
-  --studio-muted: #a3adbf;
+  --studio-muted: #b2bccd;
   --studio-accent: #4c9eff;
   --studio-accent-strong: #2563c9;
   --studio-on-accent: #ffffff;
@@ -101,8 +101,9 @@
   min-height: 0;
   overflow-y: auto;
   scrollbar-width: thin;
+  scrollbar-color: var(--studio-border) transparent;
   scrollbar-gutter: stable;
-  padding: 8px 8px 20px;
+  padding: 8px 8px 28px;
   display: flex;
   flex-direction: column;
   gap: 8px;

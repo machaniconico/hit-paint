@@ -443,7 +443,7 @@ function PhysiquePreview({ physique, pose, groundShadow = true, onIkTargetsChang
 }
 
 /** カード先頭: 性別ベース切替・体型プレビュー・2D 体型パッド。 */
-export function MannequinBodyPicker({ physique, pose, groundShadow = true, onChange, onStatus, onIkTargetsChange, onCameraChange }: {
+export function MannequinBodyPicker({ physique, pose, groundShadow = true, onChange, onStatus, onIkTargetsChange, onCameraChange, children }: {
   physique: MannequinPhysique;
   pose: MannequinPose;
   groundShadow?: boolean;
@@ -451,6 +451,8 @@ export function MannequinBodyPicker({ physique, pose, groundShadow = true, onCha
   onStatus(message: string): void;
   onIkTargetsChange: SetIkTargets;
   onCameraChange: SetCamera;
+  /** 3D ビュー直下に置く操作。 */
+  children?: ReactNode;
 }) {
   return (
     <>
@@ -478,6 +480,7 @@ export function MannequinBodyPicker({ physique, pose, groundShadow = true, onCha
         onIkTargetsChange={onIkTargetsChange}
         onCameraChange={onCameraChange}
       />
+      {children}
       <PhysiquePad physique={physique} onChange={onChange} />
     </>
   );
