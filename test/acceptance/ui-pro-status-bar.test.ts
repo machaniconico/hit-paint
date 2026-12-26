@@ -290,6 +290,7 @@ describe('AC-14 truthful modifier hints', () => {
     await vi.waitFor(async () => {
       await flush();
       expect($('.status-tool')).not.toBeNull();
+      expect($('.paint-canvas')).not.toBeNull();
     }, { timeout: 10_000 });
     expect(hint()).not.toBeNull();
 
