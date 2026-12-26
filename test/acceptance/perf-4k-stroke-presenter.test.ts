@@ -311,6 +311,74 @@ describe('Cached WebGL2 chain', () => {
 });
 
 describe('WebGL2 canvas mount', () => {
+  it('clears a shrinking eraser overlay, tints its active rectangle, and releases scratch canvases', async () => {
+    const context = {
+      putImageData: vi.fn(), drawImage: vi.fn(), clearRect: vi.fn(), fillRect: vi.fn(),
+      save: vi.fn(), restore: vi.fn(), translate: vi.fn(), rotate: vi.fn(), scale: vi.fn(),
+    };
+    const gpu = document.createElement('canvas');
+    const { gl } = mockWebGL();
+    vi.spyOn(gpu, 'getContext').mockReturnValue(gl as unknown as WebGL2RenderingContext);
+    const presenter = createZeroReadbackPresenter(gpu)!;
+    vi.spyOn(overlays, 'createBrowserZeroReadbackPresenter').mockReturnValue(presenter);
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement, kind) {
+      return kind === '2d' ? { ...context, canvas: this } as unknown as CanvasRenderingContext2D : null;
+    });
+    const store = setup(128);
+    store.setTool('eraser');
+    const root = createRoot(document.createElement('div'));
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    let lastOverlay: HTMLCanvasElement | undefined;
+    try {
+      act(() => root.render(createElement(Canvas)));
+      await act(() => vi.dynamicImportSettled());
+      act(() => store.beginStroke(sample));
+      const [pooled, , , oldWidth, oldHeight] = context.drawImage.mock.lastCall!;
+      act(() => {
+        store.endStroke();
+        store.setBrush({ size: 8 });
+      });
+
+      context.clearRect.mockClear();
+      context.fillRect.mockClear();
+      act(() => store.beginStroke(sample));
+      const [reused, , , width, height] = context.drawImage.mock.lastCall!;
+      expect(reused).toBe(pooled);
+      expect(width).toBeLessThan(oldWidth);
+      expect(height).toBeLessThan(oldHeight);
+      const cleared = context.clearRect.mock.calls.findIndex(args =>
+        args[0] === 0 && args[1] === 0 && args[2] === oldWidth && args[3] === oldHeight);
+      expect(cleared).toBeGreaterThanOrEqual(0);
+      const uploads = context.putImageData.mock.invocationCallOrder;
+      expect(context.clearRect.mock.invocationCallOrder[cleared]).toBeLessThan(uploads[uploads.length - 1]);
+      expect(context.fillRect.mock.calls).toEqual([[0, 0, width, height]]);
+
+      act(() => {
+        store.endStroke();
+        store.setBrush({ size: 1024 });
+        store.beginStroke(sample);
+      });
+      const [largeOverlay] = context.drawImage.mock.lastCall!;
+      const [largeImage] = context.putImageData.mock.lastCall!;
+      expect(largeOverlay.width * largeOverlay.height).toBeGreaterThan(256 * 256);
+
+      act(() => {
+        store.endStroke();
+        store.setBrush({ size: 8 });
+        store.beginStroke(sample);
+      });
+      expect([largeOverlay.width, largeOverlay.height]).toEqual([0, 0]);
+      [lastOverlay] = context.drawImage.mock.lastCall!;
+      expect(lastOverlay).not.toBe(largeOverlay);
+      expect(context.putImageData.mock.lastCall![0]).not.toBe(largeImage);
+    } finally {
+      act(() => root.unmount());
+      store.endStroke();
+      vi.unstubAllGlobals();
+    }
+    expect([lastOverlay?.width, lastOverlay?.height]).toEqual([0, 0]);
+  });
+
   it('draws the loading fallback on the CPU and reuses one WebGL2 context across page sessions', async () => {
     const context = {
       putImageData: vi.fn(), drawImage: vi.fn(), clearRect: vi.fn(), fillRect: vi.fn(),

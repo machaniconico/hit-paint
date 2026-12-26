@@ -442,12 +442,14 @@ export function unmountPresenter(presenter: ZeroReadbackViewportPresenter): void
   }
 }
 
-export function tintEraserPreview(mask: CanvasRenderingContext2D, overlay: HTMLCanvasElement): void {
+export function tintEraserPreview(
+  mask: CanvasRenderingContext2D, overlay: HTMLCanvasElement, width?: number, height?: number,
+): void {
   // The 2D fallback erases toward the stage color. Blend that color over the GPU canvas.
   mask.save();
   mask.globalCompositeOperation = 'source-in';
   mask.fillStyle = getComputedStyle(overlay).getPropertyValue('--studio-bg').trim();
-  mask.fillRect(0, 0, mask.canvas.width, mask.canvas.height);
+  mask.fillRect(0, 0, width ?? mask.canvas.width, height ?? mask.canvas.height);
   mask.restore();
 }
 

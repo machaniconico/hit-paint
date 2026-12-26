@@ -1,6 +1,6 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { createRasterLayer } from '../../src/core/document';
-import { History } from '../../src/core/history';
+import { HISTORY_CONFLICT, History } from '../../src/core/history';
 import { createOwnedFrameEdits } from '../../src/state/owned-frame-edits';
 import * as storeModule from '../../src/state/store';
 
@@ -272,6 +272,49 @@ describe('OFE-05 redo collision guards after external layer mutation', () => {
     expect(sole.sameState).toBe(true);
     expect(sole.redo).toBe(true);
     expect(sole.events).toEqual([]);
+  });
+
+  it('replays removal of a blank layer after a visibility change and restores the new visibility', () => {
+    reset();
+    st().addLayer();
+    const removedId = activeLayer().id;
+    st().removeLayer(removedId);
+    st().undo();
+    expect(activeLayer()).toMatchObject({ id: removedId, visible: true });
+
+    st().setLayerProps(removedId, { visible: false });
+    expect(st().canRedo).toBe(true);
+    st().redo();
+    expect(st().doc.layers.some(layer => layer.id === removedId)).toBe(false);
+
+    st().undo();
+    expect(activeLayer()).toMatchObject({ id: removedId, visible: false });
+  });
+
+  it('rejects removal redo after the restored blank layer gains paint', () => {
+    reset();
+    st().addLayer();
+    const removedId = activeLayer().id;
+    const push = vi.spyOn(History.prototype, 'push');
+    try {
+      st().removeLayer(removedId);
+      const redo = vi.spyOn(push.mock.calls[0][0], 'redo');
+      expect(st().doc.layers.some(layer => layer.id === removedId)).toBe(false);
+      st().undo();
+      const restored = activeLayer();
+      expect(restored.id).toBe(removedId);
+      expect(restored.pixels!.every(byte => byte === 0)).toBe(true);
+
+      // Paint directly into the restored buffer so the removal stays in the redo stack.
+      const paint = [255, 40, 20, 255];
+      restored.pixels!.set(paint, restored.pixels!.length - paint.length);
+      expect(observe(() => st().redo())).toMatchObject({ sameState: true, redo: true, events: [] });
+      expect(redo).toHaveReturnedWith(HISTORY_CONFLICT);
+      expect(activeLayer()).toBe(restored);
+      expect(Array.from(restored.pixels!.slice(-paint.length))).toEqual(paint);
+    } finally {
+      push.mockRestore();
+    }
   });
 });
 

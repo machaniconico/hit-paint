@@ -104,6 +104,25 @@ export function Canvas() {
   const selectionTool = tool.startsWith('select-') || tool === 'magic-wand' || tool === 'quick-select';
 
   useEffect(() => {
+    const releaseStrokeOverlay = () => {
+      const scratch = strokeOverlayRef.current;
+      if (!scratch) return;
+      scratch.canvas.width = scratch.canvas.height = 0;
+      strokeOverlayRef.current = null;
+    };
+    // Observe the store transition even when React batches the next stroke into the same render.
+    const unsubscribe = useStore.subscribe((state, previous) => {
+      if (state.isStroking || !previous.isStroking) return;
+      const image = strokeOverlayRef.current?.image;
+      if (image && image.width * image.height > 256 * 256) releaseStrokeOverlay();
+    });
+    return () => {
+      unsubscribe();
+      releaseStrokeOverlay();
+    };
+  }, []);
+
+  useEffect(() => {
     let alive = true;
     let cleanup: (() => void) | undefined;
     void import('./canvas-overlays').then((mod) => {
@@ -208,7 +227,7 @@ export function Canvas() {
         scratch.w = w;
         scratch.h = h;
         preview.putImageData(image, 0, 0, 0, 0, w, h);
-        if (erase && ready) mod?.tintEraserPreview(preview, canvas);
+        if (erase && ready) mod?.tintEraserPreview(preview, canvas, w, h);
         ctx.globalCompositeOperation = erase && !ready ? 'destination-out' : 'source-over';
         ctx.drawImage(tmp, 0, 0, w, h, x0, y0, w, h);
         ctx.globalCompositeOperation = 'source-over';

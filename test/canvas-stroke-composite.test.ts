@@ -104,14 +104,18 @@ it('keeps the layer palette through viewport and brush changes, then refreshes a
   }
 });
 
-it('redraws selections without recompositing paint or scanning swatches', () => {
+it('redraws selections without recompositing paint or scanning swatches', async () => {
   const store = useStore.getState();
   const scan = vi.fn(store.activeLayerSwatches);
+  // Keep the canvas on its rectangular selection fallback while the stage chunk loads.
+  vi.doMock('../src/ui/canvas-overlays', () => { throw new Error('overlay chunk unavailable'); });
   try {
-    act(() => {
+    await act(async () => {
       useStore.setState({ activeLayerSwatches: scan });
       root.render(createElement(App));
     });
+    await act(() => vi.dynamicImportSettled());
+    expect(container.querySelector('.stage canvas')).not.toBeNull();
     scan.mockClear();
     compose.mockClear();
     putImageData.mockClear();
@@ -137,6 +141,7 @@ it('redraws selections without recompositing paint or scanning swatches', () => 
     expect(scan).toHaveBeenCalled();
     expect(useStore.getState().doc.layers.find((layer) => layer.id === store.doc.activeLayerId)?.pixels?.[3]).toBe(255);
   } finally {
+    vi.doUnmock('../src/ui/canvas-overlays');
     act(() => useStore.setState({ activeLayerSwatches: store.activeLayerSwatches }));
   }
 });
