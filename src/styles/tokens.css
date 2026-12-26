@@ -162,6 +162,12 @@
   flex: 1;
 }
 
+.ex-row > select {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* 値を右端に出すスライダー行。ラベルと値は折り返さず、スライダー側が縮む。 */
 .ex-row-value > span { flex: none; white-space: nowrap; }
 .ex-row-value > input { flex: 1; min-width: 0; }

@@ -216,6 +216,19 @@ describe('canvas controls below 5% after mesh fit', () => {
   });
 });
 
+it('fits an 8000×8000 document on a 500×340 stage from 100% using 全体', () => {
+  useStore.setState({ doc: { ...state().doc, width: 8000, height: 8000, layers: [], activeLayerId: null } });
+  act(() => root.render(createElement(Fragment, null,
+    createElement('div', { className: 'stage' }),
+    createElement(StatusBar),
+  )));
+  sizeStage(500, 340);
+
+  expect(state().viewport.zoom).toBe(1);
+  click(button('全体'));
+  expect(state().viewport).toMatchObject({ zoom: (340 - 32) / 8000, panX: 96, panY: 16 });
+});
+
 describe('mesh warp viewport fit', () => {
   function open(hudTop?: number, rect = new DOMRect(0, 0, 1100, 600)) {
     const canvas = host.appendChild(document.createElement('canvas'));
@@ -293,6 +306,66 @@ describe('ExStudioDock polish', () => {
     act(() => root.render(createElement(ExStudioDock)));
   });
 
+  it('draws a hollow gutter handle over an active balloon and emphasizes it on hover and drag', async () => {
+    const balloonLayerId = state().doc.activeLayerId!;
+    click(tab('作品/コマ'));
+    await act(async () => {
+      button('コマ枠を自動生成').click();
+      await vi.dynamicImportSettled();
+    });
+    expect(state().doc.layers.find(({ id }) => id === state().doc.activeLayerId)?.role).toBe('panel-folder');
+    const bridge = registerBridge.mock.lastCall?.[0];
+    if (!bridge) throw new Error('Canvas ruler bridge is missing');
+    const ctx = {
+      arc: vi.fn(), beginPath: vi.fn(), fill: vi.fn(() => ctx.fillStyle),
+      fillStyle: '', strokeStyle: '', globalAlpha: 1, lineWidth: 1,
+      save: vi.fn(), restore: vi.fn(),
+      stroke: vi.fn(() => ({ color: ctx.strokeStyle, opacity: ctx.globalAlpha, width: ctx.lineWidth })),
+    };
+    const zoom = 2;
+    const draw = () => {
+      ctx.arc.mockClear();
+      ctx.fill.mockClear();
+      ctx.stroke.mockClear();
+      bridge.drawOverlay!(ctx as unknown as CanvasRenderingContext2D, 1000, 500, zoom);
+      return ctx.stroke.mock.results[0]?.value;
+    };
+
+    draw();
+    expect(ctx.fill.mock.results[0]?.value).toBe('#38bdf8');
+    const [x, y] = ctx.arc.mock.calls[0]!;
+    const color = { r: 0, g: 0, b: 0, a: 255 };
+    act(() => {
+      state().setLayerProps(balloonLayerId, {
+        role: 'balloon',
+        balloonData: {
+          id: 'gutter-over-text', shape: 'ellipse', cx: x, cy: y - 24, rx: 40, ry: 50,
+          fontFamily: 'sans-serif', text: '縦書きセ', vertical: true, tails: [],
+          fillColor: { ...color, r: 255, g: 255, b: 255 }, strokeColor: color, strokeWidth: 2,
+        },
+      });
+      state().selectLayer(balloonLayerId);
+    });
+
+    const idle = { color: '#38bdf8', opacity: 0.45, width: 1 / zoom };
+    const highlighted = { ...idle, opacity: 0.95, width: 1.5 / zoom };
+    expect(draw()).toEqual(idle);
+    expect(ctx.arc).toHaveBeenNthCalledWith(1, x, y, 6 / zoom, 0, Math.PI * 2);
+    expect(ctx.fill).not.toHaveBeenCalled();
+
+    expect(bridge.hoverHandle!({ x, y })).toBe(true);
+    expect(draw()).toEqual(highlighted);
+    expect(ctx.fill).not.toHaveBeenCalled();
+    expect(bridge.hoverHandle!(null)).toBe(true);
+    expect(draw()).toEqual(idle);
+
+    expect(bridge.onHandle!('down', x, y)).toBe(true);
+    expect(draw()).toEqual(highlighted);
+    expect(ctx.fill).not.toHaveBeenCalled();
+    act(() => { bridge.onHandle!('up', x, y); });
+    expect(draw()).toEqual(idle);
+  });
+
   it('keeps an interior balloon tail hollow and emphasizes it on hover and drag', async () => {
     const tip = { x: 100, y: 125 };
     const color = { r: 0, g: 0, b: 0, a: 255 };
@@ -347,6 +420,30 @@ describe('ExStudioDock polish', () => {
     expect(follows(host.querySelector('.ex-physique-preview')!, line)).toBe(true);
     expect(follows(line, host.querySelector('.ex-physique')!)).toBe(true);
     expect(follows(line, host.querySelector('.ex-mannequin-controls')!)).toBe(true);
+  });
+
+  it('keeps the manga font title in sync with the selected font', () => {
+    click(tab('作品/コマ'));
+    const select = host.querySelector<HTMLSelectElement>('select[aria-label="マンガ書体"]')!;
+    expect(select.title).toBe('Hiragino Kaku Gothic ProN');
+
+    act(() => {
+      select.value = 'Hiragino Mincho ProN';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(select.title).toBe('Hiragino Mincho ProN');
+    expect(select.title).toBe(select.value);
+  });
+
+  it('preserves sub-5% zoom in the 2D camera preview at 1×', () => {
+    const base = { zoom: 0.0385, panX: 96, panY: 16 };
+    act(() => state().setViewport(base));
+    click(tab('アニメ'));
+    click(button('キー追加/更新'));
+    expect(host.querySelector('[aria-label="カメラ補間姿勢"]')?.textContent).toContain('1.00×');
+
+    click(host.querySelector('input[aria-label="カメラプレビュー"]')!);
+    expect(state().viewport).toMatchObject(base);
   });
 
   it('uses the short browser export label with the technical note in title', () => {

@@ -260,7 +260,7 @@ function useCameraPreview(docId: string, active: boolean, pose: CameraPose) {
     const hasStageSize = stageWidth > 0 && stageHeight > 0;
     const cx = hasStageSize ? stageWidth / 2 : base.panX + (centerX * baseCos - centerY * baseSin) * base.zoom;
     const cy = hasStageSize ? stageHeight / 2 : base.panY + (centerX * baseSin + centerY * baseCos) * base.zoom;
-    const zoom = Math.min(32, Math.max(0.05, base.zoom * pose.zoom));
+    const zoom = Math.min(32, Math.max(Math.min(0.05, base.zoom), base.zoom * pose.zoom));
     const rotation = base.rotation - (pose.rotationDeg * Math.PI) / 180;
     const cos = Math.cos(rotation);
     const sin = Math.sin(rotation);

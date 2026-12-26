@@ -583,7 +583,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
         return { handles, balloon };
       };
       const hitHandle = (x: number, y: number) => ch.hitTestCanvasHandles(collectHandles().handles, x, y, 14);
-      let hoveredBalloonHandle: string | undefined;
+      let hoveredHandleId: string | undefined;
 
       registerCanvasRulerBridge({
         snapPoint: pr
@@ -666,12 +666,13 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
               const tailOverBody = hd.kind === 'balloon-tail' && balloon
                 && Math.abs(hd.x - balloon.cx) <= balloon.rx + r
                 && Math.abs(hd.y - balloon.cy) <= balloon.ry + r;
-              if (hd.kind === 'balloon-center' || tailOverBody) {
-                const highlighted = (draggingHandleRef.current?.id ?? hoveredBalloonHandle) === hd.id;
+              const gutterWithBalloon = hd.kind === 'panel-gutter' && Boolean(balloon);
+              if (hd.kind === 'balloon-center' || tailOverBody || gutterWithBalloon) {
+                const highlighted = (draggingHandleRef.current?.id ?? hoveredHandleId) === hd.id;
                 ctx.save();
                 ctx.lineWidth = (highlighted ? 1.5 : 1) / zoom;
-                ctx.strokeStyle = '#c65a1b';
-                ctx.globalAlpha = highlighted ? 0.95 : 0.46;
+                ctx.strokeStyle = gutterWithBalloon ? '#38bdf8' : '#c65a1b';
+                ctx.globalAlpha = highlighted ? 0.95 : gutterWithBalloon ? 0.45 : 0.46;
                 ctx.arc(hd.x, hd.y, hd.kind === 'balloon-center' ? 8 / zoom : r, 0, Math.PI * 2);
                 ctx.stroke();
                 ctx.restore();
@@ -689,9 +690,9 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
         hoverHandle: (point) => {
           if (draggingHandleRef.current) return false;
           const hit = point && hitHandle(point.x, point.y);
-          const next = hit && (hit.kind === 'balloon-center' || hit.kind === 'balloon-tail') ? hit.id : undefined;
-          if (next === hoveredBalloonHandle) return false;
-          hoveredBalloonHandle = next;
+          const next = hit?.id;
+          if (next === hoveredHandleId) return false;
+          hoveredHandleId = next;
           return true;
         },
         onHandle: (phase, x, y) => {
@@ -2207,7 +2208,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
               </div>
               <input type="text" aria-label="フキダシセリフ" value={balloonText} onChange={(e) => setBalloonText(e.target.value)} />
               <div className="ex-row">
-                <select aria-label="マンガ書体" value={mangaFont} onChange={(e) => setMangaFont(e.target.value)}>
+                <select aria-label="マンガ書体" title={mangaFont} value={mangaFont} onChange={(e) => setMangaFont(e.target.value)}>
                   {mangaFonts.map((f) => <option key={f} value={f}>{f}</option>)}
                 </select>
                 <button type="button" className="ex-btn" onClick={() => reportRejection(handleLoadLocalFonts())}>書体取得</button>

@@ -29,7 +29,11 @@ const ROTATE_STEP = Math.PI / 12;
  * ステージ中央のドキュメント座標を動かさずに倍率・回転を変える。
  * 壊れた view(zoom が非正・非有限など)からでも NaN を store へ渡さない。未計測のステージでは何も書かない。
  */
-export function viewAroundCenter(next: { zoom?: number; rotation?: number }, anchor?: { x: number; y: number }): void {
+export function viewAroundCenter(
+  next: { zoom?: number; rotation?: number },
+  anchor?: { x: number; y: number },
+  allowSubMinZoom = false,
+): void {
   const { viewport, setViewport } = useStore.getState();
   const stage = document.querySelector('.stage');
   const sw = stage?.clientWidth ?? 0;
@@ -45,7 +49,8 @@ export function viewAroundCenter(next: { zoom?: number; rotation?: number }, anc
     panY: finiteOr(viewport.panY, 0),
   };
   const requested = next.zoom ?? current.zoom;
-  const zoom = isZoom(requested) ? Math.min(MAX_ZOOM, Math.max(Math.min(MIN_ZOOM, current.zoom), requested)) : 1;
+  const minZoom = allowSubMinZoom ? 0 : Math.min(MIN_ZOOM, current.zoom);
+  const zoom = isZoom(requested) ? Math.min(MAX_ZOOM, Math.max(minZoom, requested)) : 1;
   const rotation = finiteOr(next.rotation, current.rotation);
   const p = anchor ?? screenToDoc(cx, cy, current);
   const cos = Math.cos(rotation);
@@ -70,7 +75,7 @@ function fitToView(): void {
   const boundsW = doc.width * cos + doc.height * sin;
   const boundsH = doc.width * sin + doc.height * cos;
   const fit = Math.min((sw - FIT_MARGIN * 2) / boundsW, (sh - FIT_MARGIN * 2) / boundsH);
-  viewAroundCenter({ zoom: isZoom(fit) ? fit : MIN_ZOOM, rotation }, { x: doc.width / 2, y: doc.height / 2 });
+  viewAroundCenter({ zoom: isZoom(fit) ? fit : MIN_ZOOM, rotation }, { x: doc.width / 2, y: doc.height / 2 }, true);
 }
 
 export function StatusBar() {
