@@ -391,6 +391,7 @@ describe('ExStudioDock polish', () => {
     };
 
     const idleOpacity = draw();
+    expect(idleOpacity).toBe(0.45);
     expect(ctx.arc).toHaveBeenLastCalledWith(tip.x, tip.y, 6, 0, Math.PI * 2);
     expect(ctx.fill).not.toHaveBeenCalled();
 
@@ -444,6 +445,35 @@ describe('ExStudioDock polish', () => {
 
     click(host.querySelector('input[aria-label="カメラプレビュー"]')!);
     expect(state().viewport).toMatchObject(base);
+  });
+
+  it('applies zoom-out keys below an already sub-5% viewport zoom', () => {
+    const base = { zoom: 0.0385, panX: 96, panY: 16 };
+    act(() => state().setViewport(base));
+    click(tab('アニメ'));
+    const zoomInput = host.querySelector<HTMLInputElement>('input[aria-label="ズーム"]')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(zoomInput, '0.25');
+      zoomInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    click(button('キー追加/更新'));
+    expect(host.querySelector('[aria-label="カメラ補間姿勢"]')?.textContent).toContain('0.25×');
+
+    const preview = host.querySelector('input[aria-label="カメラプレビュー"]')!;
+    click(preview);
+    expect(state().viewport.zoom).toBeCloseTo(0.009625, 8);
+    click(preview);
+    expect(state().viewport).toMatchObject(base);
+  });
+
+  it.each([0, -1, NaN, Infinity])('uses a safe camera preview viewport when base zoom is %s', (zoom) => {
+    const base = { zoom, panX: 96, panY: 16 };
+    act(() => state().setViewport(base));
+    click(tab('アニメ'));
+    click(button('キー追加/更新'));
+    click(host.querySelector('input[aria-label="カメラプレビュー"]')!);
+
+    expect(state().viewport).toMatchObject({ ...base, zoom: 0.05 });
   });
 
   it('uses the short browser export label with the technical note in title', () => {

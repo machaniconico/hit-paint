@@ -285,9 +285,16 @@ describe('NF-02 token discipline', () => {
 
   it('NF-02: uses no decorative gradients, blur or glow', () => {
     // select のシェブロンは装飾ではないので、グラデーションでの描画を認める。
+    // Scroll shadows signal overflow when the local cover layers scroll out of view.
+    const scrollShadows = (rule: CssRule, property: string, value: string) =>
+      (rule.selector === '.ex-dock-body' || rule.selector === '.inspector-scroll')
+      && property === 'background-image'
+      && /background-attachment:\s*local, local, scroll, scroll;/.test(rule.body)
+      && splitTop(value, ',').length === 4
+      && splitTop(value, ',').every((layer) => /^linear-gradient\(to (?:top|bottom), var\(--studio-scroll-[\w-]+\)(?: 8px)?, var\(--studio-scroll-[\w-]+\)\)$/.test(layer));
     const gradients = ALL_DECLARATIONS
       .filter(({ rule, value }) => /gradient\(/.test(value) && !/select|chevron/.test(rule.selector))
-      .filter(({ property }) => !property.includes('chevron'))
+      .filter(({ rule, property, value }) => !property.includes('chevron') && !scrollShadows(rule, property, value))
       .map(({ rule, value }) => `${rule.selector}: ${value}`);
     expect(gradients).toEqual([]);
     expect(ALL_DECLARATIONS.filter(({ property, value }) =>
