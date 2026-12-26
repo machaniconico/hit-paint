@@ -146,8 +146,8 @@ function Workspace() {
           onLostPointerCapture={(e) => stageToolHandlers.current?.onLostPointerCapture(e)}
           onPointerUpCapture={(e) => stageToolHandlers.current?.onPointerUpCapture(e)}
         >
-          <LazyPart>
-            <PaintStage key={s.pageSession} state={s} handlers={stageToolHandlers} />
+          <LazyPart key={s.pageSession}>
+            <PaintStage state={s} handlers={stageToolHandlers} />
           </LazyPart>
         </main>
 
