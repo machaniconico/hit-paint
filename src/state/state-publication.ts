@@ -4,6 +4,7 @@ import { findLayer } from '../core/document';
 import type { Command, History } from '../core/history';
 import type { Layer, LayerId, PaintBook, PaintDocument } from '../types';
 import type { AppState } from './app-state';
+import { setDirtyRectHint, type DirtyRect } from './dirty-rect-hint';
 import { withLayerPatch } from './layer-snapshots';
 import { selectionChanged, structureChanged } from './revision-counters';
 import { withBookPage } from './slices/book-slice';
@@ -40,6 +41,7 @@ export interface StoreStage {
   space?: object;
   commit?: () => void;
   mask?: MaskStroke | null;
+  dirtyRect?: { layerId: LayerId; rect: DirtyRect };
 }
 export type SetAppState = (
   update: Parameters<StoreApi<AppState>['setState']>[0],
@@ -206,8 +208,8 @@ export function setActiveDocument(
       sidecars.incrementWorkspaceRevision();
     }
 
+    const current = getPublished();
     if (invalidateStrokeDestination) {
-      const current = getPublished();
       if (space || pageHistory !== sidecars.history || assigned.pageSession !== current.pageSession
         || assigned.project.id !== current.project.id || assigned.doc.id !== current.doc.id
         || !sameDimensions(assigned.doc, current.doc)
@@ -232,6 +234,14 @@ export function setActiveDocument(
     if (stamped) sidecars.clearActiveStrokes();
     sidecars.activeMaskStroke = mask;
     sidecars.maskSource = source;
+    // Bind the hint to the state that will be assigned before listeners run.
+    if (stage?.dirtyRect) {
+      setDirtyRectHint({ rev: assigned.rev, docId: assigned.doc.id, ...stage.dirtyRect });
+    } else if (assigned.rev !== current.rev || assigned.pageSession !== current.pageSession
+      || assigned.doc.id !== current.doc.id || assigned.doc.layers !== current.doc.layers
+      || assigned.doc.activeLayerId !== current.doc.activeLayerId) {
+      setDirtyRectHint(null);
+    }
     return assigned;
   }, true);
 }

@@ -2,10 +2,11 @@ import { act, createElement, StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { activeLayer, createDocument, createRasterLayer } from '../../src/core/document';
-import { pixelDiffCommand } from '../../src/core/history';
+import { HISTORY_CONFLICT, History, pixelDiffCommand } from '../../src/core/history';
 import { TiledCoverageBuffer } from '../../src/engine/tiled-coverage';
 import * as compositor from '../../src/core/gpu-compositor';
 import { createZeroReadbackPresenter } from '../../src/platform/browser/viewport-presenter';
+import { getDirtyRectHint, type DirtyRect } from '../../src/state/dirty-rect-hint';
 import { getActiveStroke, getActiveStrokeForPreview, useStore } from '../../src/state/store';
 import { Canvas } from '../../src/ui/Canvas';
 import * as overlays from '../../src/ui/canvas-overlays';
@@ -307,6 +308,193 @@ describe('Cached WebGL2 chain', () => {
     expect(calls.drawArrays).toHaveBeenCalledTimes(5);
     expect(calls.texSubImage2D).not.toHaveBeenCalled();
     presenter.dispose();
+  });
+});
+
+describe('Canvas pixel history', () => {
+  async function mount(width = 32, height = 16, count = 3) {
+    const context = {
+      putImageData: vi.fn(), drawImage: vi.fn(), clearRect: vi.fn(), fillRect: vi.fn(),
+      save: vi.fn(), restore: vi.fn(), translate: vi.fn(), rotate: vi.fn(), scale: vi.fn(),
+    };
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
+      kind => kind === '2d' ? context as unknown as CanvasRenderingContext2D : null,
+    );
+    const canvas = document.createElement('canvas');
+    const { gl, calls } = mockWebGL();
+    vi.spyOn(canvas, 'getContext').mockReturnValue(gl as unknown as WebGL2RenderingContext);
+    const presenter = createZeroReadbackPresenter(canvas)!;
+    const setDocument = vi.spyOn(presenter, 'setDocument');
+    vi.spyOn(overlays, 'createBrowserZeroReadbackPresenter').mockReturnValue(presenter);
+    const store = setup();
+    store.newDocument(32, 16);
+    const root = createRoot(document.createElement('div'));
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const dispose = () => {
+      act(() => root.unmount());
+      store.newDocument(32, 16);
+      vi.unstubAllGlobals();
+    };
+    try {
+      act(() => root.render(createElement(Canvas)));
+      await act(() => vi.dynamicImportSettled());
+      const layers = Array.from({ length: count }, () => createRasterLayer(width, height));
+      const doc = { ...useStore.getState().doc, width, height, layers, activeLayerId: layers[count - 1].id };
+      act(() => store.loadDocument(doc));
+    } catch (error) {
+      dispose();
+      throw error;
+    }
+    return { store, canvas, calls, setDocument, dispose };
+  }
+
+  it('reuses BelowCache for brush replay and fill apply/undo/redo at 4K with 20 layers', async () => {
+    const width = 3840, height = 2160;
+    const { store, calls, setDocument, dispose } = await mount(width, height, 20);
+    const expectUpload = (action: () => void, rect: DirtyRect) => {
+      vi.clearAllMocks();
+      act(action);
+      expect(setDocument).toHaveBeenCalledOnce();
+      const { doc } = useStore.getState();
+      expect(setDocument).toHaveBeenCalledWith(doc, doc.activeLayerId, rect);
+      expect(calls.texImage2D).not.toHaveBeenCalled();
+      expect(calls.texSubImage2D).toHaveBeenCalledOnce();
+      expect(calls.texSubImage2D.mock.calls[0].slice(2, 6)).toEqual([rect.x, rect.y, rect.width, rect.height]);
+      expect(calls.texSubImage2D.mock.calls[0][8]).toBe(pixels());
+      expect(calls.drawArrays).toHaveBeenCalledOnce();
+    };
+    const offset = (sample.y * width + sample.x) * 4;
+    try {
+      act(() => store.beginStroke(sample));
+      const { engine } = getActiveStrokeForPreview()!;
+      act(() => store.endStroke());
+      const { x, y, w, h } = engine.getBounds()!;
+      expect(w * h).toBeLessThan(width * height);
+      const strokeRect = { x, y, width: w, height: h };
+      expectUpload(() => store.undo(), strokeRect);
+      expect(pixels()[offset + 3]).toBe(0);
+      expectUpload(() => store.redo(), strokeRect);
+      expect(pixels()[offset]).toBe(255);
+
+      act(() => store.setPrimary({ r: 12, g: 34, b: 56, a: 255 }));
+      const fullRect = { x: 0, y: 0, width, height };
+      expectUpload(() => store.floodFillAt(sample.x, sample.y), fullRect);
+      expect(pixels()[offset]).toBe(12);
+      expectUpload(() => store.undo(), fullRect);
+      expect(pixels()[offset]).toBe(255);
+      expectUpload(() => store.redo(), fullRect);
+      expect(pixels()[offset]).toBe(12);
+      expect(Object.keys(useStore.getState())).toHaveLength(171);
+    } finally {
+      dispose();
+    }
+  }, 15_000);
+
+  it('uploads a recorded in-place active edit and rebuilds for inactive edit apply/undo/redo', async () => {
+    const { store, calls, setDocument, dispose } = await mount();
+    const { doc } = useStore.getState();
+    const recordEdit = (layer: typeof doc.layers[number]) => {
+      const before = layer.pixels!.slice();
+      layer.pixels!.set([255, 0, 0, 255]);
+      store.commitEdit('Pixels', layer.id, before);
+    };
+    try {
+      vi.clearAllMocks();
+      act(() => recordEdit(activeLayer(doc)!));
+      expect(setDocument).toHaveBeenLastCalledWith(doc, doc.activeLayerId, { x: 0, y: 0, width: 32, height: 16 });
+      expect(calls.texImage2D).not.toHaveBeenCalled();
+      expect(calls.texSubImage2D).toHaveBeenCalledOnce();
+
+      for (const action of [() => recordEdit(doc.layers[0]), store.undo, store.redo]) {
+        vi.clearAllMocks();
+        act(() => { action(); });
+        const { doc, rev } = useStore.getState();
+        expect(getDirtyRectHint(rev, doc)).toBeNull();
+        expect(setDocument.mock.calls).toEqual([[doc, doc.activeLayerId, null]]);
+        expect(calls.texImage2D).toHaveBeenCalled();
+        expect(calls.texSubImage2D).not.toHaveBeenCalled();
+      }
+    } finally {
+      dispose();
+    }
+  });
+
+  it.each(['stroke', 'fill'])('publishes no dirty rect when %s replay encounters HISTORY_CONFLICT', async edit => {
+    const { store, calls, setDocument, dispose } = await mount();
+    const push = vi.spyOn(History.prototype, 'push');
+    try {
+      act(() => {
+        if (edit === 'fill') store.floodFillAt(8, 8);
+        else {
+          store.beginStroke({ ...sample, x: 8, y: 8 });
+          store.endStroke();
+        }
+      });
+      const undo = vi.spyOn(push.mock.lastCall![0], 'undo');
+      const { doc } = useStore.getState();
+      // A duplicate owner ID makes replaceOwnedLayer reject the replay.
+      act(() => useStore.setState({ doc: { ...doc, layers: [...doc.layers, activeLayer(doc)!] } }));
+      const before = useStore.getState();
+      vi.clearAllMocks();
+      act(() => { store.undo(); });
+      expect(undo).toHaveReturnedWith(HISTORY_CONFLICT);
+      expect(useStore.getState()).toBe(before);
+      expect(getDirtyRectHint(before.rev + 1, before.doc)).toBeNull();
+      expect(setDocument).not.toHaveBeenCalled();
+
+      act(store.bump);
+      expect(setDocument.mock.calls).toEqual([[before.doc, before.doc.activeLayerId, null]]);
+      expect(calls.texImage2D).toHaveBeenCalled();
+      expect(calls.texSubImage2D).not.toHaveBeenCalled();
+    } finally {
+      dispose();
+    }
+  });
+
+  it('does not expose a prepared fill if history never publishes it', async () => {
+    const { store, setDocument, dispose } = await mount();
+    const before = useStore.getState();
+    vi.spyOn(History.prototype, 'push').mockImplementationOnce(() => { throw new Error('Push failed'); });
+    try {
+      setDocument.mockClear();
+      expect(() => store.floodFillAt(8, 8)).toThrow('Push failed');
+      expect(useStore.getState()).toBe(before);
+      expect(getDirtyRectHint(before.rev + 1, before.doc)).toBeNull();
+      expect(setDocument).not.toHaveBeenCalled();
+    } finally {
+      dispose();
+    }
+  });
+
+  it('rebuilds when edits are batched, the GPU context is restored, or the page session changes', async () => {
+    const { store, canvas, calls, setDocument, dispose } = await mount();
+    try {
+      for (const action of [
+        () => {
+          const inactive = useStore.getState().doc.layers[0];
+          const before = inactive.pixels!.slice();
+          inactive.pixels!.set([255, 0, 0, 255]);
+          store.commitEdit('Inactive pixels', inactive.id, before);
+          store.floodFillAt(8, 8);
+        },
+        () => {
+          store.undo();
+          canvas.dispatchEvent(new Event('webglcontextlost', { cancelable: true }));
+          canvas.dispatchEvent(new Event('webglcontextrestored'));
+        },
+        () => store.loadDocument(useStore.getState().doc),
+      ]) {
+        vi.clearAllMocks();
+        act(action);
+        const { doc } = useStore.getState();
+        expect(setDocument.mock.lastCall?.[0]).toBe(doc);
+        for (const [, , rect] of setDocument.mock.calls) expect(rect).toBeNull();
+        expect(calls.texImage2D).toHaveBeenCalled();
+        expect(calls.texSubImage2D).not.toHaveBeenCalled();
+      }
+    } finally {
+      dispose();
+    }
   });
 });
 
