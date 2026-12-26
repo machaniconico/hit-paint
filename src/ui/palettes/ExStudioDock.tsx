@@ -672,7 +672,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
                 ctx.save();
                 ctx.lineWidth = (highlighted ? 1.5 : 1) / zoom;
                 ctx.strokeStyle = gutterWithBalloon ? '#38bdf8' : '#c65a1b';
-                ctx.globalAlpha = highlighted ? 0.95 : gutterWithBalloon ? 0.45 : 0.46;
+                ctx.globalAlpha = highlighted ? 0.95 : 0.45;
                 ctx.arc(hd.x, hd.y, hd.kind === 'balloon-center' ? 8 / zoom : r, 0, Math.PI * 2);
                 ctx.stroke();
                 ctx.restore();

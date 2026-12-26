@@ -23,13 +23,18 @@
   --studio-scrollbar-thumb-wk: rgba(178, 188, 205, 0.55);
   --studio-scrollbar-thumb-wk-hover: rgba(208, 218, 235, 0.8);
   --studio-scrollbar-track-wk: rgba(255, 255, 255, 0.04);
+  --studio-scroll-shadow-top: rgba(0, 0, 0, 0.32);
+  --studio-scroll-shadow-bottom: rgba(0, 0, 0, 0.32);
+  --studio-scroll-shadow-fade: rgba(0, 0, 0, 0);
+  --studio-surface-fade: rgba(32, 35, 42, 0);
+  --studio-panel-fade: rgba(37, 41, 50, 0);
   --studio-btn-bg: #353b4a;
   --studio-btn-hover: #41495c;
   --studio-btn-border: #555f75;
   --studio-btn-text: #f0f4fa;
   --studio-btn-disabled-bg: #20242d;
   --studio-btn-disabled-border: #323746;
-  --studio-btn-disabled-text: #8f99ad;
+  --studio-btn-disabled-text: #9ca7bc;
 
   /* Map legacy CSS variables onto Dark Graphite Studio tokens */
   --bg: var(--studio-bg);
@@ -109,11 +114,11 @@
 }
 
 .ex-dock-body {
+  --studio-scroll-surface: var(--studio-surface);
+  --studio-scroll-fade: var(--studio-surface-fade);
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  scrollbar-width: thin;
-  scrollbar-color: var(--studio-scrollbar-thumb) var(--studio-scrollbar-track);
   scrollbar-gutter: stable;
   padding: 8px 8px 28px;
   display: flex;
@@ -122,13 +127,34 @@
 }
 .ex-dock-body > * { flex-shrink: 0; }
 
+/* The local covers scroll away from the fixed edge shadows as content moves. */
+.ex-dock-body, .inspector-scroll {
+  background-color: var(--studio-scroll-surface);
+  background-image:
+    linear-gradient(to bottom, var(--studio-scroll-surface) 8px, var(--studio-scroll-fade)),
+    linear-gradient(to top, var(--studio-scroll-surface) 8px, var(--studio-scroll-fade)),
+    linear-gradient(to bottom, var(--studio-scroll-shadow-top), var(--studio-scroll-shadow-fade)),
+    linear-gradient(to top, var(--studio-scroll-shadow-bottom), var(--studio-scroll-shadow-fade));
+  background-position: top, bottom, top, bottom;
+  background-size: 100% 20px, 100% 20px, 100% 8px, 100% 8px;
+  background-repeat: no-repeat;
+  background-attachment: local, local, scroll, scroll;
+}
+
+.ex-dock-body, .inspector-scroll, .leftpanel {
+  scrollbar-width: thin;
+  scrollbar-color: var(--studio-scrollbar-thumb) var(--studio-scrollbar-track);
+}
+
 /* Non-auto standard values override scrollbar pseudo-elements in Chromium. */
 @supports selector(::-webkit-scrollbar) {
-  .ex-dock-body { scrollbar-width: auto; scrollbar-color: auto; }
-  .ex-dock-body::-webkit-scrollbar { width: 8px; }
-  .ex-dock-body::-webkit-scrollbar-track { background: var(--studio-scrollbar-track-wk); }
-  .ex-dock-body::-webkit-scrollbar-thumb { background: var(--studio-scrollbar-thumb-wk); border-radius: 3px; }
-  .ex-dock-body::-webkit-scrollbar-thumb:hover { background: var(--studio-scrollbar-thumb-wk-hover); }
+  :is(.ex-dock-body, .inspector-scroll, .leftpanel) { scrollbar-width: auto; scrollbar-color: auto; }
+  :is(.ex-dock-body, .inspector-scroll, .leftpanel)::-webkit-scrollbar { width: 8px; height: 8px; }
+  :is(.ex-dock-body, .inspector-scroll, .leftpanel)::-webkit-scrollbar-track { background: var(--studio-scrollbar-track-wk); }
+  :is(.ex-dock-body, .inspector-scroll, .leftpanel)::-webkit-scrollbar-thumb {
+    background: var(--studio-scrollbar-thumb-wk); border-radius: 4px;
+  }
+  :is(.ex-dock-body, .inspector-scroll, .leftpanel)::-webkit-scrollbar-thumb:hover { background: var(--studio-scrollbar-thumb-wk-hover); }
 }
 
 .ex-card {
