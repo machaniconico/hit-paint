@@ -440,7 +440,7 @@ export function VectorCorrectionOverlay({
     return () => window.removeEventListener('keydown', keydown, true);
   }, [mode, selected, data, select, onCommit, stage]);
 
-  // .stage はページ切替で作り直される。
+  // ページ切替でも .stage 要素は維持される。pageSession が変わるたびに参照を同期する。
   useLayoutEffect(() => setStage(document.querySelector<HTMLElement>('.stage')), [pageSession]);
 
   useEffect(() => {
