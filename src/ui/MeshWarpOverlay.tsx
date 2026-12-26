@@ -17,7 +17,7 @@ const FIT_MARGIN = 28;
 const FIT_BOTTOM = 80;
 const MIN_ZOOM = 0.05;
 const MAX_ZOOM = 32;
-const clampZoom = (zoom: number, min = MIN_ZOOM, max = MAX_ZOOM) => Math.max(min, Math.min(max, zoom));
+const clampZoom = (zoom: number, min: number, max: number) => Math.max(min, Math.min(max, zoom));
 const CORNERS = ['左上', '右上', '左下', '右下'];
 const NUDGES: Record<string, Point | undefined> = {
   ArrowLeft: { x: -1, y: 0 },
@@ -105,6 +105,9 @@ export default function MeshWarpOverlay({ mode, close }: Props) {
       if (hud.current && width > 0) hud.current.style.left = (left + width / 2) + 'px';
     }
     position();
+    // 開いた時点で文書やハンドルが隠れているなら一度だけ全体表示する。
+    const rect = canvas?.getBoundingClientRect();
+    if (rect) fitViewport(rect, true);
     const observer = canvas && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(position) : null;
     if (observer && canvas) observer.observe(canvas);
     window.addEventListener('resize', position);
@@ -275,12 +278,14 @@ export default function MeshWarpOverlay({ mode, close }: Props) {
     setGrid(createMeshGrid(width, height, divisions, divisions));
   }
 
-  function fitViewport() {
-    const rect = stage.current!.getBoundingClientRect();
-    const hudHeight = hud.current ? Math.ceil(hud.current.getBoundingClientRect().height) : 0;
+  function fitViewport(rect: DOMRect = stage.current!.getBoundingClientRect(), onlyIfClipped = false) {
+    const hudRect = hud.current?.getBoundingClientRect();
+    const visibleBottom = hudRect?.height && hudRect.top >= rect.top
+      ? Math.min(rect.height, hudRect.top - rect.top) : rect.height;
+    const hudHeight = Math.ceil(hudRect?.height ?? 0);
     const bottomMargin = Math.max(FIT_BOTTOM, hudHeight > 0 ? hudHeight + 24 : 0);
     const availableWidth = rect.width - 2 * FIT_MARGIN;
-    const availableHeight = rect.height - FIT_MARGIN - bottomMargin;
+    const availableHeight = Math.min(rect.height - bottomMargin, visibleBottom) - FIT_MARGIN;
     if (availableWidth <= 0 || availableHeight <= 0) return;
     const { viewport, setViewport } = useStore.getState();
     const cos = Math.cos(viewport.rotation), sin = Math.sin(viewport.rotation);
@@ -289,7 +294,12 @@ export default function MeshWarpOverlay({ mode, close }: Props) {
     const xs = rotated.map(p => p.x), ys = rotated.map(p => p.y);
     const left = Math.min(...xs), right = Math.max(...xs);
     const top = Math.min(...ys), bottom = Math.max(...ys);
-    const zoom = clampZoom(Math.min(availableWidth / (right - left), availableHeight / (bottom - top)));
+    if (onlyIfClipped) {
+      const { zoom, panX, panY } = viewport;
+      if (panX + left * zoom >= -0.5 && panX + right * zoom <= rect.width + 0.5
+        && panY + top * zoom >= -0.5 && panY + bottom * zoom <= visibleBottom + 0.5) return;
+    }
+    const zoom = Math.min(MAX_ZOOM, availableWidth / (right - left), availableHeight / (bottom - top));
     setViewport({
       zoom,
       panX: (rect.width - (left + right) * zoom) / 2,
@@ -375,7 +385,7 @@ export default function MeshWarpOverlay({ mode, close }: Props) {
         {[2, 3, 4].map(n => <option key={n} value={n}>{n}×{n}</option>)}
       </select></label>}
       <button className="mini" type="button" onClick={() => reset(grid.cols)}>リセット</button>
-      <button className="mini" type="button" onClick={fitViewport}>全体表示</button>
+      <button className="mini" type="button" onClick={() => fitViewport()}>全体表示</button>
       <span className="mesh-warp-commit">
         <button className="mini" type="button" onClick={close} aria-keyshortcuts="Escape">キャンセル</button>
         <button className="mini mesh-warp-apply" type="submit" onClick={apply} aria-keyshortcuts="Enter">適用</button>

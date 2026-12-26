@@ -10,6 +10,7 @@ import { useMediaQuery } from './use-ui-state';
 import { FloatingPaletteProvider } from './floating-palettes';
 import { closeMenu, isEscapeHandled, isModalOpen, markEscapeHandled, topmostOpenMenu } from './menu-popover';
 import type { PanelId } from './panel-widths';
+import { useStore } from '../state/store';
 
 const ExStudioDock = lazy(() =>
   import('./palettes/ExStudioDock').then((m) => ({ default: m.ExStudioDock })),
@@ -82,6 +83,42 @@ export function ExStudioToggle() {
       {open ? 'EX 閉じる' : 'EX Studio'}
     </button>
   );
+}
+
+const DOCK_FIT_MARGIN = 24;
+
+/** 文書が .stage に収まらないときだけ中央へ縮小する。拡大して作業中(105% 超)は触らない。 */
+function fitStageIfClipped(): void {
+  const stage = document.querySelector('.stage');
+  const sw = stage?.clientWidth ?? 0;
+  const sh = stage?.clientHeight ?? 0;
+  const { doc, viewport: { zoom, rotation, panX, panY }, setViewport } = useStore.getState();
+  if (!(sw > DOCK_FIT_MARGIN * 2 && sh > DOCK_FIT_MARGIN * 2) || zoom > 1.05) return;
+  const cos = Math.cos(rotation), sin = Math.sin(rotation);
+  const { width, height } = doc;
+  const clipped = [[0, 0], [width, 0], [0, height], [width, height]].some(([x, y]) => {
+    const sx = panX + (x * cos - y * sin) * zoom;
+    const sy = panY + (x * sin + y * cos) * zoom;
+    return sx < -0.5 || sx > sw + 0.5 || sy < -0.5 || sy > sh + 0.5;
+  });
+  if (!clipped) return;
+  const w = Math.abs(width * cos) + Math.abs(height * sin);
+  const h = Math.abs(width * sin) + Math.abs(height * cos);
+  const next = Math.min(zoom, (sw - DOCK_FIT_MARGIN * 2) / w, (sh - DOCK_FIT_MARGIN * 2) / h);
+  setViewport({
+    zoom: next,
+    panX: (sw - (width * cos - height * sin) * next) / 2,
+    panY: (sh - (width * sin + height * cos) * next) / 2,
+  });
+}
+
+/** ドックと同じ Suspense 内に置き、遅延読込後のレイアウトで判定する。閉じたときは cleanup で再判定。 */
+function DockStageFit() {
+  useEffect(() => {
+    requestAnimationFrame(fitStageIfClipped);
+    return () => { requestAnimationFrame(fitStageIfClipped); };
+  }, []);
+  return null;
 }
 
 export interface StudioShellProps {
@@ -183,6 +220,7 @@ export function StudioShell({ children, showExDockByDefault = false }: StudioShe
       {exDockOpen ? (
         <LazyPart>
           <ExStudioDock onClose={closeDock} />
+          <DockStageFit />
         </LazyPart>
       ) : null}
       <StudioToasts />

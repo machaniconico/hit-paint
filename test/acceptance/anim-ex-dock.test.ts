@@ -121,7 +121,7 @@ describe('camera frame resampling', () => {
   });
 });
 
-const BROWSER_EXPORT = 'ブラウザ動画書出 (WebCodecs/録画)';
+const BROWSER_EXPORT = 'ブラウザ動画書出';
 const BUNDLE_EXPORT = '音声同期WAV+動画書出';
 const SEQUENCE_EXPORT = '連番ZIP64書出';
 const CAMERA_PREVIEW = 'カメラプレビュー';

@@ -45,7 +45,7 @@ export function viewAroundCenter(next: { zoom?: number; rotation?: number }, anc
     panY: finiteOr(viewport.panY, 0),
   };
   const requested = next.zoom ?? current.zoom;
-  const zoom = isZoom(requested) ? Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, requested)) : 1;
+  const zoom = isZoom(requested) ? Math.min(MAX_ZOOM, Math.max(Math.min(MIN_ZOOM, current.zoom), requested)) : 1;
   const rotation = finiteOr(next.rotation, current.rotation);
   const p = anchor ?? screenToDoc(cx, cy, current);
   const cos = Math.cos(rotation);
@@ -114,7 +114,7 @@ export function StatusBar() {
   const rad = Math.atan2(Math.sin(finiteRotation), Math.cos(finiteRotation));
   const rawDegrees = ((Math.round((rad * 180) / Math.PI) % 360) + 360) % 360;
   const degrees = Number.isFinite(rawDegrees) ? rawDegrees : 0;
-  const safeZoom = isZoom(zoom) ? Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom)) : 1;
+  const safeZoom = isZoom(zoom) ? Math.min(MAX_ZOOM, zoom) : 1;
   const percent = Math.round(safeZoom * 100);
   const atMin = isZoom(zoom) && zoom <= MIN_ZOOM;
   const atMax = isZoom(zoom) && zoom >= MAX_ZOOM;

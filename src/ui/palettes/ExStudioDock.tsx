@@ -1049,7 +1049,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
     state.commitEdit('フキダシ作成', layer.id, layer.pixels, undefined, {
       balloonData: layer.balloonData, name: layer.name, role: layer.role,
     });
-    setStatusMsg(`フキダシを作成 (${balloonShape}/${balloonTail})`);
+    setStatusMsg('フキダシを作成しました');
   };
 
   const handleEditBalloon = async (action: 'add' | 'remove' | 'update') => {
@@ -1702,7 +1702,10 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
             role="tab"
             className="ex-dock-tab"
             aria-selected={activeTab === p.id}
-            onClick={() => setActiveTab(p.id)}
+            onClick={() => {
+              if (p.id !== activeTab) setStatusMsg('');
+              setActiveTab(p.id);
+            }}
           >
             {p.label}
           </button>
@@ -1975,7 +1978,12 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
                 onStatus={setStatusMsg}
                 onIkTargetsChange={setIkTargets}
                 onCameraChange={setMannequinCamera}
-              />
+              >
+              <div className="ex-row">
+                <button type="button" className="ex-btn primary" onClick={() => reportRejection(handleRun3dLt('line'))}>LT線画出力</button>
+                <button type="button" className="ex-btn" onClick={() => reportRejection(handleRun3dLt('tone'))}>LTトーン出力</button>
+              </div>
+              </MannequinBodyPicker>
               <MannequinCameraControls
                 camera={mannequinCamera}
                 onCameraChange={setMannequinCamera}
@@ -2027,10 +2035,6 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
                 <span>接地影</span>
                 <input type="checkbox" aria-label="3D接地影" checked={groundShadowOn} onChange={(e) => setGroundShadowOn(e.target.checked)} />
               </label>
-              <div className="ex-row">
-                <button type="button" className="ex-btn primary" onClick={() => reportRejection(handleRun3dLt('line'))}>LT線画出力</button>
-                <button type="button" className="ex-btn" onClick={() => reportRejection(handleRun3dLt('tone'))}>LTトーン出力</button>
-              </div>
             </div>
 
             <div className="ex-card">
@@ -2115,7 +2119,8 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
               <button type="button" className="ex-btn" disabled={animExportBusy}
                 onClick={() => void handleExportSyncedMovieBundle()}>音声同期WAV+動画書出</button>
               <button type="button" className="ex-btn" disabled={animExportBusy}
-                onClick={() => void handleExportBrowserVideo()}>ブラウザ動画書出 (WebCodecs/録画)</button>
+                title="WebCodecs / 録画でブラウザから動画書出"
+                onClick={() => void handleExportBrowserVideo()}>ブラウザ動画書出</button>
             </div>
           </>
         )}
@@ -2304,7 +2309,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
           </div>
         )}
 
-        <div className="ex-status" role="status">{statusMsg}</div>
+        {statusMsg && <div className="ex-status" role="status">{statusMsg}</div>}
       </div>
     </aside>
   );

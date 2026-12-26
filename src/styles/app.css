@@ -232,7 +232,7 @@ body {
 }
 .harmony-grid { grid-template-columns: repeat(auto-fit, minmax(44px, 1fr)); margin-top: 8px; }
 .mini { min-width: 24px; min-height: 24px; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 4px; cursor: pointer; font-size: 12px; padding: 0 6px; }
-.mini:disabled { opacity: 0.45; cursor: default; }
+.mini:disabled { opacity: 0.62; cursor: default; }
 .filter-grid, .selection-grid, .adjustment-grid, .transform-grid, .align-grid, .effect-kind-grid, .liquify-mode-grid, .layer-effect-grid, .pen-actions {
   display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
 }

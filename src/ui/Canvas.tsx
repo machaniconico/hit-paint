@@ -516,7 +516,7 @@ export function Canvas() {
 
   const onWheel = (e: React.WheelEvent) => {
     const factor = e.deltaY < 0 ? 1.1 : 1 / 1.1;
-    const z = Math.min(32, Math.max(0.05, viewport.zoom * factor));
+    const z = Math.min(32, Math.max(Math.min(0.05, viewport.zoom), viewport.zoom * factor));
     setViewport({ zoom: z });
   };
 
