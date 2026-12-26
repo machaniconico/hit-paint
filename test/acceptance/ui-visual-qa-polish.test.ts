@@ -1,9 +1,9 @@
 import { act, createElement, Fragment } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 
 import * as compositor from '../../src/core/gpu-compositor';
-import { Canvas } from '../../src/ui/Canvas';
+import * as canvasUi from '../../src/ui/Canvas';
 import { StatusBar } from '../../src/ui/StatusBar';
 import { useStore } from '../../src/state/store';
 import MeshWarpOverlay from '../../src/ui/MeshWarpOverlay';
@@ -42,23 +42,108 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe('EX dock auto fit', () => {
   const toggle = () => host.querySelector<HTMLButtonElement>('.ex-toggle')!;
-  async function openDock(width: number, height: number) {
+  function mountShell(width: number, height: number) {
     act(() => root.render(createElement(StudioShell, null,
       createElement('div', { className: 'stage' }),
       createElement(ExStudioToggle),
     )));
     sizeStage(width, height);
+  }
+
+  async function openDock(width: number, height: number) {
+    // Apply the measured stage size once the lazy dock has appeared.
+    mountShell(0, 0);
+    await frames();
     click(toggle());
     await vi.waitFor(async () => {
       await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
       expect(host.querySelector('.ex-dock')).not.toBeNull();
     });
+    sizeStage(width, height);
     await frames();
   }
+
+  it('fits a clipped 1280×720 document on initial mount with the EX dock closed', async () => {
+    state().newDocument(1280, 720, 'startup-fit');
+    mountShell(688, 500);
+    await frames();
+
+    expect(toggle().getAttribute('aria-pressed')).toBe('false');
+    expect(host.querySelector('.ex-dock')).toBeNull();
+    expect(state().viewport).toMatchObject({ zoom: 0.5, panX: 24, panY: 70 });
+  });
+
+  it('fits again when the lazy splitter narrows a stage that initially fits', async () => {
+    state().newDocument(1280, 720, 'splitter-fit');
+    mountShell(1344, 1000);
+    await frames();
+    expect(state().viewport.zoom).toBe(1);
+
+    sizeStage(928, 1000);
+    await frames();
+    const { panX, zoom } = state().viewport;
+    expect(panX + 1280 * zoom).toBeLessThanOrEqual(928);
+  });
+
+  it('preserves a manual zoom and pan when the stage later narrows', async () => {
+    vi.stubGlobal('ResizeObserver', undefined);
+    const cancelFrame = vi.spyOn(window, 'cancelAnimationFrame');
+    state().newDocument(1280, 720, 'manual-viewport');
+    mountShell(1344, 1000);
+    await frames();
+    const manual = { zoom: 0.9, panX: 80, panY: 50 };
+    act(() => state().setViewport(manual));
+    expect(cancelFrame).toHaveBeenCalledTimes(1);
+
+    sizeStage(928, 1000);
+    await frames();
+    expect(state().viewport).toMatchObject(manual);
+  });
+
+  it.each(['manual viewport change', 'unmount'])('disconnects the stage observer and store subscription on %s', (stopOn) => {
+    let resize: () => void;
+    const observe = vi.fn();
+    const disconnect = vi.fn();
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: () => void) { resize = callback; }
+      observe = observe;
+      disconnect = disconnect;
+    });
+    const subscribe = useStore.subscribe;
+    const unsubscribe = vi.fn();
+    vi.spyOn(useStore, 'subscribe').mockImplementation((listener) => {
+      const remove = subscribe(listener);
+      return () => { remove(); unsubscribe(); };
+    });
+
+    state().newDocument(1280, 720, 'observed-fit');
+    mountShell(1200, 1000);
+    expect(observe).toHaveBeenCalledWith(host.querySelector('.stage'));
+    act(() => resize());
+    expect(disconnect).not.toHaveBeenCalled();
+    sizeStage(928, 1000);
+    act(() => resize());
+    const { panX, zoom } = state().viewport;
+    expect(panX + 1280 * zoom).toBeLessThanOrEqual(928);
+
+    if (stopOn === 'manual viewport change') {
+      act(() => state().setViewport({ zoom: 0.9, panX: 80 }));
+      expect(disconnect).toHaveBeenCalledTimes(1);
+      expect(unsubscribe).toHaveBeenCalledTimes(1);
+      sizeStage(700, 1000);
+      act(() => resize());
+      expect(state().viewport).toMatchObject({ zoom: 0.9, panX: 80 });
+    } else {
+      act(() => root.render(null));
+      expect(disconnect).toHaveBeenCalledTimes(1);
+      expect(unsubscribe).toHaveBeenCalledTimes(1);
+    }
+  });
 
   it('centers a clipped document with a 24px margin', async () => {
     await openDock(548, 600);
@@ -110,7 +195,7 @@ describe('canvas controls below 5% after mesh fit', () => {
     useStore.setState({ doc: { ...state().doc, width: 8000, height: 8000, layers: [], activeLayerId: null } });
     state().setViewport({ zoom, panX: 134, panY: 28 });
     act(() => root.render(createElement(Fragment, null,
-      createElement('div', { className: 'stage' }, createElement(Canvas)),
+      createElement('div', { className: 'stage' }, createElement(canvasUi.Canvas)),
       createElement(StatusBar),
     )));
     sizeStage(500, 340);
@@ -202,7 +287,46 @@ describe('ExStudioDock polish', () => {
     Array.from(host.querySelectorAll('[role="tab"]')).find((el) => el.textContent === label)!;
   const footer = () => host.querySelector('.ex-dock-body > [role="status"]');
 
-  beforeEach(() => act(() => root.render(createElement(ExStudioDock))));
+  let registerBridge: MockInstance<typeof canvasUi.registerCanvasRulerBridge>;
+  beforeEach(() => {
+    registerBridge = vi.spyOn(canvasUi, 'registerCanvasRulerBridge');
+    act(() => root.render(createElement(ExStudioDock)));
+  });
+
+  it('keeps an interior balloon tail hollow and emphasizes it on hover and drag', async () => {
+    const tip = { x: 100, y: 125 };
+    const color = { r: 0, g: 0, b: 0, a: 255 };
+    act(() => state().setLayerProps(state().doc.activeLayerId!, {
+      balloonData: {
+        id: 'interior-tail', shape: 'ellipse', cx: 100, cy: 100, rx: 40, ry: 50,
+        fontFamily: 'sans-serif', text: '縦書きセ', vertical: true,
+        fillColor: { ...color, r: 255, g: 255, b: 255 }, strokeColor: color, strokeWidth: 2,
+        tails: [{ style: 'straight', baseAngleRad: Math.PI / 2, baseWidthPx: 12, tipX: tip.x, tipY: tip.y }],
+      },
+    }));
+    await act(async () => vi.dynamicImportSettled());
+    const bridge = registerBridge.mock.lastCall?.[0]!;
+    const ctx = {
+      arc: vi.fn(), beginPath: vi.fn(), fill: vi.fn(),
+      globalAlpha: 1, save: vi.fn(), restore: vi.fn(),
+      stroke: vi.fn(() => ctx.globalAlpha),
+    };
+    const draw = () => {
+      bridge.drawOverlay!(ctx as unknown as CanvasRenderingContext2D, 1000, 500, 1);
+      const { results } = ctx.stroke.mock;
+      return results[results.length - 1]?.value ?? 0;
+    };
+
+    const idleOpacity = draw();
+    expect(ctx.arc).toHaveBeenLastCalledWith(tip.x, tip.y, 6, 0, Math.PI * 2);
+    expect(ctx.fill).not.toHaveBeenCalled();
+
+    expect(bridge.hoverHandle!(tip)).toBe(true);
+    expect(draw()).toBeGreaterThan(idleOpacity);
+    expect(bridge.hoverHandle!(null)).toBe(true);
+    expect(bridge.onHandle!('down', tip.x, tip.y)).toBe(true);
+    expect(draw()).toBeGreaterThan(idleOpacity);
+  });
 
   it('clears the previous tab message and hides the empty footer', () => {
     click(tab('3D/LT'));

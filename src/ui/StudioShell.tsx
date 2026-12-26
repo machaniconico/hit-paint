@@ -2,7 +2,7 @@
  * Phase 6: StudioShell (<= 120 lines) integrating ShortcutService (250ms temp switch + IME guard)
  * and the lazy-loaded 12-Palette ExStudioDock.
  */
-import { createContext, lazy, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
+import { createContext, lazy, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { LazyPart } from './LazyPart';
 import { StudioToasts } from './StudioToasts';
 import { notifyStudio } from './studio-notify';
@@ -88,10 +88,7 @@ export function ExStudioToggle() {
 const DOCK_FIT_MARGIN = 24;
 
 /** 文書が .stage に収まらないときだけ中央へ縮小する。拡大して作業中(105% 超)は触らない。 */
-function fitStageIfClipped(): void {
-  const stage = document.querySelector('.stage');
-  const sw = stage?.clientWidth ?? 0;
-  const sh = stage?.clientHeight ?? 0;
+function fitStageIfClipped(sw: number, sh: number): void {
   const { doc, viewport: { zoom, rotation, panX, panY }, setViewport } = useStore.getState();
   if (!(sw > DOCK_FIT_MARGIN * 2 && sh > DOCK_FIT_MARGIN * 2) || zoom > 1.05) return;
   const cos = Math.cos(rotation), sin = Math.sin(rotation);
@@ -112,13 +109,42 @@ function fitStageIfClipped(): void {
   });
 }
 
-/** ドックと同じ Suspense 内に置き、遅延読込後のレイアウトで判定する。閉じたときは cleanup で再判定。 */
-function DockStageFit() {
-  useEffect(() => {
-    requestAnimationFrame(fitStageIfClipped);
-    return () => { requestAnimationFrame(fitStageIfClipped); };
-  }, []);
-  return null;
+/** 遅延パネルの幅を反映し、手動でビューポートを操作した時点で自動フィットを終了する。 */
+function watchStageForInitialFit(stage: Element): () => void {
+  let stopped = false;
+  let fitting = false;
+  let frame = 0;
+  let width = 0;
+  let height = 0;
+
+  const check = () => {
+    if (stopped) return;
+    const { clientWidth, clientHeight } = stage;
+    if (clientWidth === width && clientHeight === height) return;
+    width = clientWidth;
+    height = clientHeight;
+    fitting = true;
+    try { fitStageIfClipped(width, height); }
+    finally { fitting = false; }
+  };
+  const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(check);
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    observer?.disconnect();
+    unsubscribe();
+    if (!observer) cancelAnimationFrame(frame);
+  };
+  const unsubscribe = useStore.subscribe((state, previous) => {
+    if (!fitting && state.viewport !== previous.viewport) stop();
+  });
+  const poll = () => {
+    check();
+    if (!stopped) frame = requestAnimationFrame(poll);
+  };
+  if (observer) observer.observe(stage);
+  else frame = requestAnimationFrame(poll);
+  return stop;
 }
 
 export interface StudioShellProps {
@@ -142,6 +168,11 @@ export function StudioShell({ children, showExDockByDefault = false }: StudioShe
   const mainColumn = useRef<HTMLDivElement>(null);
   const wasOpen = useRef(exDockOpen);
   const closeDock = () => setExDockOpen(false);
+
+  useLayoutEffect(() => {
+    const stage = mainColumn.current?.querySelector('.stage');
+    if (stage) return watchStageForInitialFit(stage);
+  }, []);
 
   // 重ね表示中は背面を操作不能にする。閉じたらトグルへフォーカスを戻す。
   const overlayDockOpen = exDockOpen && overlay;
@@ -220,7 +251,6 @@ export function StudioShell({ children, showExDockByDefault = false }: StudioShe
       {exDockOpen ? (
         <LazyPart>
           <ExStudioDock onClose={closeDock} />
-          <DockStageFit />
         </LazyPart>
       ) : null}
       <StudioToasts />

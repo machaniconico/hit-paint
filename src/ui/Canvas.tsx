@@ -24,6 +24,7 @@ export interface CanvasRulerBridge {
   onFillAt?(x: number, y: number): boolean;
   onVectorEraser?(x: number, y: number): boolean;
   onHandle?(phase: 'down' | 'move' | 'up', x: number, y: number): boolean;
+  hoverHandle?(point: { x: number; y: number } | null): boolean;
 }
 
 let activeRulerBridge: CanvasRulerBridge | null = null;
@@ -365,7 +366,7 @@ export function Canvas() {
       return;
     }
     const s = sampleFrom(e, true);
-    if (activeRulerBridge?.onHandle?.('down', s.x, s.y)) return;
+    if (activeRulerBridge?.onHandle?.('down', s.x, s.y)) { forceDraw(); return; }
     if (selectionTool && e.button !== 0) return;
     const options = useStore.getState().selectionOptions;
     const mode = gestureMode(e, options);
@@ -405,6 +406,7 @@ export function Canvas() {
       setViewport({ panX: panState.current.panX + dx, panY: panState.current.panY + dy });
       return;
     }
+    if (!isStroking && !gesture.current && activeRulerBridge?.hoverHandle?.(hoverPt)) forceDraw();
     if (advanced.enabled) {
       if (tool !== 'select-row' && tool !== 'select-col') advanced.send(s => s.move(hoverPt, e.pointerId, e.shiftKey));
       return;
@@ -473,7 +475,11 @@ export function Canvas() {
   };
 
   const onPointerUp = (e: React.PointerEvent) => {
-    if (activeRulerBridge?.onHandle?.('up', 0, 0)) return;
+    if (activeRulerBridge?.onHandle?.('up', 0, 0)) {
+      activeRulerBridge.hoverHandle?.(docPoint(e));
+      forceDraw();
+      return;
+    }
     if (panState.current) { panState.current = null; return; }
     if (advanced.enabled) {
       const point = docPoint(e);
@@ -505,6 +511,11 @@ export function Canvas() {
   };
 
   const onPointerCancel = (e: React.PointerEvent) => {
+    hoverPtRef.current = null;
+    const handled = activeRulerBridge?.onHandle?.('up', 0, 0);
+    const hoverChanged = activeRulerBridge?.hoverHandle?.(null);
+    if (handled || hoverChanged) forceDraw();
+    if (handled) return;
     if (advanced.enabled) advanced.send(s => s.cancel());
     if (quickMask && isStroking) endStroke();
     if (!panState.current && !gesture.current) return;
@@ -523,6 +534,7 @@ export function Canvas() {
   const onPointerLeave = (e: React.PointerEvent) => {
     hoverPtRef.current = null;
     onPointerUp(e);
+    activeRulerBridge?.hoverHandle?.(null);
     forceDraw();
   };
 
