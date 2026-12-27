@@ -27,6 +27,16 @@ interface OutsideCanvas {
 // even when the channel ID stays the same.
 const selectionIdentities = new WeakMap<Selection, symbol>();
 
+// A deep clone preserves selection order but creates new WeakMap keys.
+export function copyDocumentSelectionIdentities(from: PaintDocument, to: PaintDocument): void {
+  const copy = (source: Selection, target: Selection) => {
+    const identity = selectionIdentities.get(source);
+    if (identity) selectionIdentities.set(target, identity);
+  };
+  if (from.selection && to.selection) copy(from.selection, to.selection);
+  from.savedSelections?.forEach((selection, index) => copy(selection, to.savedSelections![index]));
+}
+
 interface ResizeEntry {
   from: CanvasSize;
   to: CanvasSize;

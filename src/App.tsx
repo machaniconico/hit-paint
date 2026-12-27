@@ -14,7 +14,6 @@ import { LazyPart } from './ui/LazyPart';
 import type { StageToolHandlers } from './ui/PaintStage';
 import { useFloatingPalettes } from './ui/floating-palettes';
 import { toHex } from './color/swatches';
-import { undoRedoWithOrder } from './ui/layer-groups';
 
 export { normalizeDeg } from './ui/brush-angle';
 
@@ -23,6 +22,7 @@ const PageBar = lazy(() => import('./ui/PageBar').then((m) => ({ default: m.Page
 const ToolPropertyPanel = lazy(() => import('./ui/palettes/ToolPropertyPanel'));
 const Toolbar = lazy(() => import('./ui/Toolbar').then((m) => ({ default: m.Toolbar })));
 const StatusBar = lazy(() => import('./ui/StatusBar').then((m) => ({ default: m.StatusBar })));
+const HistoryButtons = lazy(() => import('./ui/HistoryButtons'));
 const FileMenus = lazy(() => import('./ui/FileMenus').then((m) => ({ default: m.FileMenus })));
 const InspectorSections = lazy(() =>
   import('./ui/palettes/InspectorSections').then((m) => ({ default: m.InspectorSections })),
@@ -94,12 +94,7 @@ function Workspace() {
           />
         </LazyPart>
         <span className="divider" />
-        <button className="icon-button" aria-label="元に戻す" title="元に戻す" onClick={() => undoRedoWithOrder('undo')} disabled={!s.canUndo}>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14L4 9l5-5M4 9h11a5 5 0 010 10h-4" /></svg>
-        </button>
-        <button className="icon-button" aria-label="やり直し" title="やり直し" onClick={() => undoRedoWithOrder('redo')} disabled={!s.canRedo}>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 14l5-5-5-5M20 9H9a5 5 0 000 10h4" /></svg>
-        </button>
+        <LazyPart fallback={null}><HistoryButtons /></LazyPart>
         <span className="spacer" />
         <span className="docinfo">{s.doc.name}・{s.doc.width}×{s.doc.height}</span>
         <button type="button" className="icon-button handed-toggle" aria-label="左利きレイアウト切替"

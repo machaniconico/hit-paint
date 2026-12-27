@@ -240,6 +240,8 @@ const createAppState = (
   },
 });
 
+let lifecycle!: ReturnType<typeof createPageLifecycle>;
+
 export const useStore = Object.assign(create<AppState>((baseSet, get, api) => {
   const set = setActiveDocument(baseSet, get, {
     committedMaskState,
@@ -271,8 +273,12 @@ export const useStore = Object.assign(create<AppState>((baseSet, get, api) => {
     getCommittedState, set, frameOwner, strokeBlocksEdits, prepareHistoryPublication,
     () => history, getActiveLiquifyStroke,
   );
+  lifecycle = pageLifecycle;
   return createAppState(set, getCommittedState, pageLifecycle, geometryHistory);
 }), {
+  loadBook: lifecycle.loadBook,
+  captureWorkspaceSession: lifecycle.captureWorkspaceSession,
+  restoreWorkspaceSession: lifecycle.restoreWorkspaceSession,
   withRollback,
   /** withRollback の開始時に呼ばれ、例外時(ロールバックの setState の後)に呼ぶ復元関数を返す hook を登録する。 */
   onRollback: (hook: () => () => void) => {
@@ -292,12 +298,15 @@ const copyHistory = (h: PageHistory) => Object.entries(h).map(([k, v]) => [k, Ar
  */
 function withRollback<T>(fn: () => T): T {
   const h = history;
-  const { doc, project, pageSession, timeline, onionSkinEnabled, canUndo, canRedo, historyNotice, lastSelection } = useStore.getState();
+  const { rev, structureRev, selectionRev, previewRev, ...previous } = useStore.getState();
+  const { doc, project, timeline } = previous;
+  const restoreDraft = previous.quickMaskMode ? quickMask.captureDraft() : undefined;
   const pages = [...inactiveTimelines];
   // past/future は push/splice で書き換わるので写す。PageHistory の maskOwners も同様。
   const saved = [h, ...pages.map(([, page]) => page.history)].map((p) => [p, Object.fromEntries(copyHistory(p)) as PageHistory] as const);
   // 画素・マスクは配列ごと書き換わるので中身を写す(同じ配列は 1 回だけ)。
   const px = new Map<Uint8ClampedArray, Uint8ClampedArray>();
+  if (previous.quickMaskBuffer) px.set(previous.quickMaskBuffer, previous.quickMaskBuffer.slice());
   for (const l of [doc, ...project.pages, ...timeline.frames, ...pages.flatMap(([, p]) => p.timeline.frames)].flatMap((d) => d.layers)) {
     for (const a of [l.pixels, l.mask]) if (a && !px.has(a)) px.set(a, a.slice());
   }
@@ -313,6 +322,7 @@ function withRollback<T>(fn: () => T): T {
     const undo = () => {
       // 保存した配列を渡すと購読者の push が保存側に残るので、毎回写して渡す。
       for (const [p, copy] of saved) Object.assign(p, Object.fromEntries(copyHistory(copy)));
+      restoreDraft?.();
       history = h;
       inactiveTimelines.clear();
       for (const [id, page] of pages) inactiveTimelines.set(id, page);
@@ -324,11 +334,11 @@ function withRollback<T>(fn: () => T): T {
     // 別内容を同じ版とみなす。structureRev は set が差分から進める(戻せない)。どちらも再描画の合図になる。
     // 購読者の例外で残りの復元を飛ばさず、元の例外を投げ直す。
     for (const f of [() => useStore.setState({
-      doc, project, pageSession, timeline, onionSkinEnabled, canUndo, canRedo, historyNotice, lastSelection, rev: useStore.getState().rev + 1,
+      ...previous, rev: useStore.getState().rev + 1,
     }), ...restores]) try { f(); } catch { /* 元の例外を優先 */ }
     undo();
     // 購読者が足したレイヤー等も、再通知せずストア状態ごと開始前へ戻す。
-    Object.assign(useStore.getState(), { doc, project, pageSession, timeline, onionSkinEnabled, canUndo, canRedo, historyNotice, lastSelection });
+    Object.assign(useStore.getState(), previous);
     throw error;
   } finally {
     History.journal = outer;

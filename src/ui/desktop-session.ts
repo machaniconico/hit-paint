@@ -4,6 +4,7 @@ import {
   documentSaveSnapshot,
   isDocumentDirty,
   markDocumentSaved as markSaved,
+  restoreDocumentDirty,
   setSavedSnapshot,
 } from './document-dirty';
 import { notifyStudio } from './studio-notify';
@@ -102,8 +103,8 @@ export function markDocumentSaved(rev?: number): void {
   markSaved(rev);
 }
 
-function confirmDiscardDirty(key: string): boolean {
-  if (!isDocumentDirty()) {
+export function confirmDiscardDirty(key: string, dirty = isDocumentDirty()): boolean {
+  if (!dirty) {
     armedDiscard = null;
     return true;
   }
@@ -113,7 +114,8 @@ function confirmDiscardDirty(key: string): boolean {
     return true;
   }
   armedDiscard = { key, expiresAt: now + 8000 };
-  notifyStudio('未保存の変更があります。破棄して開くにはもう一度同じ操作を行ってください', 'warn');
+  const action = key.startsWith('close:') ? '閉じる' : '開く';
+  notifyStudio(`未保存の変更があります。破棄して${action}にはもう一度同じ操作を行ってください`, 'warn');
   return false;
 }
 
@@ -134,8 +136,10 @@ export function setCurrentFile(path: string | null): void {
 
 export const setActiveFile = setCurrentFile;
 
-export function clearCurrentFile(): void {
-  setCurrentFile(null);
+export function clearCurrentFile(dirty = false): void {
+  bindFile(null, useStore.getState());
+  armedDiscard = null;
+  restoreDocumentDirty(dirty);
 }
 
 export function getRecentFiles(): RecentFileEntry[] {
