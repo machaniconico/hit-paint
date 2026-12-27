@@ -49,7 +49,7 @@ const EXPECTED_STATE_KEYS = [
   'pageSession', 'rev', 'previewRev', 'selectionRev', 'structureRev', 'isStroking', 'penPath', 'loadRepairs',
   'loadDocument', 'loadDocumentAsync', 'loadProjectJson', 'loadBookJson', 'loadBookJsonAsync', 'removePage',
   'removeAnimFrame', 'beginStroke', 'extendStroke', 'endStroke', 'paintActiveLayerMaskDab', 'liquifyDab',
-  'floodFillAt', 'effectBrushDab', 'addLayer', 'removeLayer', 'setLayerProps', 'removeLayerMask',
+  'floodFillAt', 'effectBrushDab', 'commitStoryBook', 'addLayer', 'removeLayer', 'setLayerProps', 'removeLayerMask',
 ];
 
 function resetMaskEraser(): void {
