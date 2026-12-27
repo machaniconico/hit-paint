@@ -376,7 +376,7 @@ describe('menu keyboard shortcuts', () => {
     await mount();
     const badges = Array.from(host.querySelectorAll('.menu-kbd'), (kbd) => kbd.textContent);
     expect(badges).not.toContain('Ctrl+N');
-    expect(badges).toEqual(['Ctrl+O', 'Ctrl+Z', 'Ctrl+Y', 'X',
+    expect(badges).toEqual(['Ctrl+O', 'Ctrl+S', 'Ctrl+Z', 'Ctrl+Y', 'X',
       'Ctrl+X', 'Ctrl+C', 'Ctrl+Shift+C', 'Ctrl+V', 'Delete', 'D', 'Ctrl+J', 'Ctrl+Shift+J',
       'Ctrl+A', 'Ctrl+Shift+I', 'Ctrl+D', 'Ctrl+Shift+D', 'Shift+F6', 'Ctrl+Alt+R', 'Ctrl+H', 'Ctrl++', 'Ctrl+-', 'Ctrl+0']);
   });

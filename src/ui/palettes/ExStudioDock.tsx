@@ -15,6 +15,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type SetState
 import { useStore } from '../../state/store';
 import { cloneLayerSnapshots } from '../../state/layer-snapshots';
 import { createRasterLayer, uid } from '../../core/document';
+import { clearCurrentFile } from '../desktop-session';
 import { notifyStudio } from '../studio-notify';
 import { blendLabel } from '../blend-mode-labels';
 import { BLEND_MODES, type BlendMode, type Layer, type PaintDocument, type RGBA, type VectorLayerData } from '../../types';
@@ -133,6 +134,8 @@ function HitbookBrowserControls({ announce }: { announce(message: string): void 
         return hitbook;
       })();
       if (await useStore.getState().loadDocumentAsync(pending.then((hitbook) => hitbook.book))) {
+        // A browser snapshot can share the desktop file's project ID.
+        clearCurrentFile();
         const { damagedPages } = await pending;
         announce(damagedPages.length
           ? '作品を開きました。読み込めなかったページ ' + damagedPages.map(({ pageId }) => pageId).join('、')
