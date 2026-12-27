@@ -7,15 +7,11 @@ import { useStore } from '../state/store';
 import { screenToDoc } from './screen-to-doc';
 import { TOOL_GROUPS } from './Toolbar';
 import type { ToolId } from '../types';
+import { isValidZoom, MAX_ZOOM, MIN_ZOOM } from './viewport-zoom';
 
 const NO_COORDS = 'X: ---  Y: ---';
-/** Canvas のホイール拡縮と同じ範囲(store は倍率を制限しない)。 */
-const MIN_ZOOM = 0.05;
-const MAX_ZOOM = 32;
-
 const finiteOr = (value: number | undefined, fallback: number) =>
   value !== undefined && Number.isFinite(value) ? value : fallback;
-const isZoom = (value: number) => Number.isFinite(value) && value > 0;
 
 const SELECT_HINT = 'Shift: 追加 / Alt: 除外 / Shift+Alt: 交差';
 const PAN_HINT = 'Shift+ドラッグ: 表示移動';
@@ -41,7 +37,7 @@ export function viewAroundCenter(
   if (!(sw > 0 && sh > 0)) return;
   const cx = sw / 2;
   const cy = sh / 2;
-  const usable = isZoom(viewport.zoom);
+  const usable = isValidZoom(viewport.zoom);
   const current = {
     zoom: usable ? viewport.zoom : 1,
     rotation: finiteOr(viewport.rotation, 0),
@@ -50,7 +46,7 @@ export function viewAroundCenter(
   };
   const requested = next.zoom ?? current.zoom;
   const minZoom = allowSubMinZoom ? 0 : Math.min(MIN_ZOOM, current.zoom);
-  const zoom = isZoom(requested) ? Math.min(MAX_ZOOM, Math.max(minZoom, requested)) : 1;
+  const zoom = isValidZoom(requested) ? Math.min(MAX_ZOOM, Math.max(minZoom, requested)) : 1;
   const rotation = finiteOr(next.rotation, current.rotation);
   const p = anchor ?? screenToDoc(cx, cy, current);
   const cos = Math.cos(rotation);
@@ -75,7 +71,7 @@ function fitToView(): void {
   const boundsW = doc.width * cos + doc.height * sin;
   const boundsH = doc.width * sin + doc.height * cos;
   const fit = Math.min((sw - FIT_MARGIN * 2) / boundsW, (sh - FIT_MARGIN * 2) / boundsH);
-  viewAroundCenter({ zoom: isZoom(fit) ? fit : MIN_ZOOM, rotation }, { x: doc.width / 2, y: doc.height / 2 }, true);
+  viewAroundCenter({ zoom: isValidZoom(fit) ? fit : MIN_ZOOM, rotation }, { x: doc.width / 2, y: doc.height / 2 }, true);
 }
 
 export function StatusBar() {
@@ -119,10 +115,10 @@ export function StatusBar() {
   const rad = Math.atan2(Math.sin(finiteRotation), Math.cos(finiteRotation));
   const rawDegrees = ((Math.round((rad * 180) / Math.PI) % 360) + 360) % 360;
   const degrees = Number.isFinite(rawDegrees) ? rawDegrees : 0;
-  const safeZoom = isZoom(zoom) ? Math.min(MAX_ZOOM, zoom) : 1;
+  const safeZoom = isValidZoom(zoom) ? Math.min(MAX_ZOOM, zoom) : 1;
   const percent = Math.round(safeZoom * 100);
-  const atMin = isZoom(zoom) && zoom <= MIN_ZOOM;
-  const atMax = isZoom(zoom) && zoom >= MAX_ZOOM;
+  const atMin = isValidZoom(zoom) && zoom <= MIN_ZOOM;
+  const atMax = isValidZoom(zoom) && zoom >= MAX_ZOOM;
   const quick = useStore(s => s.quickMaskMode);
   const hint = SELECTION_TOOLS.includes(tool) ? SELECT_HINT : NO_PAN_HINT.includes(tool) ? '' : PAN_HINT;
 

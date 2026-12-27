@@ -112,7 +112,14 @@ export function accumulateCoverage(
 }
 
 export type StrokePreview = Pick<StoreStrokeEngine, 'width' | 'height' | 'getBounds' | 'isErase' | 'commit'>
-  & { coverage: ArrayLike<number>; forEachCoverageBlock?: TiledCoverageBuffer['forEachCoverageBlock'] };
+  & {
+    coverage: ArrayLike<number>;
+    forEachCoverageBlock?: TiledCoverageBuffer['forEachCoverageBlock'];
+    tintWetPreview?: (
+      data: Uint8ClampedArray, stride: number, docWidth: number,
+      rect: { x: number; y: number; w: number; h: number },
+    ) => void;
+  };
 
 interface TaperBounds {
   minX: number;
@@ -349,6 +356,24 @@ export class StoreStrokeEngine {
     if (this.wetSource && (!brush.colorDynamics || brush.tip)) {
       // Accumulate differences from a fixed primary to preserve dry bytes on transparent paper.
       this.wetColorOffset = this.commitColor;
+    }
+
+    if (this.wetSource) {
+      this.preview.tintWetPreview = (data, stride, docWidth, rect) => {
+        const offset = this.wetColorOffset;
+        for (let y = 0; y < rect.h; y += 1) {
+          let index = (rect.y + y) * docWidth + rect.x;
+          let out = y * stride * 4;
+          for (let x = 0; x < rect.w; x += 1, index += 1, out += 4) {
+            if (data[out + 3] === 0) continue;
+            const weight = buf.get(index, 4);
+            if (weight <= 0) continue;
+            data[out] = buf.get(index, 1) / weight + (offset?.r ?? 0);
+            data[out + 1] = buf.get(index, 2) / weight + (offset?.g ?? 0);
+            data[out + 2] = buf.get(index, 3) / weight + (offset?.b ?? 0);
+          }
+        }
+      };
     }
 
     // ストローク補正: 0/未指定は構築しない(従来経路をバイト同一で維持)。
