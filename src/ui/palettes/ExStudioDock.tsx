@@ -11,7 +11,7 @@
  * - Color History & Intermediate Color Mixer, Auto Action Recorder/Player, Auto Timelapse + ZIP64 Export
  */
 import { isTauriDesktop } from '../../platform/browser/tauri-bridge';
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type SetStateAction } from 'react';
+import { lazy, useCallback, useEffect, useId, useMemo, useRef, useState, type SetStateAction } from 'react';
 import { useStore } from '../../state/store';
 import { cloneLayerSnapshots } from '../../state/layer-snapshots';
 import { createAdjustmentLayer, createRasterLayer, uid } from '../../core/document';
@@ -46,6 +46,7 @@ import { frameToSeconds } from '../../domain/anim/cel-bank';
 import { synthesizeCueAudioTrack } from '../../io/audio-wav';
 import type { VideoExportPath, VideoExportRequest } from '../../io/video';
 import { KnifeControls, PdfPrintControls, SpreadControls, spreadRecords, type KnifeDirection } from './MangaExControls';
+import { LazyPart } from '../LazyPart';
 import { MannequinBodyPicker, MannequinCameraControls, MannequinPhysiqueSliders, MannequinPosePresets } from './MannequinPhysiqueControls';
 import { PuppetWarpPanel } from './PuppetWarpPanel';
 import {
@@ -177,6 +178,8 @@ function HitbookBrowserControls({ announce }: { announce(message: string): void 
     </div>
   );
 }
+
+const Scene3dPropsPanel = lazy(() => import('./Scene3dPropsPanel'));
 
 export type ExPaletteId = DockTabId;
 
@@ -2238,6 +2241,9 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
 
         {activeTab === 'subview' && (
           <>
+            <LazyPart fallback={<div className="ex-status" >3Dプリミティブを読み込み中</div>}>
+              <Scene3dPropsPanel key={doc.id} onStatus={setStatusMsg} />
+            </LazyPart>
             <div className="ex-card">
               <h4>3D デッサン人形ポーズ → LT 変換</h4>
               <MannequinBodyPicker

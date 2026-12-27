@@ -55,7 +55,12 @@ export function isLtEdgePixel(
   const nCy = normal[idx * 3 + 1];
   const nCz = normal[idx * 3 + 2];
 
-  // Check 4-connected neighbors (right & bottom symmetric check avoids double-thick edges where possible)
+  const isCrease = (i: number) => {
+    const dot = nCx * normal[i * 3] + nCy * normal[i * 3 + 1] + nCz * normal[i * 3 + 2];
+    return 1 - dot > normalThreshold;
+  };
+
+  // Check 4-connected neighbors
   const neighbors: Array<[number, number]> = [
     [x + 1, y],
     [x, y + 1],
@@ -73,13 +78,24 @@ export function isLtEdgePixel(
 
     if (idC === 0 && idN === 0) continue;
 
+    const crease = isCrease(nIdx);
+
     // 2. Depth discontinuity (silhouette / occlusion)
     const dN = depth[nIdx];
-    if (Math.abs(dC - dN) > depthThreshold && dC < dN) return true;
+    if (dN - dC > depthThreshold) {
+      if (idC !== idN || crease) return true;
 
-    // 3. Normal discontinuity (crease edges on a single object, 0 false lines on flat planes)
-    const dot = nCx * normal[nIdx * 3] + nCy * normal[nIdx * 3 + 1] + nCz * normal[nIdx * 3 + 2];
-    if (1 - dot > normalThreshold && (nx > x || ny > y)) return true;
+      // On a slanted surface, test the change in slope along this axis.
+      // The opposite sample stays inside the same one-pixel tile halo.
+      const ox = 2 * x - nx, oy = 2 * y - ny;
+      if (ox < 0 || ox >= width || oy < 0 || oy >= height) return true;
+      const opposite = oy * width + ox;
+      if (objectId[opposite] !== idC || isCrease(opposite)) return true;
+      if (Math.abs(depth[opposite] - 2 * dC + dN) > depthThreshold) return true;
+    }
+
+    // 3. Normal discontinuity (crease edges on a single object)
+    if (crease && (nx > x || ny > y)) return true;
   }
 
   return false;

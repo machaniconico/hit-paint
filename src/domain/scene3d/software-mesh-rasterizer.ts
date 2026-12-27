@@ -34,6 +34,31 @@ function rotatePoint(p: Vec3, yawRad: number, pitchRad: number): Vec3 {
   };
 }
 
+/** Visit covered pixel centres with screen-space barycentric weights. */
+export function rasterizeTriangle(
+  width: number, height: number,
+  x0: number, y0: number, x1: number, y1: number, x2: number, y2: number,
+  write: (index: number, w0: number, w1: number, w2: number) => void,
+): void {
+  const area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+  if (Math.abs(area) < 1e-4) return;
+  const invArea = 1 / area;
+  const minX = Math.max(0, Math.floor(Math.min(x0, x1, x2)));
+  const maxX = Math.min(width - 1, Math.ceil(Math.max(x0, x1, x2)));
+  const minY = Math.max(0, Math.floor(Math.min(y0, y1, y2)));
+  const maxY = Math.min(height - 1, Math.ceil(Math.max(y0, y1, y2)));
+  for (let py = minY; py <= maxY; py++) {
+    const sy = py + 0.5;
+    for (let px = minX; px <= maxX; px++) {
+      const sx = px + 0.5;
+      const w0 = ((x1 - sx) * (y2 - sy) - (y1 - sy) * (x2 - sx)) * invArea;
+      const w1 = ((x2 - sx) * (y0 - sy) - (y2 - sy) * (x0 - sx)) * invArea;
+      const w2 = 1 - w0 - w1;
+      if (w0 >= -1e-5 && w1 >= -1e-5 && w2 >= -1e-5) write(py * width + px, w0, w1, w2);
+    }
+  }
+}
+
 /**
  * Rasterize a 3D triangle mesh into both shaded RGBA preview and an exact LtGBuffer.
  */
@@ -88,9 +113,6 @@ export function renderMeshToGBuffer(
     const x1 = screenX[i1], y1 = screenY[i1], z1 = screenZ[i1];
     const x2 = screenX[i2], y2 = screenY[i2], z2 = screenZ[i2];
 
-    const area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
-    if (Math.abs(area) < 1e-4) continue;
-
     const e1 = vec3Sub(camVerts[i1], camVerts[i0]);
     const e2 = vec3Sub(camVerts[i2], camVerts[i0]);
     let faceN = vec3Norm(vec3Cross(e1, e2));
@@ -101,38 +123,21 @@ export function renderMeshToGBuffer(
     const shadeByte = Math.round(lumVal * 255);
     const objId = mesh.triangleObjectIds[t] || 1;
 
-    const minX = Math.max(0, Math.floor(Math.min(x0, x1, x2)));
-    const maxX = Math.min(width - 1, Math.ceil(Math.max(x0, x1, x2)));
-    const minY = Math.max(0, Math.floor(Math.min(y0, y1, y2)));
-    const maxY = Math.min(height - 1, Math.ceil(Math.max(y0, y1, y2)));
-    const invArea = 1 / area;
-
-    for (let py = minY; py <= maxY; py += 1) {
-      const sy = py + 0.5;
-      for (let px = minX; px <= maxX; px += 1) {
-        const sx = px + 0.5;
-        const w0 = ((x1 - sx) * (y2 - sy) - (y1 - sy) * (x2 - sx)) * invArea;
-        const w1 = ((x2 - sx) * (y0 - sy) - (y2 - sy) * (x0 - sx)) * invArea;
-        const w2 = 1 - w0 - w1;
-        if (w0 < -1e-5 || w1 < -1e-5 || w2 < -1e-5) continue;
-
-        const z = w0 * z0 + w1 * z1 + w2 * z2;
-        const idx = py * width + px;
-        if (z < depth[idx]) {
-          depth[idx] = z;
-          objectId[idx] = objId;
-          normal[idx * 3] = faceN.x;
-          normal[idx * 3 + 1] = faceN.y;
-          normal[idx * 3 + 2] = faceN.z;
-          luminance[idx] = lumVal;
-          const o = idx * 4;
-          shadedRgba[o] = shadeByte;
-          shadedRgba[o + 1] = shadeByte;
-          shadedRgba[o + 2] = shadeByte;
-          shadedRgba[o + 3] = 255;
-        }
-      }
-    }
+    rasterizeTriangle(width, height, x0, y0, x1, y1, x2, y2, (idx, w0, w1, w2) => {
+      const z = w0 * z0 + w1 * z1 + w2 * z2;
+      if (z >= depth[idx]) return;
+      depth[idx] = z;
+      objectId[idx] = objId;
+      normal[idx * 3] = faceN.x;
+      normal[idx * 3 + 1] = faceN.y;
+      normal[idx * 3 + 2] = faceN.z;
+      luminance[idx] = lumVal;
+      const o = idx * 4;
+      shadedRgba[o] = shadeByte;
+      shadedRgba[o + 1] = shadeByte;
+      shadedRgba[o + 2] = shadeByte;
+      shadedRgba[o + 3] = 255;
+    });
   }
 
   return {
