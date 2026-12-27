@@ -12,6 +12,15 @@ const qmPast: Uint8ClampedArray[] = [];
 const qmFuture: Uint8ClampedArray[] = [];
 let strokeBefore: Uint8ClampedArray | undefined;
 
+export function captureDraft() {
+  const past = qmPast.slice(), future = qmFuture.slice(), before = strokeBefore;
+  return () => {
+    qmPast.splice(0, qmPast.length, ...past);
+    qmFuture.splice(0, qmFuture.length, ...future);
+    strokeBefore = before;
+  };
+}
+
 export function reset() {
   qmPast.length = qmFuture.length = 0;
   strokeBefore = undefined;

@@ -180,6 +180,7 @@ function HitbookBrowserControls({ announce }: { announce(message: string): void 
 }
 
 const Scene3dPropsPanel = lazy(() => import('./Scene3dPropsPanel'));
+const DocumentTabsPanel = lazy(() => import('./DocumentTabsPanel'));
 
 export type ExPaletteId = DockTabId;
 
@@ -2403,6 +2404,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
 
         {activeTab === 'pages' && (
           <>
+            <LazyPart fallback={null}><DocumentTabsPanel /></LazyPart>
             <SpreadControls binding={binding} onBindingChange={setBinding}
               gutter={{ value: gutterInput, normalized: gutterMm, onChange: setGutterInput }}
               canMerge={!mangaBusy && !!pair} canSplit={!mangaBusy && canSplitSpread}

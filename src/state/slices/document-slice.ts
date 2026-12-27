@@ -31,12 +31,19 @@ interface DocumentSliceDeps {
   ) => void;
 }
 
+const DEFAULT_WIDTH = 1280;
+const DEFAULT_HEIGHT = 720;
+
+export function isValidNewDocumentSize(width = DEFAULT_WIDTH, height = DEFAULT_HEIGHT): boolean {
+  return isValidPageSize(width, height);
+}
+
 export const createDocumentSlice = (
   get: DocumentGet,
   deps: DocumentSliceDeps,
 ): DocumentSlice => ({
   doc: deps.initialDocument,
-  newDocument: (w = 1280, h = 720, name = '無題') => {
+  newDocument: (w = DEFAULT_WIDTH, h = DEFAULT_HEIGHT, name = '無題') => {
     get().loadDocument(createDocument(w, h, name));
   },
   saveProjectJson: () => serializeProject(get().doc),

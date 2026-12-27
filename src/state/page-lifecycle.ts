@@ -1,4 +1,5 @@
 import type { Timeline } from '../anim/timeline';
+import { copyDocumentSelectionIdentities } from '../core/resize-entry';
 import { createPaintBook, deserializePaintBook } from '../io/book';
 import { deserializeProject, type ShapeSideRepair } from '../io/project';
 import type { PaintBook, PaintDocument } from '../types';
@@ -30,15 +31,42 @@ type PageActions = Pick<AppState,
   'loadDocument' | 'loadDocumentAsync' | 'loadProjectJson' | 'loadBookJson' | 'loadBookJsonAsync' | 'removePage'
 >;
 
+type WorkspaceData = Pick<AppState, 'doc' | 'project' | 'viewport' | 'timeline' | 'onionSkinEnabled' | 'loadRepairs'>;
+type Clone = <T>(value: T) => T;
+
+function cloneWorkspaceData(source: WorkspaceData, clone: Clone) {
+  const { doc, project, viewport, timeline, onionSkinEnabled, loadRepairs } = source;
+  const data = clone({ doc, project, viewport, timeline, onionSkinEnabled, loadRepairs });
+  project.pages.forEach((page, index) => copyDocumentSelectionIdentities(page, data.project.pages[index]));
+  return data;
+}
+
 export function createPageLifecycle(set: SetAppState, get: GetAppState, deps: PageLifecycleDeps) {
+  function captureWorkspaceSession(clone: Clone = (value) => value) {
+    // Clone related buffers together. History commands retain their page owner by identity.
+    return {
+      ...cloneWorkspaceData(get(), clone),
+      history: deps.history,
+      pages: new Map(inactiveTimelines),
+    };
+  }
+
+  type WorkspaceSession = ReturnType<typeof captureWorkspaceSession>;
+
+  function restoreWorkspaceSession(session: WorkspaceSession, clone: Clone) {
+    const data = cloneWorkspaceData(session, clone);
+    switchActivePage(get(), data.doc, data.project, false, data.loadRepairs, { ...session, ...data });
+  }
+
   function switchActivePage(
     state: AppState,
     doc: PaintDocument,
     project: PaintBook,
     preserveTimelines = false,
-    loadRepairs?: ShapeSideRepair[],
+    loadRepairs?: readonly ShapeSideRepair[],
+    session?: WorkspaceSession,
   ): void {
-    const pageState = preserveTimelines ? inactiveTimelines.get(doc.id) : undefined;
+    const pageState = preserveTimelines ? inactiveTimelines.get(doc.id) : session;
     const timeline = pageState?.timeline ?? timelineFromLayers(doc.layers);
     const pageHistory = pageState?.history ?? deps.createPageHistory();
     set({
@@ -55,6 +83,7 @@ export function createPageLifecycle(set: SetAppState, get: GetAppState, deps: Pa
       cloneSourceY: null,
       maskEditMode: false,
       penPath: null,
+      ...(session && { viewport: session.viewport }),
       ...(loadRepairs && { loadRepairs }),
     }, undefined, {
       pageHistory,
@@ -68,6 +97,7 @@ export function createPageLifecycle(set: SetAppState, get: GetAppState, deps: Pa
           inactiveTimelines.delete(doc.id);
         } else {
           inactiveTimelines.clear();
+          if (session) for (const [id, page] of session.pages) inactiveTimelines.set(id, page);
         }
         deps.commitPageHistory(pageHistory);
       },
@@ -138,5 +168,5 @@ export function createPageLifecycle(set: SetAppState, get: GetAppState, deps: Pa
       return true;
     },
   };
-  return { actions, switchActivePage };
+  return { actions, loadBook, switchActivePage, captureWorkspaceSession, restoreWorkspaceSession };
 }

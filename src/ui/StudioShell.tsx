@@ -6,7 +6,7 @@ import { createContext, lazy, useContext, useEffect, useLayoutEffect, useRef, us
 import { LazyPart } from './LazyPart';
 import { StudioToasts } from './StudioToasts';
 import { notifyStudio } from './studio-notify';
-import { isDocumentDirty } from './document-dirty';
+import { hasUnsavedWorkspaceChanges } from './document-dirty';
 import { useMediaQuery } from './use-ui-state';
 import { FloatingPaletteProvider } from './floating-palettes';
 import { closeMenu, isEscapeHandled, isModalOpen, markEscapeHandled, topmostOpenMenu } from './menu-popover';
@@ -238,7 +238,7 @@ export function StudioShell({ children, showExDockByDefault = false }: StudioShe
   }, []);
   useEffect(() => {
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (isDocumentDirty()) {
+      if (hasUnsavedWorkspaceChanges()) {
         e.preventDefault();
         e.returnValue = '';
       }

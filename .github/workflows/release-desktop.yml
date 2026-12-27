@@ -1,0 +1,115 @@
+name: Release Desktop
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux Tauri dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Headless check
+        run: npm run check:headless
+
+      - name: Architecture tests
+        run: npm run test:arch
+
+      - name: Test
+        run: npm test
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Check initial JS budget
+        run: npm run check:initial-js
+
+      - name: Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+  build-windows:
+    permissions:
+      contents: write
+    needs: verify
+    runs-on: windows-latest
+    env:
+      RELEASE_STAGING_DIR: release-assets
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Build Windows Tauri bundles
+        run: npx --yes @tauri-apps/cli@^2 build
+
+      - name: Stage Windows release assets and generate SHA256SUMS.txt
+        run: npx --no-install vite-node --script scripts/stage-windows-release.ts
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hit-paint-ex-windows
+          path: ${{ env.RELEASE_STAGING_DIR }}/
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_REPO: ${{ github.repository }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          $tauriVersion = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          if (!$version -or $version -cne $tauriVersion -or $tag -cne "v$version") {
+            throw "Release tag $tag must match package.json (v$version) and Tauri (v$tauriVersion)"
+          }
+          $repo = $env:RELEASE_REPO
+          $files = @(Get-ChildItem -LiteralPath $env:RELEASE_STAGING_DIR -File |
+            ForEach-Object { $_.FullName })
+          & gh release view $tag --repo $repo 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            & gh release create $tag --repo $repo --title "HIT Paint EX $tag" --notes "Automated Windows desktop release $tag"
+          }
+          & gh release upload --clobber $tag @files --repo $repo

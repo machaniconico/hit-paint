@@ -158,7 +158,7 @@ describe('Pillar 4: Rust / Tauri v2 Native IPC Bridge', () => {
 
     const invoke = vi.fn(async (cmd: string) => {
       if (cmd === 'app_info') {
-        return { name: 'HIT Paint EX', version: '0.1.0', os: 'linux', arch: 'x86_64', runtime: 'Rust / Tauri v2' };
+        return { name: 'HIT Paint EX', version: '0.2.0', os: 'linux', arch: 'x86_64', runtime: 'Rust / Tauri v2' };
       }
       if (cmd === 'save_binary_file') return 4;
       if (cmd === 'read_binary_file') return [80, 75, 3, 4];
