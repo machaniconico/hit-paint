@@ -1,3 +1,5 @@
+import { clamp01 } from '../core/pixel-utils';
+
 export interface DynamicsConfig {
   sizeJitter?: number;
   opacityJitter?: number;
@@ -13,10 +15,7 @@ interface BrushDab {
 }
 
 function clampUnit(value: number | undefined): number {
-  if (value === undefined || !Number.isFinite(value)) return 0;
-  if (value <= 0) return 0;
-  if (value >= 1) return 1;
-  return value;
+  return value !== undefined && Number.isFinite(value) ? clamp01(value) : 0;
 }
 
 function clampScatter(value: number | undefined): number {
@@ -26,12 +25,6 @@ function clampScatter(value: number | undefined): number {
 
 function clampSize(value: number): number {
   if (!Number.isFinite(value) || value < 0.1) return 0.1;
-  return value;
-}
-
-function clampOpacity(value: number): number {
-  if (!Number.isFinite(value) || value <= 0) return 0;
-  if (value >= 1) return 1;
   return value;
 }
 
@@ -69,7 +62,7 @@ export function applyDynamics(base: BrushDab, cfg: DynamicsConfig, step: number)
   const size = clampSize(base.size * (1 - randomUnit(state) * sizeJitter));
 
   state = nextLcg(state);
-  const opacity = clampOpacity(base.opacity * (1 - randomUnit(state) * opacityJitter));
+  const opacity = clampUnit(base.opacity * (1 - randomUnit(state) * opacityJitter));
 
   state = nextLcg(state);
   const x = base.x + (randomUnit(state) * 2 - 1) * scatter;

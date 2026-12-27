@@ -1,3 +1,5 @@
+import { clamp01, clampByte, rgbaIndex as pixelIndex } from '../core/pixel-utils';
+
 export type EffectBrushOptions = {
   x: number;
   y: number;
@@ -15,17 +17,8 @@ type RgbTransform = (
   amount: number,
 ) => [number, number, number];
 
-function clamp01(value: number): number {
-  if (!Number.isFinite(value)) return 0;
-  return Math.max(0, Math.min(1, value));
-}
-
-function clampByte(value: number): number {
-  return Math.max(0, Math.min(255, Math.round(value)));
-}
-
-function pixelIndex(x: number, y: number, width: number): number {
-  return (y * width + x) * 4;
+function finiteUnit(value: number): number {
+  return Number.isFinite(value) ? clamp01(value) : 0;
 }
 
 function average3x3(
@@ -72,13 +65,13 @@ function applyDab(
   opts: EffectBrushOptions,
   transform: RgbTransform,
 ): void {
-  const strength = clamp01(opts.strength);
+  const strength = finiteUnit(opts.strength);
   const radius = Math.max(0, opts.radius);
   if (pixels.length === 0 || width <= 0 || height <= 0 || radius <= 0 || strength <= 0) {
     return;
   }
 
-  const hardness = clamp01(opts.hardness ?? 0);
+  const hardness = finiteUnit(opts.hardness ?? 0);
   const left = Math.max(0, Math.floor(opts.x - radius));
   const right = Math.min(width - 1, Math.ceil(opts.x + radius));
   const top = Math.max(0, Math.floor(opts.y - radius));

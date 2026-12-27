@@ -71,6 +71,7 @@ export function mirrorPointsWithMeta(
   y: number,
   cfg: SymmetryConfig,
 ): { x: number; y: number; flip: boolean; rotate: number }[] {
+  if (cfg.mode === 'none') return [{ x, y, flip: false, rotate: 0 }];
   // 座標は mirrorPoints に委譲して同一性を保証する。
   const pts = mirrorPoints(x, y, cfg);
 
@@ -100,8 +101,7 @@ export function mirrorPointsWithMeta(
         rotate: (Math.PI * 2 * i) / slices,
       }));
     }
-    case 'none':
     default:
-      return [{ ...pts[0], flip: false, rotate: 0 }];
+      return [{ x, y, flip: false, rotate: 0 }];
   }
 }

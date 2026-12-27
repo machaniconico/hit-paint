@@ -26,6 +26,9 @@ export interface SutBrush {
   spraySize: number;
   sprayDensity: number;
   useWaterColor: boolean;
+  waterColorAmount?: number;
+  waterColorDensity?: number;
+  waterColorStretch?: number;
   useIn: boolean;
   inLength: number;
   useOut: boolean;
@@ -53,6 +56,11 @@ const VARIANT_COLUMNS = [
   'BrushSpraySize',
   'BrushSprayDensity',
   'BrushUseWaterColor',
+  'BrushPaintAmount',
+  'BrushWaterColorAmount',
+  'BrushPaintDensity',
+  'BrushWaterColorDensity',
+  'BrushColorStretch',
   'BrushUseIn',
   'BrushInLength',
   'BrushUseOut',
@@ -129,7 +137,7 @@ function readFirstScalarRow(
 
 function toNumber(value: number | string | null | undefined): number | null {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
-  if (typeof value === 'string') {
+  if (typeof value === 'string' && value.trim()) {
     const parsed = Number(value);
     if (Number.isFinite(parsed)) return parsed;
   }
@@ -148,6 +156,21 @@ function nullableNumber(row: Record<string, number | string | null>, column: str
   return toNumber(row[column]);
 }
 
+function firstClampedHundred(
+  row: Record<string, number | string | null>,
+  columns: readonly string[],
+): number | undefined {
+  for (const column of columns) {
+    const value = toNumber(row[column]);
+    if (value !== null) return clamp(value, 0, 100);
+  }
+  return undefined;
+}
+
+function clampedHundred(value: number | null | undefined): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? clamp(value, 0, 100) : undefined;
+}
+
 function booleanOrDefault(
   row: Record<string, number | string | null>,
   column: string,
@@ -155,7 +178,7 @@ function booleanOrDefault(
 ): boolean {
   const value = row[column];
   if (typeof value === 'number' && Number.isFinite(value)) return value !== 0;
-  if (typeof value === 'string') {
+  if (typeof value === 'string' && value.trim()) {
     const parsed = Number(value);
     if (Number.isFinite(parsed)) return parsed !== 0;
     return value.length > 0;
@@ -180,6 +203,7 @@ export async function parseSutBrush(bytes: Uint8Array): Promise<SutBrush> {
       ...node,
       ...variant,
     };
+    const useWaterColor = booleanOrDefault(variant, 'BrushUseWaterColor', false);
 
     return {
       name: typeof node.NodeName === 'string' ? node.NodeName : '',
@@ -195,7 +219,10 @@ export async function parseSutBrush(bytes: Uint8Array): Promise<SutBrush> {
       useSpray: booleanOrDefault(variant, 'BrushUseSpray', false),
       spraySize: numberOrDefault(variant, 'BrushSpraySize', 0),
       sprayDensity: numberOrDefault(variant, 'BrushSprayDensity', 0),
-      useWaterColor: booleanOrDefault(variant, 'BrushUseWaterColor', false),
+      useWaterColor,
+      waterColorAmount: useWaterColor ? firstClampedHundred(variant, ['BrushPaintAmount', 'BrushWaterColorAmount']) : undefined,
+      waterColorDensity: useWaterColor ? firstClampedHundred(variant, ['BrushPaintDensity', 'BrushWaterColorDensity']) : undefined,
+      waterColorStretch: useWaterColor ? firstClampedHundred(variant, ['BrushColorStretch']) : undefined,
       useIn: booleanOrDefault(variant, 'BrushUseIn', false),
       inLength: numberOrDefault(variant, 'BrushInLength', 0),
       useOut: booleanOrDefault(variant, 'BrushUseOut', false),
@@ -262,7 +289,11 @@ export function sutToBrushSettings(brush: SutBrush): BrushSettings {
     settings.taper = { inLength: taperInLength, outLength: taperOutLength };
   }
 
-  if (brush.useWaterColor === true) settings.waterColor = true;
+  const wet = brush.useWaterColor === true;
+  if (wet) settings.waterColor = true;
+  settings.waterColorAmount = wet ? clampedHundred(brush.waterColorAmount) : undefined;
+  settings.waterColorDensity = wet ? clampedHundred(brush.waterColorDensity) : undefined;
+  settings.waterColorStretch = wet ? clampedHundred(brush.waterColorStretch) : undefined;
   return settings;
 }
 

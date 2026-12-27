@@ -334,6 +334,8 @@ export interface Layer {
   };
   /** child layer ids, for kind==='group' */
   children?: LayerId[];
+  /** Optional 3D mannequin metadata preserved through CLIP round-trip. */
+  mannequinData?: unknown;
 }
 
 export interface Selection {
@@ -381,6 +383,10 @@ export interface PaintDocument {
   activeLayerId: LayerId | null;
   selection: Selection | null;
   savedSelections?: SavedSelection[];
+  /** Optional ICC/color profile name preserved through CLIP interop. */
+  colorProfile?: string;
+  /** Optional document-level 3D mannequin metadata preserved through CLIP interop. */
+  mannequinData?: unknown;
 }
 
 export interface PaintBook {
@@ -458,6 +464,12 @@ export interface BrushSettings {
   colorDynamics?: ColorDynamicsConfig | null;
   /** Pick up pigment from the raster layer while making a stroke. */
   waterColor?: boolean;
+  /** CSP SUT pigment pickup amount (0..100). Undefined keeps the legacy formula. */
+  waterColorAmount?: number;
+  /** CSP SUT pigment density / carry weight (0..100). Undefined keeps the legacy formula. */
+  waterColorDensity?: number;
+  /** CSP SUT pigment stretch / carry retention (0..100). Undefined keeps the legacy formula. */
+  waterColorStretch?: number;
   /**
    * デュアルブラシ(US-4402/4404)。tip ブラシのαバッファを二次テクスチャで変調する。
    * undefined なら無変調(従来どおり)。secondary は行優先 0..1 の Float32Array。
@@ -562,10 +574,14 @@ export type ToolId =
 // IO
 // ---------------------------------------------------------------------------
 
+export type ImportFidelity = 'exact' | 'preview-only' | 'partial';
+
 export interface ImportResult {
   doc: PaintDocument;
   /** non-fatal warnings surfaced to the user (e.g. unsupported features) */
   warnings: string[];
+  /** Fidelity of an imported container when the importer can classify it. */
+  fidelity?: ImportFidelity;
 }
 
 export interface ExportOptions {

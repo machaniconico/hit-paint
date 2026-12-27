@@ -14,6 +14,7 @@
  */
 
 import { rgbToHsv, hsvToRgb } from '../color/color';
+import { clamp01 } from '../core/pixel-utils';
 import type { ColorDynamicsConfig, RGBA } from '../types';
 
 export type { ColorDynamicsConfig } from '../types';
@@ -27,11 +28,6 @@ export interface ColorDynamicsOpts {
   pressure?: number;
   /** 背景色。fgBgJitter>0 のときのみ使用。未指定ならブレンドしない。 */
   bg?: RGBA;
-}
-
-/** 0..1 にクランプ。 */
-function clamp01(n: number): number {
-  return n < 0 ? 0 : n > 1 ? 1 : n;
 }
 
 /**

@@ -89,6 +89,17 @@ type ToolSet = (
 ) => void;
 type ToolGet = () => ToolState;
 
+function applyPresetSettings(brush: BrushSettings, settings: BrushSettings): BrushSettings {
+  const merged = { ...brush, ...settings };
+  if (settings.taper === undefined) delete merged.taper;
+  if (settings.waterColor !== true) delete merged.waterColor;
+  const wet = merged.waterColor ? settings : undefined;
+  merged.waterColorAmount = wet?.waterColorAmount;
+  merged.waterColorDensity = wet?.waterColorDensity;
+  merged.waterColorStretch = wet?.waterColorStretch;
+  return merged;
+}
+
 export const createToolSlice = (set: ToolSet, get: ToolGet): ToolSlice => ({
   viewport: { ...IDENTITY_VIEWPORT },
   tool: 'brush',
@@ -111,30 +122,18 @@ export const createToolSlice = (set: ToolSet, get: ToolGet): ToolSlice => ({
     const { readSutBrushSettings } = await import('../../io/sut');
     const { settings, name } = await readSutBrushSettings(bytes, opts);
 
-    set((state) => {
-      const merged: BrushSettings = { ...state.brush, ...settings };
-      // 省略された taper は継承しない(前回インポート/プリセットの値を残さない)。
-      if (settings.taper === undefined) delete merged.taper;
-      if (settings.waterColor !== true) delete merged.waterColor;
-      return {
-        brush: merged,
-        brushPresets: addPreset(state.brushPresets, {
-          name: name || 'Imported SUT Brush',
-          settings,
-        }),
-      };
-    });
+    set((state) => ({
+      brush: applyPresetSettings(state.brush, settings),
+      brushPresets: addPreset(state.brushPresets, {
+        name: name || 'Imported SUT Brush',
+        settings,
+      }),
+    }));
   },
   applyBrushPreset: (id) => {
     const preset: BrushPreset | undefined = get().brushPresets.presets.find((item) => item.id === id);
     if (!preset) return;
-    set((state) => {
-      const merged: BrushSettings = { ...state.brush, ...preset.settings };
-      // プリセットが taper を持たない場合は現在の taper を消す(レガシー復元)。
-      if (preset.settings.taper === undefined) delete merged.taper;
-      if (preset.settings.waterColor !== true) delete merged.waterColor;
-      return { brush: merged };
-    });
+    set((state) => ({ brush: applyPresetSettings(state.brush, preset.settings) }));
   },
   setSymmetry: (patch) => set({ symmetry: { ...get().symmetry, ...patch } }),
   setDynamics: (patch) => set({ dynamics: { ...get().dynamics, ...patch } }),

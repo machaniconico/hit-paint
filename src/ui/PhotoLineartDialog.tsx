@@ -12,7 +12,7 @@ import {
 import { useStore } from '../state/store';
 import '../styles/photo-lineart.css';
 import type { Layer } from '../types';
-import { addBesideActive } from './layer-groups';
+import { addBesideActive } from './add-beside-active';
 import { markEscapeHandled } from './menu-popover';
 import { notifyStudio } from './studio-notify';
 import { UiIcon } from './UiIcon';
