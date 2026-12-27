@@ -2238,7 +2238,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
 
         {activeTab === 'subview' && (
           <>
-            <LazyPart fallback={<div className="ex-status" role="status">3Dプリミティブを読み込み中</div>}>
+            <LazyPart fallback={<div className="ex-status" >3Dプリミティブを読み込み中</div>}>
               <Scene3dPropsPanel key={doc.id} onStatus={setStatusMsg} />
             </LazyPart>
             <div className="ex-card">
