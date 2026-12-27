@@ -181,6 +181,7 @@ function HitbookBrowserControls({ announce }: { announce(message: string): void 
 
 const Scene3dPropsPanel = lazy(() => import('./Scene3dPropsPanel'));
 const DocumentTabsPanel = lazy(() => import('./DocumentTabsPanel'));
+const LightTablePanel = lazy(() => import('./LightTablePanel'));
 
 export type ExPaletteId = DockTabId;
 
@@ -2381,6 +2382,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
               </label>
             </div>
             <AnimExControls key={doc.id} docId={doc.id} rate={ANIM_RATES[animFpsChoice]} onStatus={setStatusMsg} />
+            <LazyPart fallback={null}><LightTablePanel /></LazyPart>
             <div className="ex-card" aria-busy={animExportBusy}>
               <h4>書出</h4>
               <div className="ex-cue-audio">

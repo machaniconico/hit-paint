@@ -1,8 +1,31 @@
+import { composite } from '../core/compositor';
 import { isValidNewDocumentSize } from '../state/slices/document-slice';
 import { useStore } from '../state/store';
 import type { Viewport } from '../types';
 import { clearCurrentFile, confirmDiscardDirty } from './desktop-session';
 import { isDocumentDirty, restoreDocumentDirty, setExtraDirtyCheck } from './document-dirty';
+
+export type SplitViewLayout = 'horizontal' | 'vertical';
+
+export interface SplitViewState {
+  readonly enabled: boolean;
+  readonly secondaryTabId: string | null;
+  readonly layout: SplitViewLayout;
+  readonly syncViewport: boolean;
+}
+
+const DEFAULT_SPLIT_VIEW: SplitViewState = {
+  enabled: false,
+  secondaryTabId: null,
+  layout: 'horizontal',
+  syncViewport: false,
+};
+
+export interface TabCompositeFrame {
+  width: number;
+  height: number;
+  data: Uint8ClampedArray;
+}
 
 export interface WorkspaceTab {
   id: string;
@@ -25,6 +48,7 @@ export const MAX_WORKSPACE_TABS = 8;
 let tabs: TabSnapshot[] = [];
 let activeTabId: string | null = null;
 let tabSequence = 0;
+let splitView: SplitViewState = { ...DEFAULT_SPLIT_VIEW };
 const listeners = new Set<() => void>();
 
 setExtraDirtyCheck(() => tabs.some(({ metadata, dirty }) => metadata.id !== activeTabId && dirty));
@@ -79,6 +103,65 @@ export function getWorkspaceTabs(): WorkspaceTab[] {
 export function getActiveTabId(): string | null {
   ensureInitialized();
   return activeTabId;
+}
+
+export function getSplitViewState(): SplitViewState {
+  ensureInitialized();
+  return { ...splitView };
+}
+
+export function setSplitView(secondaryTabId: string, layout?: SplitViewLayout): boolean {
+  ensureInitialized();
+  if (tabs.length < 2) return false;
+  if (!secondaryTabId || secondaryTabId === activeTabId) return false;
+  if (!tabs.some(({ metadata }) => metadata.id === secondaryTabId)) return false;
+  splitView = {
+    enabled: true,
+    secondaryTabId,
+    layout: layout ?? splitView.layout,
+    syncViewport: splitView.syncViewport,
+  };
+  notifyChange();
+  return true;
+}
+
+export function setSplitViewLayout(layout: SplitViewLayout): void {
+  if (splitView.layout === layout) return;
+  splitView = { ...splitView, layout };
+  notifyChange();
+}
+
+export function toggleSplitViewportSync(): boolean {
+  splitView = { ...splitView, syncViewport: !splitView.syncViewport };
+  notifyChange();
+  return splitView.syncViewport;
+}
+
+export function closeSplitView(): void {
+  if (!splitView.enabled && splitView.secondaryTabId === null) return;
+  splitView = { ...splitView, enabled: false, secondaryTabId: null };
+  notifyChange();
+}
+
+function clearSplitViewState(): void {
+  splitView = { ...splitView, enabled: false, secondaryTabId: null };
+}
+
+export function getTabCompositeFrame(tabId: string): TabCompositeFrame | null {
+  ensureInitialized();
+  const snapshot = tabs.find(({ metadata }) => metadata.id === tabId);
+  if (!snapshot) return null;
+  try {
+    const page = tabId === activeTabId
+      ? useStore.getState().doc
+      : snapshot.session.project.pages.find(({ id }) => id === snapshot.session.project.activePageId)
+        ?? snapshot.session.doc;
+    if (!page) return null;
+    const frame = composite(page);
+    return { width: frame.width, height: frame.height, data: frame.data };
+  } catch {
+    return null;
+  }
 }
 
 function captureActiveTab(): TabSnapshot | null {
@@ -146,7 +229,11 @@ export function switchToTab(tabId: string): boolean {
   if (tabId === activeTabId) return true;
   const target = tabs.find(({ metadata }) => metadata.id === tabId);
   if (!target) return false;
+  const previousActiveId = activeTabId;
   if (!captureActiveTab() || !restoreTab(target)) return false;
+  if (splitView.enabled && splitView.secondaryTabId === tabId && previousActiveId) {
+    splitView = { ...splitView, secondaryTabId: previousActiveId };
+  }
   notifyChange();
   return true;
 }
@@ -161,6 +248,14 @@ export function closeTab(tabId: string): boolean {
   const remaining = tabs.filter(({ metadata }) => metadata.id !== tabId);
   if (tabId === activeTabId && !restoreTab(remaining[Math.min(index, remaining.length - 1)])) return false;
   tabs = remaining;
+  if (splitView.enabled && (
+    remaining.length < 2
+    || tabId === splitView.secondaryTabId
+    || !remaining.some(({ metadata }) => metadata.id === splitView.secondaryTabId)
+    || splitView.secondaryTabId === activeTabId
+  )) {
+    clearSplitViewState();
+  }
   notifyChange();
   return true;
 }
@@ -169,5 +264,6 @@ export function resetWorkspaceTabsForTest(): void {
   tabs = [];
   activeTabId = null;
   tabSequence = 0;
+  splitView = { ...DEFAULT_SPLIT_VIEW };
   notifyChange();
 }
