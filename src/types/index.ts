@@ -310,6 +310,18 @@ export interface Layer {
   pixels?: Uint8ClampedArray;
   /** これを持つ raster レイヤーは textData から pixels を再生成できる再編集テキストレイヤー。 */
   textData?: TextLayerData;
+  /** Smart Object / placed layer metadata preserved through PSD round-trips. */
+  smartObjectData?: {
+    readonly id: string;
+    readonly type: 'unknown' | 'vector' | 'raster' | 'image stack';
+    readonly width?: number;
+    readonly height?: number;
+    readonly transform?: readonly number[];
+    readonly placedId?: string;
+    readonly fileName?: string;
+    readonly fileType?: string;
+    readonly fileData?: Uint8Array;
+  };
   /** Live Manga EX geometry and typeface for the balloon layer. */
   balloonData?: BalloonSpec & { readonly fontFamily: string };
   /** これを持つ raster レイヤーは vectorData から pixels を再生成できる再編集ベクターレイヤー。 */
