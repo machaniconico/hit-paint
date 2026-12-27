@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { act, createElement } from 'react';
@@ -553,6 +553,16 @@ describe('desktop release metadata', () => {
     expect(pkg.version).toBe('0.2.0');
     expect(tauri.version).toBe('0.2.0');
     expect(cargoVersion).toBe('0.2.0');
+  });
+
+  it('bundles an existing .ico icon for Windows installers', () => {
+    const tauri = JSON.parse(readFileSync(resolve('src-tauri/tauri.conf.json'), 'utf8')) as {
+      bundle: { icon: string[] };
+    };
+    expect(tauri.bundle.icon.some((icon) => icon.endsWith('.ico'))).toBe(true);
+    for (const icon of tauri.bundle.icon) {
+      expect(existsSync(resolve('src-tauri', icon)), icon).toBe(true);
+    }
   });
 
   it('defines a Windows Tauri release workflow for v* tags', () => {
