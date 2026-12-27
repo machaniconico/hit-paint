@@ -162,12 +162,13 @@ export class CelBank {
  * A2: Migrate a legacy durationMs Timeline into timeline-v3 CelBank + sparse CelTracks,
  * preserving exact frame boundaries, durations, and per-frame cel independence even when
  * legacy frames reuse the same Layer ID with different pixels.
+ * A caller that only needs the exposure sheet can omit the pixel bank.
  */
 export function migrateLegacyTimeline(
   legacy: Timeline,
   width: number,
   height: number,
-  bank: CelBank,
+  bank?: CelBank,
 ): { timeline: TimelineV3; frameDurationsMs: number[] } {
   // Choose 1000 fps rational grid (1 ms tick) when frame durations are heterogeneous so
   // every legacy millisecond boundary is preserved with zero rounding error!
@@ -189,7 +190,7 @@ export function migrateLegacyTimeline(
         trackMap.set(layer.id, exposures);
       }
       const celId = `${layer.id}@f${fi}`;
-      bank.createCelFromPixels(celId, layer.pixels, width, height);
+      bank?.createCelFromPixels(celId, layer.pixels, width, height);
       exposures.set(cursorMs, celId);
     }
 
