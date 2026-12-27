@@ -43,6 +43,7 @@ import { synthesizeCueAudioTrack } from '../../io/audio-wav';
 import type { VideoExportPath, VideoExportRequest } from '../../io/video';
 import { KnifeControls, PdfPrintControls, SpreadControls, spreadRecords, type KnifeDirection } from './MangaExControls';
 import { MannequinBodyPicker, MannequinCameraControls, MannequinPhysiqueSliders, MannequinPosePresets } from './MannequinPhysiqueControls';
+import { PuppetWarpPanel } from './PuppetWarpPanel';
 import {
   applyPhysiqueToMannequin,
   createDefaultMannequin,
@@ -2004,6 +2005,8 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
               </div>
               <button type="button" className="ex-btn" onClick={() => handleAddAdjustmentLayer('hue-saturation')}>色相・彩度補正</button>
             </div>
+
+            <PuppetWarpPanel />
           </>
         )}
 
