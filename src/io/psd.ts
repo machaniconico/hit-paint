@@ -12,6 +12,7 @@ import { createDocument, createRasterLayer, uid } from '../core/document';
 import { clampByte } from '../core/pixel-utils';
 import { layoutText } from '../text/text-layout';
 import { layoutVerticalText } from '../text/text-vertical';
+import { rasterizeTextLayer } from '../text/text-layer';
 import type { ActiveBlendMode, AdjustmentSpec, BlendMode, ImportResult, PaintDocument, RGBA, TextLayerData } from '../types';
 import { isTextAlign } from './text-data';
 
@@ -496,40 +497,64 @@ function pixelsWithMaskBakedIntoAlpha(
   return baked;
 }
 
-/**
- * Serialise a PaintDocument to a PSD ArrayBuffer.
- *
- * Layer ordering: our doc.layers[0] is the BOTTOM layer.
- * ag-psd children[0] is the TOP layer.  So we reverse on export.
- */
-export function exportPSD(doc: PaintDocument): ArrayBuffer {
+export interface PSDExportOptions {
+  /** Resolution in pixels per inch (default 300). */
+  dpi?: number;
+  /** Color profile name written to XMP metadata. */
+  colorProfile?: 'sRGB' | 'JapanColor2001Coated';
+}
+
+export interface PSDExportReport {
+  width: number;
+  height: number;
+  dpi: number;
+  colorProfile: string;
+  verticalTextRasterizedCount: number;
+  /** Adjustment layers written as PSD adjustments. */
+  adjustmentLayerCount: number;
+  /** Layer masks baked into exported pixel alpha. */
+  maskCount: number;
+  warnings: string[];
+}
+
+export interface PSDExportResult {
+  buffer: ArrayBuffer;
+  report: PSDExportReport;
+}
+
+function buildPsd(doc: PaintDocument, opts?: PSDExportOptions): PSDExportResult {
   const { width, height, layers } = doc;
+  const warnings: string[] = [];
+  let verticalTextRasterizedCount = 0;
+  let adjustmentLayerCount = 0;
+  let maskCount = 0;
 
   // Build ag-psd Layer objects in top-first order (reverse of our bottom-first).
   const children: AgLayer[] = [...layers].reverse().map((layer) => {
     const agBlendMode = OUR_TO_AG[layer.blendMode] ?? 'normal';
-
-    // Build an ImageData-compatible object for ag-psd (works headlessly).
-    const data = layer.pixels
-      ? pixelsWithMaskBakedIntoAlpha(layer.pixels, layer.mask, width, height)
-      : undefined;
-    const pixelData = layer.pixels
-      ? {
-          data,
-          width,
-          height,
-        }
-      : undefined;
+    const text = layer.textData;
+    const rasterize = opts && text?.vertical === true;
+    const pixels = layer.pixels ?? (rasterize ? rasterizeTextLayer(text, width, height) : undefined);
+    if (rasterize) {
+      verticalTextRasterizedCount += 1;
+      warnings.push(`縦書きテキストレイヤー「${layer.name}」は外観を保持するためラスタライズしました。`);
+    }
+    if (layer.mask && pixels) maskCount += 1;
+    else if (opts && layer.mask) warnings.push(`レイヤー「${layer.name}」のマスクは書き出せませんでした。`);
 
     const exportedAdj = layer.kind === 'adjustment' && layer.adjustment
       ? exportPsdAdjustment(layer.adjustment)
       : undefined;
+    if (exportedAdj) adjustmentLayerCount += 1;
+    else if (opts && layer.kind === 'adjustment') {
+      warnings.push(`調整レイヤー「${layer.name}」の設定は書き出せませんでした。`);
+    }
 
     return {
       name: layer.name,
-      imageData: pixelData,
+      imageData: pixels && { data: pixelsWithMaskBakedIntoAlpha(pixels, layer.mask, width, height), width, height },
       ...(exportedAdj ? { adjustment: exportedAdj } : {}),
-      ...(layer.textData ? { text: exportPsdText(layer.textData, height) } : {}),
+      ...(text && !rasterize ? { text: exportPsdText(text, height) } : {}),
       // ag-psd expects opacity 0-1 (it converts to 0-255 internally).
       opacity: layer.opacity,
       hidden: !layer.visible,
@@ -544,5 +569,67 @@ export function exportPSD(doc: PaintDocument): ArrayBuffer {
     children,
   };
 
-  return writePsd(psd, { generateThumbnail: false });
+  let dpi = 300;
+  let colorProfile: 'sRGB' | 'JapanColor2001Coated' = 'sRGB';
+  if (opts) {
+    if (opts.dpi !== undefined) {
+      // ag-psd encodes resolution as a signed 16.16 fixed-point value.
+      const fixed = Number.isFinite(opts.dpi) ? Math.trunc(opts.dpi * 65536) : 0;
+      if (fixed > 0 && fixed <= 0x7fffffff) dpi = fixed / 65536;
+      else warnings.push(`無効な解像度 (${String(opts.dpi)}) のため既定の 300 DPI を使用しました。`);
+    }
+    if (opts.colorProfile !== undefined) {
+      if (opts.colorProfile === 'sRGB' || opts.colorProfile === 'JapanColor2001Coated') {
+        colorProfile = opts.colorProfile;
+      } else {
+        warnings.push(`未対応のカラープロファイル (${String(opts.colorProfile)}) のため sRGB を使用しました。`);
+      }
+    }
+    psd.imageResources = {
+      resolutionInfo: {
+        horizontalResolution: dpi,
+        horizontalResolutionUnit: 'PPI',
+        widthUnit: 'Inches',
+        verticalResolution: dpi,
+        verticalResolutionUnit: 'PPI',
+        heightUnit: 'Inches',
+      },
+      xmpMetadata:
+        '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">' +
+        '<rdf:Description rdf:about="" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" ' +
+        `photoshop:ICCProfile="${colorProfile}"/></rdf:RDF></x:xmpmeta>`,
+    };
+  }
+
+  return {
+    buffer: writePsd(psd, { generateThumbnail: false }),
+    report: {
+      width,
+      height,
+      dpi,
+      colorProfile,
+      verticalTextRasterizedCount,
+      adjustmentLayerCount,
+      maskCount,
+      warnings,
+    },
+  };
+}
+
+/**
+ * Serialise a PaintDocument to a PSD ArrayBuffer.
+ *
+ * Layer ordering: our doc.layers[0] is the BOTTOM layer.
+ * ag-psd children[0] is the TOP layer.  So we reverse on export.
+ */
+export function exportPSD(doc: PaintDocument): ArrayBuffer {
+  return buildPsd(doc).buffer;
+}
+
+/** Serialise a PaintDocument with resolution/profile metadata and a diagnostics report. */
+export function exportPSDWithReport(
+  doc: PaintDocument,
+  opts: PSDExportOptions = {},
+): PSDExportResult {
+  return buildPsd(doc, opts);
 }

@@ -6,6 +6,7 @@ import { mirrorPoints, mirrorPointsWithMeta } from './symmetry';
 import { applyDynamics, type DynamicsConfig } from './brush-dynamics';
 import { samplePressureCurve } from '../domain/pressure-curve';
 import { BLACK } from '../color/color';
+import { clamp01 } from '../core/pixel-utils';
 import { applyColorDynamics } from './brush-color-dynamics';
 import { applyDualBrush } from './dual-brush';
 import { buildupAlpha } from './airbrush';
@@ -28,6 +29,8 @@ function dabFalloff(d: number, hardness: number, pixel: boolean): number {
   const t = (d - inner) / (1 - inner);
   return 1 - (t * t * (3 - 2 * t));
 }
+
+const wetScale = (value = 100) => Number.isFinite(value) ? clamp01(value / 100) : 1;
 
 // ---------------------------------------------------------------------------
 // Wave42 ブラシダイナミクス配線 — 副作用無しの純粋ヘルパ群(US-4404)。
@@ -170,10 +173,10 @@ export type StrokeEngineArgs = [
   erase: boolean,
   symmetry: SymmetryConfig,
   dynamics: DynamicsConfig,
-  ...sources: (
-    | [baseColor?: RGBA, bg?: RGBA, readPreviewDocumentSize?: ReadPreviewSize, wetSource?: undefined]
-    | [baseColor: RGBA, bg: RGBA | undefined, readPreviewDocumentSize: ReadPreviewSize | undefined, wetSource: Uint8ClampedArray]
-  ),
+  baseColor?: RGBA,
+  bg?: RGBA,
+  readPreviewDocumentSize?: ReadPreviewSize,
+  wetSource?: Uint8ClampedArray,
 ];
 
 export class StoreStrokeEngine {
@@ -360,7 +363,7 @@ export class StoreStrokeEngine {
 
     if (this.wetSource) {
       this.preview.tintWetPreview = (data, stride, docWidth, rect) => {
-        const offset = this.wetColorOffset;
+        const offset = this.wetColorOffset ?? BLACK;
         for (let y = 0; y < rect.h; y += 1) {
           let index = (rect.y + y) * docWidth + rect.x;
           let out = y * stride * 4;
@@ -368,9 +371,9 @@ export class StoreStrokeEngine {
             if (data[out + 3] === 0) continue;
             const weight = buf.get(index, 4);
             if (weight <= 0) continue;
-            data[out] = buf.get(index, 1) / weight + (offset?.r ?? 0);
-            data[out + 1] = buf.get(index, 2) / weight + (offset?.g ?? 0);
-            data[out + 2] = buf.get(index, 3) / weight + (offset?.b ?? 0);
+            data[out] = buf.get(index, 1) / weight + offset.r;
+            data[out + 1] = buf.get(index, 2) / weight + offset.g;
+            data[out + 2] = buf.get(index, 3) / weight + offset.b;
           }
         }
       };
@@ -400,13 +403,14 @@ export class StoreStrokeEngine {
     if (px >= 0 && px < this.width && py >= 0 && py < this.height) {
       const source = this.wetSource!;
       const index = (py * this.width + px) * 4;
-      const pickup = source[index + 3] / 510;
-      if (pickup > 0) {
-        const retain = 1 - pickup;
-        pigment.r = pigment.r * retain + source[index] * pickup;
-        pigment.g = pigment.g * retain + source[index + 1] * pickup;
-        pigment.b = pigment.b * retain + source[index + 2] * pickup;
-        pigment.mass = pigment.mass * retain + pickup;
+      const pickup = source[index + 3] / 510 * wetScale(this.brush.waterColorAmount);
+      if (pickup > 0 || Number.isFinite(this.brush.waterColorStretch)) {
+        const retain = (1 - pickup) * wetScale(this.brush.waterColorStretch);
+        const deposit = pickup * wetScale(this.brush.waterColorDensity);
+        pigment.r = pigment.r * retain + source[index] * deposit;
+        pigment.g = pigment.g * retain + source[index + 1] * deposit;
+        pigment.b = pigment.b * retain + source[index + 2] * deposit;
+        pigment.mass = pigment.mass * retain + deposit;
       }
     }
     const base = dynamicColor ?? this.commitColor ?? BLACK;
@@ -469,8 +473,9 @@ export class StoreStrokeEngine {
 
   private stamp(x: number, y: number, rawPressure: number, taperFactor = 1): void {
     const pressure = this.mapPressure(rawPressure);
-    const sizePressure = this.brush.pressureSize ? Math.max(0.05, pressure) : 1;
-    const opacityPressure = this.brush.pressureOpacity ? Math.max(0.05, pressure) : 1;
+    const pressureScale = Math.max(0.05, pressure);
+    const sizePressure = this.brush.pressureSize ? pressureScale : 1;
+    const opacityPressure = this.brush.pressureOpacity ? pressureScale : 1;
     const dab = applyDynamics(
       {
         size: sizePressure * this.brush.size,
@@ -526,11 +531,7 @@ export class StoreStrokeEngine {
         ? Math.max(1, Math.min(16, Math.round(rawDensity)))
         : 1;
       // symmetry が有効な場合、各鏡映コピーへは回転角も鏡映変換して渡す(US-4004)。
-      // mode='none' は単一点 {flip:false, rotate:0} なので実回転 = rotation のまま
-      // 従来と完全一致する。
-      const metaPoints = this.symmetry.mode === 'none'
-        ? [{ x: dab.x, y: dab.y, flip: false, rotate: 0 }]
-        : mirrorPointsWithMeta(dab.x, dab.y, this.symmetry);
+      const metaPoints = mirrorPointsWithMeta(dab.x, dab.y, this.symmetry);
       for (let replica = 0; replica < metaPoints.length; replica += 1) {
         const point = metaPoints[replica];
         const color = this.wetSource ? this.wetDabColor(colorStep, replica, point.x, point.y) : dabColor;
@@ -574,9 +575,7 @@ export class StoreStrokeEngine {
     }
 
     // tip 無し経路: 従来どおり mirrorPoints のまま(バイト不変を厳守)。
-    const points = this.symmetry.mode === 'none'
-      ? [{ x: dab.x, y: dab.y }]
-      : mirrorPoints(dab.x, dab.y, this.symmetry);
+    const points = mirrorPoints(dab.x, dab.y, this.symmetry);
     for (let replica = 0; replica < points.length; replica += 1) {
       const point = points[replica];
       const color = this.wetSource ? this.wetDabColor(colorStep, replica, point.x, point.y, dabColor) : dabColor;
@@ -708,12 +707,11 @@ export class StoreStrokeEngine {
       stabilizer: 0,
       postCorrection: 0,
     };
-    const args = [
+    const replay = new StoreStrokeEngine(
       this.width, this.height, brush, this.erase, this.symmetry, this.dynamics,
-    ] as const;
-    const replay = corrected && this.wetSource && this.commitColor
-      ? new StoreStrokeEngine(...args, this.commitColor, this.bgColor ?? undefined, undefined, this.wetSource)
-      : new StoreStrokeEngine(...args, this.commitColor, this.bgColor ?? undefined);
+      this.commitColor, this.bgColor ?? undefined, undefined,
+      corrected ? this.wetSource : undefined,
+    );
     replay.sparseReplay = true;
     replay.buf = new TiledCoverageBuffer(this.width, this.height, POST_REPLAY_COVERAGE);
     // Capture begins after stabilization, so replay receives those samples directly.
@@ -774,10 +772,10 @@ export class StoreStrokeEngine {
   private taperFactorAt(distance: number, total: number, includeOut: boolean): number {
     let factor = 1;
     if (this.taperIn > 0) {
-      factor *= Math.min(1, Math.max(0, distance / this.taperIn));
+      factor *= clamp01(distance / this.taperIn);
     }
     if (includeOut && this.taperOut > 0) {
-      factor *= Math.min(1, Math.max(0, (total - distance) / this.taperOut));
+      factor *= clamp01((total - distance) / this.taperOut);
     }
     return factor;
   }
@@ -888,7 +886,7 @@ export class StoreStrokeEngine {
     for (const dab of dabs) {
       // Entry taper is already live; only the exit ramp changes at release.
       const factor = this.taperOut > 0
-        ? Math.min(1, Math.max(0, (this.strokeDistance - dab.distance) / this.taperOut))
+        ? clamp01((this.strokeDistance - dab.distance) / this.taperOut)
         : 1;
       if (factor >= 1) continue;
       changed += 1;
@@ -1004,7 +1002,7 @@ export class StoreStrokeEngine {
     const buf = this.buf;
     const erase = this.erase;
     const useColorBuf = this.commitColor !== undefined;
-    const offset = this.wetColorOffset;
+    const offset = this.wetColorOffset ?? BLACK;
     let rowStart = bounds.y * width + bounds.x;
     for (let row = 0; row < bounds.h; row += 1, rowStart += width) {
       const rowEnd = rowStart + bounds.w;
@@ -1025,9 +1023,9 @@ export class StoreStrokeEngine {
         if (useColorBuf) {
           const w = buf.get(i, 4);
           if (w > 0) {
-            cr = buf.get(i, 1) / w + (offset?.r ?? 0);
-            cg = buf.get(i, 2) / w + (offset?.g ?? 0);
-            cb = buf.get(i, 3) / w + (offset?.b ?? 0);
+            cr = buf.get(i, 1) / w + offset.r;
+            cg = buf.get(i, 2) / w + offset.g;
+            cb = buf.get(i, 3) / w + offset.b;
           }
         }
         const sa = cov;

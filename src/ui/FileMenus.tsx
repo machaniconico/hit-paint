@@ -11,9 +11,10 @@ import { hexToRgba } from '../color/color';
 import type { PaintDocument } from '../types';
 import { notifyStudio } from './studio-notify';
 import { UiIcon } from './UiIcon';
-import { isModalOpen, markMenuOpened } from './menu-popover';
+import { isModalOpen } from './menu-popover';
 import { LazyPart } from './LazyPart';
-import { addBesideActive, undoRedoWithOrder } from './layer-groups';
+import { addBesideActive } from './add-beside-active';
+import { undoRedoWithOrder } from './layer-groups';
 import {
   canConvertLayer, captureConvertTarget, convertDirection, convertTargetProblem, type ConvertTarget,
 } from './layer-convert-kind';
@@ -208,6 +209,7 @@ const resetColors = () => {
 const ZOOM_STEP = 1.25;
 const zoomBy = (factor: number) => viewAroundCenter({ zoom: useStore.getState().viewport.zoom * factor });
 
+let openSeq = 0;
 const openMenus = () => document.querySelectorAll<HTMLDetailsElement>('.menu-popover[open]');
 
 /** 開いたメニュー内の ↑↓ / Home / End。無効な項目は飛ばし、端で折り返す。 */
@@ -238,7 +240,7 @@ function Menu({ label, onClose, onOpen, children }: {
         const self = e.currentTarget;
         if (!self.open) return onClose?.();
         // Escape で最後に開いた 1 つだけ閉じられるよう、開いた順を記録する。
-        markMenuOpened(self);
+        self.dataset.openSeq = String(++openSeq);
         openMenus().forEach((other) => { if (other !== self) other.open = false; });
         onOpen?.();
       }}

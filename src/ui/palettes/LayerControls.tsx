@@ -8,7 +8,8 @@ import { selectionCombineMode, useStore, type LayerEffectKind } from '../../stat
 import { BLEND_MODES, type BlendMode, type Layer } from '../../types';
 import { useUiState } from '../use-ui-state';
 import { addToGroup, moveLayer, removeFromGroup, reorderChildren } from '../../core/group-ops';
-import { addBesideActive, applyLayerOrder, layerOrder } from '../layer-groups';
+import { addBesideActive } from '../add-beside-active';
+import { applyLayerOrder, layerOrder } from '../layer-groups';
 import { markEscapeHandled } from '../menu-popover';
 import { BLEND_LABELS } from '../blend-mode-labels';
 import { canConvertLayer, captureConvertTarget, type ConvertTarget } from '../layer-convert-kind';

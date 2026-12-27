@@ -9,14 +9,10 @@
  * 決定論: 乱数を一切使わず、入力のみから出力が一意に定まる。
  */
 
+import { clamp01 } from '../core/pixel-utils';
 import type { DualBlendMode } from '../types';
 
 export type { DualBlendMode } from '../types';
-
-/** 0..1 にクランプ。 */
-function clamp01(v: number): number {
-  return v < 0 ? 0 : v > 1 ? 1 : v;
-}
 
 /** 主αと二次サンプル s を mode に従って合成(結果は 0..1)。 */
 function blend(a: number, s: number, mode: DualBlendMode): number {

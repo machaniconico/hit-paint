@@ -3,7 +3,7 @@ import { useStore, type AppState } from '../state/store';
 import type { SelectionCombineMode } from '../tools/selection';
 import { Canvas } from './Canvas';
 import { LazyPart } from './LazyPart';
-import { addBesideActive } from './layer-groups';
+import { addBesideActive } from './add-beside-active';
 import { screenToDoc } from './screen-to-doc';
 import { gestureMode, marqueeDrag, movesBoundary, useDragSpace } from './selection-gesture-helpers';
 

@@ -45,6 +45,7 @@ import { BLEND_MODES } from '../types';
 
 import { validStrokeStyle } from './book';
 import { readCspLayers } from './csp-layers';
+import { validBalloonData } from './project';
 import { decodePreviewPng } from './hitbook-codecs';
 import { getSQL } from './sqlite';
 import { validTextOptions } from './text-data';
@@ -68,28 +69,31 @@ export async function exportCLIP(doc: PaintDocument): Promise<ArrayBuffer> {
   try {
     // Schema -------------------------------------------------------------
     db.run(
-      'CREATE TABLE hitpaint_meta (width INT, height INT, dpi REAL, name TEXT);',
+      'CREATE TABLE hitpaint_meta (width INT, height INT, dpi REAL, name TEXT, colorProfile TEXT, mannequinData TEXT);',
     );
     db.run(
       'CREATE TABLE hitpaint_layers (' +
         'idx INT, id TEXT, name TEXT, kind TEXT, visible INT, opacity REAL, blend TEXT, ' +
         'clipping INT, locked INT, w INT, h INT, rgba BLOB, mask BLOB, children TEXT, adjustment TEXT, ' +
-        'textData TEXT, vectorData TEXT, shapeData TEXT);',
+        'textData TEXT, vectorData TEXT, shapeData TEXT, balloonData TEXT, mannequinData TEXT, metadata TEXT);',
     );
 
+    const dpi = typeof doc.dpi === 'number' && Number.isFinite(doc.dpi) && doc.dpi > 0 ? doc.dpi : 300;
+    const colorProfile = typeof doc.colorProfile === 'string' && doc.colorProfile.trim()
+      ? doc.colorProfile : null;
+    const docMannequin = doc.mannequinData === undefined ? null : JSON.stringify(doc.mannequinData);
+
     // Meta (single row) --------------------------------------------------
-    db.run('INSERT INTO hitpaint_meta (width, height, dpi, name) VALUES (?, ?, ?, ?);', [
-      doc.width,
-      doc.height,
-      doc.dpi,
-      doc.name,
-    ]);
+    db.run(
+      'INSERT INTO hitpaint_meta (width, height, dpi, name, colorProfile, mannequinData) VALUES (?, ?, ?, ?, ?, ?);',
+      [doc.width, doc.height, dpi, doc.name, colorProfile, docMannequin],
+    );
 
     // Layers (in document order, bottom -> top) --------------------------
     const insertLayer = db.prepare(
       'INSERT INTO hitpaint_layers ' +
-        '(idx, id, name, kind, visible, opacity, blend, clipping, locked, w, h, rgba, mask, children, adjustment, textData, vectorData, shapeData) ' +
-        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);',
+        '(idx, id, name, kind, visible, opacity, blend, clipping, locked, w, h, rgba, mask, children, adjustment, textData, vectorData, shapeData, balloonData, mannequinData, metadata) ' +
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);',
     );
     try {
       doc.layers.forEach((layer, index) => {
@@ -106,6 +110,7 @@ export async function exportCLIP(doc: PaintDocument): Promise<ArrayBuffer> {
               layer.mask.buffer.slice(layer.mask.byteOffset, layer.mask.byteOffset + layer.mask.byteLength),
             )
           : new Uint8Array(0);
+        const { borderEffect, expressionColor, isReference, role } = layer;
         insertLayer.run([
           index,
           layer.id,
@@ -125,6 +130,9 @@ export async function exportCLIP(doc: PaintDocument): Promise<ArrayBuffer> {
           layer.textData ? JSON.stringify(layer.textData) : null,
           layer.vectorData ? JSON.stringify(layer.vectorData) : null,
           layer.shapeData ? JSON.stringify(layer.shapeData) : null,
+          layer.balloonData ? JSON.stringify(layer.balloonData) : null,
+          layer.mannequinData === undefined ? null : JSON.stringify(layer.mannequinData),
+          JSON.stringify({ borderEffect, expressionColor, isReference, role }),
         ]);
       });
     } finally {
@@ -161,25 +169,43 @@ function blobToMask(value: SqlValue): Uint8ClampedArray {
   return new Uint8ClampedArray(0);
 }
 
-/** Validate a stored blend string against the known set, falling back to normal. */
-function toBlendMode(value: SqlValue): BlendMode {
-  if (typeof value === 'string' && (BLEND_MODES as string[]).includes(value)) {
-    return value as BlendMode;
-  }
-  return 'normal';
+function parseBlendMode(value: SqlValue): BlendMode | undefined {
+  return BLEND_MODES.find((mode) => mode === value);
 }
 
-function parseChildren(value: SqlValue): string[] {
-  if (typeof value !== 'string') return [];
-  try {
-    const parsed: unknown = JSON.parse(value);
-    if (Array.isArray(parsed) && parsed.every((child) => typeof child === 'string')) {
-      return parsed;
-    }
-  } catch {
-    // Corrupt children metadata should not abort the whole import.
+function parseChildren(value: SqlValue): string[] | undefined {
+  const parsed = parseJsonValue(value);
+  if (Array.isArray(parsed) && parsed.every((child) => typeof child === 'string')) return parsed;
+}
+
+const layerRoles = [
+  'standard', 'panel-folder', 'balloon', 'screentone', 'scene3d', 'cel-folder', 'camera-folder',
+] satisfies Layer['role'][];
+
+function restoreMetadata(layer: Layer, value: SqlValue, warn: (field: string) => void): void {
+  const data = parseJsonValue(value);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return warn('metadata');
+  const { borderEffect, expressionColor, isReference, role } = data as Record<string, unknown>;
+  if (role !== undefined) {
+    const valid = layerRoles.find((item) => item === role);
+    if (valid) layer.role = valid;
+    else warn('role');
   }
-  return [];
+  if (expressionColor === 'color' || expressionColor === 'gray' || expressionColor === 'monochrome') {
+    layer.expressionColor = expressionColor;
+  } else if (expressionColor !== undefined) warn('expressionColor');
+  if (typeof isReference === 'boolean') layer.isReference = isReference;
+  else if (isReference !== undefined) warn('isReference');
+  if (borderEffect !== undefined) {
+    if (!borderEffect || typeof borderEffect !== 'object') return warn('borderEffect');
+    const { enabled, width, color } = borderEffect as Record<string, unknown>;
+    const rgba = parseRgba(color);
+    if (typeof enabled !== 'boolean' || !isFiniteNumber(width) || width < 0 ||
+        !rgba || Object.values(rgba).some((channel) => channel < 0 || channel > 255)) {
+      return warn('borderEffect');
+    }
+    layer.borderEffect = { enabled, width, color: rgba };
+  }
 }
 
 function parseAdjustment(value: SqlValue): AdjustmentSpec | null {
@@ -214,7 +240,7 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
-function parseTextColor(value: unknown): RGBA | null {
+function parseRgba(value: unknown): RGBA | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const { r, g, b, a } = value as { r?: unknown; g?: unknown; b?: unknown; a?: unknown };
   if (!isFiniteNumber(r) || !isFiniteNumber(g) || !isFiniteNumber(b) || !isFiniteNumber(a)) {
@@ -229,7 +255,7 @@ function parseTextData(value: SqlValue): TextLayerData | undefined {
     const parsed: unknown = JSON.parse(value);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
     const { text, x, y, color, pathPoints, ...options } = parsed as Record<string, unknown>;
-    const parsedColor = parseTextColor(color);
+    const parsedColor = parseRgba(color);
     if (typeof text !== 'string' || !isFiniteNumber(x) || !isFiniteNumber(y) || !parsedColor || !validTextOptions(options)) {
       return undefined;
     }
@@ -241,6 +267,20 @@ function parseTextData(value: SqlValue): TextLayerData | undefined {
       textData.pathPoints = isPointArray ? path.points : path;
     }
     return textData;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseBalloonData(value: SqlValue): Layer['balloonData'] | undefined {
+  const parsed = parseJsonValue(value);
+  return validBalloonData(parsed) ? parsed as Layer['balloonData'] : undefined;
+}
+
+function parseJsonValue(value: SqlValue): unknown {
+  if (typeof value !== 'string') return undefined;
+  try {
+    return JSON.parse(value);
   } catch {
     return undefined;
   }
@@ -314,7 +354,7 @@ function parseShapeData(value: SqlValue): ShapeData | undefined {
       if (fill === null) {
         shapeData.style.fill = null;
       } else {
-        const parsedFill = parseTextColor(fill);
+        const parsedFill = parseRgba(fill);
         if (!parsedFill) return undefined;
         shapeData.style.fill = parsedFill;
       }
@@ -326,7 +366,7 @@ function parseShapeData(value: SqlValue): ShapeData | undefined {
       } else {
         if (!stroke || typeof stroke !== 'object' || Array.isArray(stroke)) return undefined;
         const { color, width: strokeWidth } = stroke as { color?: unknown; width?: unknown };
-        const parsedStrokeColor = parseTextColor(color);
+        const parsedStrokeColor = parseRgba(color);
         if (!parsedStrokeColor || !isFiniteNumber(strokeWidth)) return undefined;
         shapeData.style.stroke = { color: parsedStrokeColor, width: strokeWidth };
       }
@@ -389,7 +429,7 @@ function parseVectorStroke(value: unknown): VectorStroke | null {
     dashArray?: unknown;
     dashOffset?: unknown;
   };
-  const parsedColor = parseTextColor(color);
+  const parsedColor = parseRgba(color);
   if (!parsedColor || !isFiniteNumber(width)) return null;
   if (!validStrokeStyle(value as Record<string, unknown>)) return null;
   const stroke: VectorStroke = { color: parsedColor, width };
@@ -424,7 +464,7 @@ function parseVectorSubpath(value: unknown): VectorSubpath | null {
     if (fill === null) {
       subpath.fill = null;
     } else {
-      const parsedFill = parseTextColor(fill);
+      const parsedFill = parseRgba(fill);
       if (!parsedFill) return null;
       subpath.fill = parsedFill;
     }
@@ -489,13 +529,30 @@ function importHitPaint(db: Database): ImportResult {
   let height = 720;
   let dpi = 72;
   let name = '無題';
-  const metaRes = db.exec('SELECT width, height, dpi, name FROM hitpaint_meta LIMIT 1;');
+  let colorProfile: string | undefined;
+  let mannequinData: unknown;
+  const hasColorProfileColumn = tableHasColumn(db, 'hitpaint_meta', 'colorProfile');
+  const hasMetaMannequinColumn = tableHasColumn(db, 'hitpaint_meta', 'mannequinData');
+  const metaRes = db.exec(
+    'SELECT width, height, dpi, name, ' +
+      (hasColorProfileColumn ? 'colorProfile' : 'NULL AS colorProfile') +
+      ', ' +
+      (hasMetaMannequinColumn ? 'mannequinData' : 'NULL AS mannequinData') +
+      ' FROM hitpaint_meta LIMIT 1;',
+  );
   if (metaRes.length > 0 && metaRes[0].values.length > 0) {
-    const [w, h, d, n] = metaRes[0].values[0];
+    const [w, h, d, n, cp, mq] = metaRes[0].values[0];
     if (typeof w === 'number') width = w;
     if (typeof h === 'number') height = h;
-    if (typeof d === 'number') dpi = d;
+    if (typeof d === 'number' && Number.isFinite(d) && d > 0) dpi = d;
+    else if (d !== null && d !== undefined) warnings.push('メタ情報の解像度が不正なため、既定値を使用します。');
     if (typeof n === 'string') name = n;
+    if (typeof cp === 'string' && cp.trim()) colorProfile = cp;
+    if (typeof mq === 'string') {
+      const parsed = parseJsonValue(mq);
+      if (parsed !== undefined) mannequinData = parsed;
+      else warnings.push('メタ情報の3D人形データが不正なため無視しました。');
+    }
   } else {
     warnings.push('メタ情報が見つからなかったため、既定のキャンバスサイズを使用します。');
   }
@@ -509,6 +566,9 @@ function importHitPaint(db: Database): ImportResult {
   const hasTextDataColumn = tableHasColumn(db, 'hitpaint_layers', 'textData');
   const hasVectorDataColumn = tableHasColumn(db, 'hitpaint_layers', 'vectorData');
   const hasShapeDataColumn = tableHasColumn(db, 'hitpaint_layers', 'shapeData');
+  const hasBalloonDataColumn = tableHasColumn(db, 'hitpaint_layers', 'balloonData');
+  const hasMetadataColumn = tableHasColumn(db, 'hitpaint_layers', 'metadata');
+  const hasLayerMannequinColumn = tableHasColumn(db, 'hitpaint_layers', 'mannequinData');
   const layerRes = db.exec(
     'SELECT id, name, ' +
       (hasKindColumn ? 'kind' : "'raster' AS kind") +
@@ -524,6 +584,11 @@ function importHitPaint(db: Database): ImportResult {
       (hasVectorDataColumn ? 'vectorData' : 'NULL AS vectorData') +
       ', ' +
       (hasShapeDataColumn ? 'shapeData' : 'NULL AS shapeData') +
+      ', ' +
+      (hasBalloonDataColumn ? 'balloonData' : 'NULL AS balloonData') +
+      ', ' +
+      (hasLayerMannequinColumn ? 'mannequinData' : 'NULL AS mannequinData') +
+      (hasMetadataColumn ? ', metadata' : ", '{}' AS metadata") +
       ' FROM hitpaint_layers ORDER BY idx ASC;',
   );
   if (layerRes.length > 0) {
@@ -546,19 +611,32 @@ function importHitPaint(db: Database): ImportResult {
         lTextData,
         lVectorData,
         lShapeData,
+        lBalloonData,
+        lMannequinData,
+        lMetadata,
       ] = row;
       const adjustment = parseAdjustment(lAdjustment);
       const kind = lKind === 'group' ? 'group' : lKind === 'adjustment' && adjustment ? 'adjustment' : 'raster';
+      const blend = parseBlendMode(lBlend);
+      const validOpacity = isFiniteNumber(lOpacity) && lOpacity >= 0 && lOpacity <= 1;
       const layer: Layer = {
         id: typeof lId === 'string' && lId ? lId : uid('layer'),
         name: typeof lName === 'string' ? lName : 'レイヤー',
         kind,
         visible: lVisible !== 0,
-        opacity: typeof lOpacity === 'number' ? lOpacity : 1,
-        blendMode: toBlendMode(lBlend),
+        opacity: validOpacity ? lOpacity : 1,
+        blendMode: blend ?? 'normal',
         locked: lLocked !== 0,
         clipping: lClipping !== 0,
       };
+      const warn = (field: string) => {
+        warnings.push(`レイヤー「${layer.name}」の ${field} が不正なため無視しました。`);
+      };
+      if (!blend) warn('blend');
+      if (!validOpacity) warn('opacity');
+      const children = parseChildren(lChildren);
+      if (!children && (lChildren !== null || (kind === 'group' && hasChildrenColumn))) warn('children');
+      restoreMetadata(layer, lMetadata, warn);
       if (kind === 'raster') {
         const pixels = blobToPixels(lRgba);
         // Guard against a size mismatch (e.g. corrupt/legacy file).
@@ -570,25 +648,34 @@ function importHitPaint(db: Database): ImportResult {
           warnings.push(`調整レイヤー「${layer.name}」の設定が不正なため、通常レイヤーとして読み込みました。`);
         }
         const textData = parseTextData(lTextData);
-        if (textData) {
-          layer.textData = textData;
-        }
         const vectorData = parseVectorData(lVectorData);
-        if (vectorData) {
-          layer.vectorData = vectorData;
-        }
         const shapeData = parseShapeData(lShapeData);
-        if (shapeData) {
-          layer.shapeData = shapeData;
+        const balloonData = parseBalloonData(lBalloonData);
+        if (textData) layer.textData = textData;
+        if (vectorData) layer.vectorData = vectorData;
+        if (shapeData) layer.shapeData = shapeData;
+        if (balloonData) layer.balloonData = balloonData;
+        if ((lTextData !== null && !textData)
+          || (lVectorData !== null && !vectorData)
+          || (lShapeData !== null && !shapeData)
+          || (lBalloonData !== null && !balloonData)) {
+          warnings.push(`レイヤー「${layer.name}」の編集用データが不正なため一部を無視しました。`);
         }
       } else if (kind === 'group') {
-        layer.children = parseChildren(lChildren);
+        layer.children = children ?? [];
       } else {
         layer.adjustment = adjustment ?? undefined;
+      }
+      if (typeof lMannequinData === 'string') {
+        const parsed = parseJsonValue(lMannequinData);
+        if (parsed !== undefined) layer.mannequinData = parsed;
+        else warnings.push(`レイヤー「${layer.name}」の3D人形データが不正なため無視しました。`);
       }
       const mask = blobToMask(lMask);
       if (mask.length === expectedMask) {
         layer.mask = mask;
+      } else if (lMask !== null && (!(lMask instanceof Uint8Array) || mask.length > 0)) {
+        warnings.push(`レイヤー「${layer.name}」のマスクデータが不正なため無視しました。`);
       }
       layers.push(layer);
     }
@@ -598,7 +685,7 @@ function importHitPaint(db: Database): ImportResult {
     // Degenerate file: hand back a blank document rather than an empty one.
     warnings.push('レイヤーが見つからなかったため、空のドキュメントを生成しました。');
     const doc = createDocument(width, height, name, dpi);
-    return { doc, warnings };
+    return { doc, warnings, fidelity: 'partial' };
   }
 
   const doc: PaintDocument = {
@@ -611,8 +698,10 @@ function importHitPaint(db: Database): ImportResult {
     // Activate the topmost layer.
     activeLayerId: layers[layers.length - 1].id,
     selection: null,
+    ...(colorProfile !== undefined ? { colorProfile } : {}),
+    ...(mannequinData !== undefined ? { mannequinData } : {}),
   };
-  return { doc, warnings };
+  return { doc, warnings, fidelity: warnings.length > 0 ? 'partial' : 'exact' };
 }
 
 /** Read a numeric value from the first row of a single-column query, if any. */
@@ -803,7 +892,7 @@ function importGenuineCsp(
   if (recovered) {
     doc.layers = recovered.layers;
     doc.activeLayerId = doc.layers[doc.layers.length - 1].id;
-    return { doc, warnings: [...warnings, ...recovered.warnings] };
+    return { doc, warnings: [...warnings, ...recovered.warnings], fidelity: 'partial' };
   }
 
   if (!needsPreviewSize) decoded = readPreview();
@@ -824,7 +913,7 @@ function importGenuineCsp(
 
   doc.layers.push(layer);
   doc.activeLayerId = layer.id;
-  return { doc, warnings };
+  return { doc, warnings, fidelity: decoded ? 'preview-only' : 'partial' };
 }
 
 const SQLITE_MAGIC = 'SQLite format 3\0';
@@ -957,6 +1046,7 @@ export async function importCLIP(buffer: ArrayBuffer): Promise<ImportResult> {
     return {
       doc: createDocument(),
       warnings: [`.clipファイルを読み込めませんでした（${message}）。空のドキュメントを生成しました。`],
+      fidelity: 'partial',
     };
   } finally {
     db?.close();

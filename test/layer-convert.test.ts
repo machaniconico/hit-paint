@@ -7,7 +7,7 @@ import { useStore } from '../src/state/store';
 import { FileMenus } from '../src/ui/FileMenus';
 import { clippingBaseIndex, rasterizeLayer, traceLayer } from '../src/ui/layer-convert-apply';
 import { captureConvertTarget, convertTargetProblem } from '../src/ui/layer-convert-kind';
-import { addBesideActive } from '../src/ui/layer-groups';
+import { addBesideActive } from '../src/ui/add-beside-active';
 import { LayerControls } from '../src/ui/palettes/LayerControls';
 import { startTimelapseCapture } from '../src/ui/timelapse-capture';
 import {

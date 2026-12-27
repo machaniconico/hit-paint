@@ -8,7 +8,8 @@ import {
   rasterizeVectorToPixels, traceRasterToVector,
   type RasterToVectorOptions, type RasterToVectorResult,
 } from '../vector/layer-convert';
-import { addBesideActive, applyLayerOrder, layerOrder } from './layer-groups';
+import { addBesideActive } from './add-beside-active';
+import { applyLayerOrder, layerOrder } from './layer-groups';
 import {
   convertDirection, convertTargetProblem, type ConvertDirection, type ConvertTarget,
 } from './layer-convert-kind';

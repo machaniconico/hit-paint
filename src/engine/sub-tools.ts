@@ -511,6 +511,7 @@ export function filterSubToolsByCategory(
 const PRESET_SPECIFIC_KEYS: readonly (keyof BrushSettings)[] = [
   'tip', 'pressureSizeCurve', 'pressureFlowCurve', 'tipAngle', 'tipFollowStroke',
   'tipAngleJitter', 'tipScatter', 'tipScatterDensity', 'colorDynamics', 'waterColor',
+  'waterColorAmount', 'waterColorDensity', 'waterColorStretch',
   'dualBrush', 'airbrushFlow', 'airbrushCeiling', 'stabilizer', 'postCorrection', 'taper',
 ];
 
@@ -625,7 +626,13 @@ function sanitizeSettings(raw: unknown): Partial<BrushSettings> {
     const value = raw[key];
     if (typeof value === 'boolean') out[key] = value;
   }
-  if (raw.waterColor === true) out.waterColor = true;
+  if (raw.waterColor === true) {
+    out.waterColor = true;
+    for (const key of ['waterColorAmount', 'waterColorDensity', 'waterColorStretch'] as const) {
+      const value = raw[key];
+      if (isFiniteNumber(value)) out[key] = clamp(value, 0, 100);
+    }
+  }
   if (raw.shape === 'round' || raw.shape === 'soft' || raw.shape === 'pixel') out.shape = raw.shape;
 
   const colorDynamics = sanitizeNumericGroup(raw.colorDynamics,

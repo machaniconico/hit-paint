@@ -52,6 +52,10 @@ function asRgba(value: unknown): RGBA | null {
 
 function brushPatchFromPayload(payload: Record<string, unknown>): Partial<BrushSettings> {
   const patch: Partial<BrushSettings> = { waterColor: Boolean(payload.waterColor) };
+  for (const key of ['waterColorAmount', 'waterColorDensity', 'waterColorStretch'] as const) {
+    const value = payload[key];
+    patch[key] = typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  }
   const shape = payload.shape;
   if (shape === 'round' || shape === 'soft' || shape === 'pixel') {
     patch.shape = shape as BrushShape;
