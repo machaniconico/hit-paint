@@ -1,3 +1,4 @@
+import type { CompositeRevision } from '../../core/gpu-compositor';
 import type { BlendMode, Layer, PaintDocument } from '../../types';
 
 export const GPU_BLEND_MODE_IDS: Readonly<Record<Exclude<BlendMode, 'pass-through'>, number>> = {
@@ -70,10 +71,19 @@ float l=d.a;if(k<=0.){outColor=d;return;}
 vec3 h=l>0.?blendC(d.rgb,r.rgb):r.rgb,i=mix(r.rgb,h,l);float p=k+l*(1.-k);
 if(p<=0.){outColor=vec4(0.);return;}outColor=vec4((i*k+d.rgb*l*(1.-k))/p,p);}`;
 
+interface LayerTexture {
+  texture: WebGLTexture;
+  pixelsRef: Uint8ClampedArray | null;
+}
+
 interface GpuResources {
   program: WebGLProgram;
   framebuffer: WebGLFramebuffer;
   textures: WebGLTexture[]; // [0]=ping, [1]=pong, [2]=source, [3]=maskR8, [4]=clipMask
+  width: number;
+  height: number;
+  layers: Map<string, LayerTexture>;
+  lastFrame?: CompositeRevision & { docId: string };
   positionBuffer: WebGLBuffer;
   position: number;
   uniforms: {
@@ -100,9 +110,9 @@ export function isBrowserWebGLAvailable(): boolean {
   return getRenderer() !== null;
 }
 
-export function createGpuComposite(doc: PaintDocument): ImageData | null {
+export function createGpuComposite(doc: PaintDocument, revision?: CompositeRevision): ImageData | null {
   try {
-    return canUseGpuPath(doc) ? compositeGpu(doc) : null;
+    return canUseGpuPath(doc) ? compositeGpu(doc, revision) : null;
   } catch {
     return null;
   }
@@ -149,8 +159,24 @@ function getRenderer(): GpuRenderer | null {
   }
 }
 
+export function disposeGpuCompositor(): void {
+  const renderer = sharedRenderer;
+  if (!renderer) return;
+  sharedRenderer = null;
+  const { canvas, gl, resources } = renderer;
+  canvas.removeEventListener('webglcontextlost', handleContextLost);
+  canvas.removeEventListener('webglcontextrestored', handleContextRestored);
+  if (!resources) return;
+  clearLayerTextures(gl, resources);
+  for (const texture of resources.textures) gl.deleteTexture(texture);
+  gl.deleteFramebuffer(resources.framebuffer);
+  gl.deleteBuffer(resources.positionBuffer);
+  gl.deleteProgram(resources.program);
+}
+
 function handleContextLost(event: Event): void {
   event.preventDefault();
+  // WebGL releases every texture on loss. Drop the handles and their pixel references.
   if (sharedRenderer) sharedRenderer.resources = null;
 }
 
@@ -158,7 +184,7 @@ function handleContextRestored(): void {
   if (sharedRenderer) sharedRenderer.resources = null;
 }
 
-function compositeGpu(doc: PaintDocument): ImageData | null {
+function compositeGpu(doc: PaintDocument, revision?: CompositeRevision): ImageData | null {
   const renderer = getRenderer();
   if (!renderer) return null;
 
@@ -193,17 +219,20 @@ function compositeGpu(doc: PaintDocument): ImageData | null {
   }
 
   try {
-    return renderDocument(gl, resources, width, height, doc);
+    const image = renderDocument(gl, resources, width, height, doc, revision);
+    resources.lastFrame = revision && { ...revision, docId: doc.id };
+    return image;
   } catch {
+    resources.lastFrame = undefined;
     if (gl.isContextLost()) renderer.resources = null;
     return null;
   }
 }
 
-function findClipBase(layers: Layer[], index: number): Uint8ClampedArray | null {
+function findClipBase(layers: Layer[], index: number): Layer | null {
   for (let k = index - 1; k >= 0; k -= 1) {
     const base = layers[k];
-    if (!base.clipping && base.pixels) return base.pixels;
+    if (!base.clipping && base.pixels) return base;
   }
   return null;
 }
@@ -214,6 +243,7 @@ function renderDocument(
   width: number,
   height: number,
   doc: PaintDocument,
+  revision?: CompositeRevision,
 ): ImageData {
   gl.useProgram(resources.program);
   gl.bindBuffer(gl.ARRAY_BUFFER, resources.positionBuffer);
@@ -224,9 +254,26 @@ function renderDocument(
   gl.disable(gl.DEPTH_TEST);
   gl.viewport(0, 0, width, height);
 
-  uploadTexture(gl, resources.textures[0], width, height, null);
-  uploadTexture(gl, resources.textures[1], width, height, null);
+  gl.activeTexture(gl.TEXTURE0);
+  ensureTextureSize(gl, resources, width, height);
+  attachFramebuffer(gl, resources.framebuffer, resources.textures[0]);
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  assertNoGlError(gl, 'WebGL backdrop clear failed');
 
+  const previous = resources.lastFrame;
+  const dirtyId = revision?.dirtyLayerId;
+  const canReuse = revision && dirtyId != null && previous?.docId === doc.id
+    && previous.pageSession === revision.pageSession && previous.rev === revision.rev - 1;
+  // Unbounded changes can mutate any pixel array in place, including hidden layers.
+  for (const [id, entry] of resources.layers) {
+    if (!canReuse || id === dirtyId) entry.pixelsRef = null;
+  }
+  // Cap VRAM as well as the number of entries on large documents.
+  const cacheLimit = revision ? Math.min(24, Math.floor((192 * 1024 ** 2) / (width * height * 4))) : 0;
+
+  // Keep a stable working set when there are more layers than cache slots.
+  let cacheSlots = cacheLimit;
   let backdropIndex = 0;
   let targetIndex = 1;
 
@@ -234,35 +281,23 @@ function renderDocument(
     const layer = doc.layers[i];
     if (!layer.visible || layer.opacity <= 0 || !layer.pixels) continue;
 
-    uploadTexture(gl, resources.textures[2], width, height, layer.pixels);
+    const source = layerTexture(gl, resources, layer.id, layer.pixels, cacheSlots > 0 ? cacheLimit : 0);
+    cacheSlots -= 1;
+    if (layer.mask) updateTexture(gl, resources, resources.textures[3], layer.mask, gl.RED);
 
-    let hasMask = false;
-    if (layer.mask) {
-      uploadR8Texture(gl, resources.textures[3], width, height, layer.mask);
-      hasMask = true;
-    }
-
-    let hasClipMask = false;
-    if (layer.clipping) {
-      const clipBase = findClipBase(doc.layers, i);
-      if (clipBase) {
-        uploadTexture(gl, resources.textures[4], width, height, clipBase);
-        hasClipMask = true;
+    const clipBase = layer.clipping ? findClipBase(doc.layers, i) : null;
+    let clipTexture: WebGLTexture | null = null;
+    if (clipBase?.pixels) {
+      const entry = resources.layers.get(clipBase.id);
+      if (entry?.pixelsRef === clipBase.pixels) {
+        clipTexture = entry.texture;
+      } else {
+        clipTexture = resources.textures[4];
+        updateTexture(gl, resources, clipTexture, clipBase.pixels, gl.RGBA);
       }
     }
 
-    renderLayer(
-      gl,
-      resources,
-      width,
-      height,
-      backdropIndex,
-      2,
-      targetIndex,
-      layer,
-      hasMask,
-      hasClipMask,
-    );
+    renderLayer(gl, resources, backdropIndex, targetIndex, layer, source, clipTexture);
     [backdropIndex, targetIndex] = [targetIndex, backdropIndex];
   }
 
@@ -357,7 +392,10 @@ function createGpuResources(gl: WebGL2RenderingContext): GpuResources {
     gl.disable(gl.BLEND);
     gl.disable(gl.DEPTH_TEST);
 
-    return { program, framebuffer, textures, positionBuffer, position, uniforms };
+    return {
+      program, framebuffer, textures, positionBuffer, position, uniforms,
+      width: 0, height: 0, layers: new Map(),
+    };
   } catch (error) {
     if (framebuffer) gl.deleteFramebuffer(framebuffer);
     if (positionBuffer) gl.deleteBuffer(positionBuffer);
@@ -396,89 +434,122 @@ function linkProgram(
   return program;
 }
 
-function uploadTexture(
-  gl: WebGL2RenderingContext,
-  texture: WebGLTexture,
-  width: number,
-  height: number,
-  pixels: ArrayBufferView | null,
+function allocateTexture(
+  gl: WebGL2RenderingContext, texture: WebGLTexture, width: number, height: number, mask = false,
 ): void {
   gl.bindTexture(gl.TEXTURE_2D, texture);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+  gl.texImage2D(gl.TEXTURE_2D, 0, mask ? gl.R8 : gl.RGBA, width, height, 0,
+    mask ? gl.RED : gl.RGBA, gl.UNSIGNED_BYTE, null);
+  assertNoGlError(gl, 'WebGL texture allocation failed');
+}
+
+function clearLayerTextures(gl: WebGL2RenderingContext, resources: GpuResources): void {
+  for (const { texture } of resources.layers.values()) gl.deleteTexture(texture);
+  resources.layers.clear();
+}
+
+function ensureTextureSize(gl: WebGL2RenderingContext, resources: GpuResources, width: number, height: number): void {
+  if (resources.width === width && resources.height === height) return;
+  resources.width = resources.height = 0;
+  clearLayerTextures(gl, resources);
+  resources.lastFrame = undefined;
+  resources.textures.forEach((texture, index) => allocateTexture(gl, texture, width, height, index === 3));
+  resources.width = width;
+  resources.height = height;
+}
+
+function updateTexture(
+  gl: WebGL2RenderingContext, resources: GpuResources, texture: WebGLTexture, pixels: ArrayBufferView, format: number,
+): void {
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, resources.width, resources.height, format, gl.UNSIGNED_BYTE, pixels);
   assertNoGlError(gl, 'WebGL texture upload failed');
 }
 
-function uploadR8Texture(
-  gl: WebGL2RenderingContext,
-  texture: WebGLTexture,
-  width: number,
-  height: number,
-  mask: Uint8Array | Uint8ClampedArray,
-): void {
-  gl.bindTexture(gl.TEXTURE_2D, texture);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  const internalFormat = gl.R8 ?? gl.LUMINANCE;
-  const format = gl.RED ?? gl.LUMINANCE;
-  gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, width, height, 0, format, gl.UNSIGNED_BYTE, mask);
-  assertNoGlError(gl, 'WebGL R8 mask upload failed');
+function layerTexture(
+  gl: WebGL2RenderingContext, resources: GpuResources, id: string, pixels: Uint8ClampedArray, limit: number,
+): WebGLTexture {
+  if (limit === 0) {
+    const scratch = resources.textures[2];
+    updateTexture(gl, resources, scratch, pixels, gl.RGBA);
+    return scratch;
+  }
+
+  const { layers } = resources;
+  let entry = layers.get(id);
+  if (!entry) {
+    if (layers.size >= limit) {
+      const [oldestId, oldest] = layers.entries().next().value!;
+      layers.delete(oldestId);
+      oldest.pixelsRef = null;
+      entry = oldest;
+    } else {
+      const texture = required(gl.createTexture());
+      try {
+        allocateTexture(gl, texture, resources.width, resources.height);
+      } catch (error) {
+        gl.deleteTexture(texture);
+        throw error;
+      }
+      entry = { texture, pixelsRef: null };
+    }
+  }
+
+  layers.delete(id);
+  layers.set(id, entry);
+  if (entry.pixelsRef !== pixels) {
+    updateTexture(gl, resources, entry.texture, pixels, gl.RGBA);
+    entry.pixelsRef = pixels;
+  }
+  return entry.texture;
+}
+
+function attachFramebuffer(gl: WebGL2RenderingContext, framebuffer: WebGLFramebuffer, texture: WebGLTexture): void {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+  ensureFramebuffer(gl);
 }
 
 function renderLayer(
   gl: WebGL2RenderingContext,
   resources: GpuResources,
-  width: number,
-  height: number,
   backdropIndex: number,
-  sourceIndex: number,
   targetIndex: number,
   layer: Layer,
-  hasMask: boolean,
-  hasClipMask: boolean,
+  source: WebGLTexture,
+  clipTexture: WebGLTexture | null,
 ): void {
-  const { framebuffer, program, textures, uniforms } = resources;
-  gl.useProgram(program);
-  gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
-  gl.framebufferTexture2D(
-    gl.FRAMEBUFFER,
-    gl.COLOR_ATTACHMENT0,
-    gl.TEXTURE_2D,
-    textures[targetIndex],
-    0,
-  );
-  ensureFramebuffer(gl);
+  const { framebuffer, textures, uniforms } = resources;
+  attachFramebuffer(gl, framebuffer, textures[targetIndex]);
 
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, textures[backdropIndex]);
   gl.uniform1i(uniforms.backdrop, 0);
 
   gl.activeTexture(gl.TEXTURE1);
-  gl.bindTexture(gl.TEXTURE_2D, textures[sourceIndex]);
+  gl.bindTexture(gl.TEXTURE_2D, source);
   gl.uniform1i(uniforms.source, 1);
 
-  if (hasMask) {
+  if (layer.mask) {
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, textures[3]);
     gl.uniform1i(uniforms.mask, 2);
   }
-  if (hasClipMask) {
+  if (clipTexture) {
     gl.activeTexture(gl.TEXTURE3);
-    gl.bindTexture(gl.TEXTURE_2D, textures[4]);
+    gl.bindTexture(gl.TEXTURE_2D, clipTexture);
     gl.uniform1i(uniforms.clipMask, 3);
   }
 
   gl.uniform1f(uniforms.opacity, layer.opacity);
   gl.uniform1i(uniforms.blendMode, blendModeId(layer.blendMode));
-  gl.uniform1i(uniforms.hasMask, hasMask ? 1 : 0);
-  gl.uniform1i(uniforms.hasClipMask, hasClipMask ? 1 : 0);
+  gl.uniform1i(uniforms.hasMask, layer.mask ? 1 : 0);
+  gl.uniform1i(uniforms.hasClipMask, clipTexture ? 1 : 0);
 
-  gl.viewport(0, 0, width, height);
   gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   assertNoGlError(gl, 'WebGL draw failed');
 }
@@ -490,9 +561,7 @@ function readImageData(
   texture: WebGLTexture,
   framebuffer: WebGLFramebuffer,
 ): ImageData {
-  gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
-  ensureFramebuffer(gl);
+  attachFramebuffer(gl, framebuffer, texture);
 
   const pixels = new Uint8Array(width * height * 4);
   gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);

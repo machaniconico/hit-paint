@@ -7,6 +7,7 @@ import { pickFile } from '../../io/files';
 import { snapshotCurrentTimelineFrame } from '../../state/slices/animation-slice';
 import { useStore } from '../../state/store';
 import type { Viewport } from '../../types';
+import { resolveCameraPreviewViewport } from '../viewport-zoom';
 
 interface AudioDraft {
   offset: string;
@@ -286,32 +287,10 @@ function useCameraPreview(docId: string, active: boolean, pose: CameraPose) {
     if (!base) return;
     const { doc, setViewport } = useStore.getState();
     const stage = document.querySelector('.stage');
-    const stageWidth = stage?.clientWidth ?? 0;
-    const stageHeight = stage?.clientHeight ?? 0;
-    const centerX = doc.width / 2;
-    const centerY = doc.height / 2;
-    const baseCos = Math.cos(base.rotation);
-    const baseSin = Math.sin(base.rotation);
-    const minZoom = 0.05;
-    const validBaseZoom = Number.isFinite(base.zoom) && base.zoom > 0;
-    const baseZoom = validBaseZoom ? base.zoom : minZoom;
-    const hasStageSize = stageWidth > 0 && stageHeight > 0;
-    const cx = hasStageSize ? stageWidth / 2 : base.panX + (centerX * baseCos - centerY * baseSin) * baseZoom;
-    const cy = hasStageSize ? stageHeight / 2 : base.panY + (centerX * baseSin + centerY * baseCos) * baseZoom;
-    const candidateZoom = validBaseZoom ? baseZoom * pose.zoom : minZoom;
-    const targetZoom = Number.isFinite(candidateZoom) && candidateZoom > 0 ? candidateZoom : minZoom;
-    const lowerBound = baseZoom < minZoom ? Math.min(minZoom, targetZoom) : minZoom;
-    const zoom = Math.min(32, Math.max(lowerBound, targetZoom));
-    const rotation = base.rotation - (pose.rotationDeg * Math.PI) / 180;
-    const cos = Math.cos(rotation);
-    const sin = Math.sin(rotation);
-    const targetX = centerX + pose.x;
-    const targetY = centerY + pose.y;
-    setViewport({
-      zoom, rotation,
-      panX: cx - (targetX * cos - targetY * sin) * zoom,
-      panY: cy - (targetX * sin + targetY * cos) * zoom,
-    });
+    setViewport(resolveCameraPreviewViewport(base, pose, doc, {
+      width: stage?.clientWidth ?? 0,
+      height: stage?.clientHeight ?? 0,
+    }));
   }, [active, docId, pose]);
 }
 

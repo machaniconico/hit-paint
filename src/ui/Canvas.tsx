@@ -11,6 +11,7 @@ import { polygonMask } from '../tools/marquee';
 import { gestureMode, marqueeDrag, movesBoundary, useDragSpace } from './selection-gesture-helpers';
 import type { PointerSample, RGBA } from '../types';
 import { screenToDoc } from './screen-to-doc';
+import { MAX_ZOOM, MIN_ZOOM } from './viewport-zoom';
 
 type Gesture =
   | { type: 'move' | 'boundary'; startX: number; startY: number; lastX: number; lastY: number }
@@ -165,7 +166,8 @@ export function Canvas() {
     const canReuse = gpuReadyRef.current && previous?.rev === rev - 1
       && previous.docId === doc.id && previous.pageSession === pageSession
       && previous.presenter === presenter && previous.gpuCtxRev === gpuCtxRev;
-    const dirtyRect = canReuse ? (pending?.rev === rev ? pending.rect : getDirtyRectHint(rev, doc)) : null;
+    const dirtyHint = getDirtyRectHint(rev, doc);
+    const dirtyRect = canReuse ? (pending?.rev === rev ? pending.rect : dirtyHint) : null;
     lastPresentation.current = { presenter, docId: doc.id, pageSession, gpuCtxRev, rev };
     gpuReadyRef.current = presenter?.setDocument(doc, doc.activeLayerId, dirtyRect) ?? false;
     if (gpuReadyRef.current) return;
@@ -175,7 +177,9 @@ export function Canvas() {
     off.height = doc.height;
     const octx = off.getContext('2d')!;
     // Only use the readback compositor after settling without a presenter.
-    octx.putImageData(presenter === null ? compositeAuto(doc) : createCanvasImageData(composite(doc)), 0, 0);
+    octx.putImageData(presenter === null ? compositeAuto(doc, {
+      rev, pageSession, dirtyLayerId: dirtyHint ? doc.activeLayerId : null,
+    }) : createCanvasImageData(composite(doc)), 0, 0);
     // The display effect runs after recomposition.
   }, [doc.id, doc.width, doc.height, doc.layers, doc.activeLayerId, rev, presenter, gpuCtxRev, pageSession]);
 
@@ -237,6 +241,7 @@ export function Canvas() {
         } else {
           writeCoverageRgba(image.data, image.width, rect, color, st.engine.coverage, 0, 0, doc.width, doc.height);
         }
+        st.engine.tintWetPreview?.(image.data, image.width, doc.width, rect);
         const preview = tmp.getContext('2d')!;
         if (w < scratch.w || h < scratch.h) preview.clearRect(0, 0, scratch.w, scratch.h);
         scratch.w = w;
@@ -527,7 +532,7 @@ export function Canvas() {
 
   const onWheel = (e: React.WheelEvent) => {
     const factor = e.deltaY < 0 ? 1.1 : 1 / 1.1;
-    const z = Math.min(32, Math.max(Math.min(0.05, viewport.zoom), viewport.zoom * factor));
+    const z = Math.min(MAX_ZOOM, Math.max(Math.min(MIN_ZOOM, viewport.zoom), viewport.zoom * factor));
     setViewport({ zoom: z });
   };
 
