@@ -384,7 +384,7 @@ describe('Canvas pixel history', () => {
       expect(pixels()[offset]).toBe(255);
       expectUpload(() => store.redo(), fullRect);
       expect(pixels()[offset]).toBe(12);
-      expect(Object.keys(useStore.getState())).toHaveLength(171);
+      expect(Object.keys(useStore.getState())).toHaveLength(172);
     } finally {
       dispose();
     }
