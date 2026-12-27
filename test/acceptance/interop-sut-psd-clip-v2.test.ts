@@ -178,8 +178,9 @@ describe('PSD export diagnostics', () => {
 
     const { buffer, report } = exportPSDWithReport(doc, { dpi: 600 });
     expect(report).toEqual({
-      width: 24, height: 24, dpi: 600, colorProfile: 'sRGB',
-      verticalTextRasterizedCount: 1, adjustmentLayerCount: 1, maskCount: 1,
+      width: 24, height: 24, dpi: 600, colorProfile: 'sRGB', colorMode: 'rgb',
+      verticalTextRasterizedCount: 1, verticalTextEditableCount: 0,
+      adjustmentLayerCount: 1, maskCount: 1, smartObjectCount: 0,
       warnings: [expect.stringMatching(/縦書き.*Vertical title/)],
     });
     const psd = readPsd(buffer, { useImageData: true });
