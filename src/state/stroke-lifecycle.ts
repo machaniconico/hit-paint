@@ -289,18 +289,19 @@ export function createStrokeLifecycle(
           engine.commit(pixels, st.color, doc.selection?.mask ?? null, !coverageExposed);
           const b = !before && engine.width === doc.width && engine.getBounds();
           const stride = doc.width * 4;
+          const rect = b ? { x: b.x, y: b.y, width: b.w, height: b.h }
+            : { x: 0, y: 0, width: doc.width, height: doc.height };
           const command = rasterStrokeCommand(
             owner, layerId, engine.isErase() ? '消しゴム' : 'ブラシ',
             source ?? layer.pixels, pixels, source && !coverageExposed ? parkSnapshot : undefined, !source,
-            b ? { x: b.x, y: b.y, width: b.w, height: b.h }
-              : { x: 0, y: 0, width: doc.width, height: doc.height },
+            rect,
             b ? { start: Math.max(0, b.y) * stride, end: Math.min(doc.height, b.y + b.h) * stride } : undefined,
           );
           const publication = prepareHistoryPublication(set, pageHistory, {
             doc: withLayerPatch(doc, layer, { pixels }),
             isStroking: false,
             rev: rev + 1,
-          });
+          }, { dirtyRect: { layerId, rect } });
           pageHistory.push(command, publication);
           return;
         }

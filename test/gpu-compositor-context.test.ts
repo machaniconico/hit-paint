@@ -49,7 +49,7 @@ it('reuses the WebGL renderer and falls back to CPU until a lost context restore
       return error;
     },
     getParameter: (name: string) => name === 'MAX_VIEWPORT_DIMS' ? [1024, 512] : 1024,
-    texImage2D: () => {
+    texSubImage2D: () => {
       if (failUpload) {
         gpuError = 'OUT_OF_MEMORY';
         failUpload = false;
