@@ -46,6 +46,7 @@ const classification: Record<keyof Callable<AppState>, Classification> = {
   clearSelection: 'mutating-sync',
   closePenPath: 'mutating-sync',
   commitEdit: 'mutating-sync',
+  commitStoryBook: 'mutating-sync',
   commitPenPath: 'mutating-sync',
   createTextLayerAt: 'mutating-sync',
   cropToSelection: 'mutating-sync',

@@ -438,6 +438,8 @@ export interface BrushSettings {
   pressureSizeCurve?: PressureCurve | null;
   /** 筆圧→flow 倍率カーブ(.sut)。なければ素通り。 */
   pressureFlowCurve?: PressureCurve | null;
+  /** 筆圧応答カーブ(UI エディタ用)。未指定はリニア。 */
+  pressureCurve?: PressureCurve | null;
   /** tip の基準回転(ラジアン)。 */
   tipAngle?: number;
   /** tip をストローク進行方向へ追従回転させる。 */
@@ -455,7 +457,7 @@ export interface BrushSettings {
    */
   colorDynamics?: ColorDynamicsConfig | null;
   /** Pick up pigment from the raster layer while making a stroke. */
-  waterColor?: true;
+  waterColor?: boolean;
   /**
    * デュアルブラシ(US-4402/4404)。tip ブラシのαバッファを二次テクスチャで変調する。
    * undefined なら無変調(従来どおり)。secondary は行優先 0..1 の Float32Array。

@@ -14,11 +14,11 @@ import { isTauriDesktop } from '../../platform/browser/tauri-bridge';
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type SetStateAction } from 'react';
 import { useStore } from '../../state/store';
 import { cloneLayerSnapshots } from '../../state/layer-snapshots';
-import { createRasterLayer, uid } from '../../core/document';
+import { createAdjustmentLayer, createRasterLayer, uid } from '../../core/document';
 import { clearCurrentFile } from '../desktop-session';
 import { notifyStudio } from '../studio-notify';
 import { blendLabel } from '../blend-mode-labels';
-import { BLEND_MODES, type BlendMode, type Layer, type PaintDocument, type RGBA, type VectorLayerData } from '../../types';
+import { BLEND_MODES, type AdjustmentSpec, type BlendMode, type GradientMapStop, type Layer, type PaintDocument, type RGBA, type VectorLayerData } from '../../types';
 import type { ScreentoneShape } from '../../domain/manga/screentone';
 import type { PanelTemplateId, RectPanel } from '../../domain/manga/panel-auto-layout';
 import type { BalloonBodyShape, BalloonSpec, BalloonTailStyle } from '../../domain/manga/balloon';
@@ -27,6 +27,7 @@ import type { Mesh3D } from '../../domain/scene3d/mesh-loader';
 import type { Camera3DSpec } from '../../domain/scene3d/perspective-ruler';
 import type { ExpressionColorMode } from '../../domain/workflow/layer-expression';
 import type { AutoActionSet } from '../../domain/workflow/auto-action';
+import type { AssetItem } from '../../domain/workflow/asset-library';
 import type { VectorEraserMode } from '../../vector/vector-eraser';
 import type { TimelapseRecorder } from '../../domain/workflow/timelapse';
 import { registerCanvasRulerBridge } from '../Canvas';
@@ -35,6 +36,9 @@ import { isValidPageSize } from '../../io/book';
 import { loadHitbookAtomic, prepareHitbookSave, savePreparedHitbookAtomic } from '../../io/opfs-storage';
 import { openBrowserHitbookStorage, type BrowserSavedHitbook } from '../../platform/browser/opfs-hitbook';
 import { SubToolPalette } from './SubToolPalette';
+import { PressureCurveEditor } from './PressureCurveEditor';
+import { StoryEditorPanel, useStoryDrafts } from './StoryEditorPanel';
+import { AssetLibraryPanel } from './AssetLibraryPanel';
 import { ANIM_RATES, AnimExControls, applyCameraPoseToRgba, getAnimAudioClip, getAnimSession } from './AnimExControls';
 import { evaluateCamera2D } from '../../domain/anim/camera2d';
 import { AUDIO_SAMPLE_RATE, renderMixedAudioTimeline } from '../../domain/anim/audio-sync';
@@ -270,6 +274,12 @@ function rectangularPanels(panels: PanelPolygon[]): RectPanel[] {
   return rectangles;
 }
 
+interface SubViewReference {
+  readonly id: string;
+  readonly name: string;
+  readonly canvas: HTMLCanvasElement;
+}
+
 export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   // 保存済みレイアウトから初期プリセット/タブを復元(不正値は loadWorkspaceLayout が既定へ回復)
   const [workspacePreset, setWorkspacePreset] = useState<WorkspacePresetId>(() => loadWorkspaceLayout().presetId);
@@ -325,8 +335,6 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   const [handlesVisible, setHandlesVisible] = useState(true);
   const draggingHandleRef = useRef<CanvasHandle | null>(null);
   const panelsRef = useRef<RectPanel[]>([]);
-  const [storySearch, setStorySearch] = useState('');
-  const [storyReplace, setStoryReplace] = useState('');
 
   // Perspective Ruler Snap & 3D Mannequin / OBJ Mesh
   const [perspSnapOn, setPerspSnapOn] = useState(false);
@@ -365,7 +373,15 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
 
   // Sub View Reference Image & Eyedropper
   const subViewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const subViewDragRef = useRef<{ startX: number; startY: number; panX: number; panY: number; moved: boolean } | null>(null);
+  const subViewSuppressClickRef = useRef(false);
   const [subViewLoaded, setSubViewLoaded] = useState(false);
+  const [subViewReferences, setSubViewReferences] = useState<SubViewReference[]>([]);
+  const [activeSubViewId, setActiveSubViewId] = useState<string | null>(null);
+  const [subViewZoom, setSubViewZoom] = useState(1);
+  const [subViewFlipX, setSubViewFlipX] = useState(false);
+  const [subViewPanX, setSubViewPanX] = useState(0);
+  const [subViewPanY, setSubViewPanY] = useState(0);
 
   // Animation EX controls
   const [animFpsChoice, setAnimFpsChoice] = useState<keyof typeof ANIM_RATES>('24');
@@ -404,6 +420,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
 
   const doc = useStore((s) => s.doc);
   const project = useStore((s) => s.project);
+  const storyDrafts = useStoryDrafts(project.id);
   const timeline = useStore((s) => s.timeline);
   const brush = useStore((s) => s.brush);
   const primary = useStore((s) => s.primary);
@@ -1132,17 +1149,6 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
     setStatusMsg(kind === 'focus' ? '集中線を生成しました' : '流線を生成しました');
   };
 
-  const handleStoryReplace = async () => {
-    if (!storySearch) return;
-    const { replaceStoryText } = await import('../../domain/manga/story-editor');
-    const { book, updatedCount } = replaceStoryText(project, storySearch, storyReplace);
-    if (updatedCount > 0) {
-      const active = book.pages.find((p) => p.id === book.activePageId) ?? book.pages[0];
-      useStore.setState((s) => ({ project: book, doc: active, rev: s.rev + 1 }));
-    }
-    setStatusMsg(`ストーリー一括置換: ${updatedCount}件更新`);
-  };
-
   // --- Wave 3: 3D Mannequin Pose -> Software G-Buffer -> LT Line & Tone ---
   const handleRun3dLt = async (outputMode: 'line' | 'tone') => {
     // 読み込みを待つ間に別のドキュメントへ移ったら、何も変更しない。
@@ -1298,41 +1304,30 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   };
 
   // --- Gap 1: Non-destructive Adjustment Layer & Liquify ---
+  const addAdjustmentLayer = (spec: AdjustmentSpec, name: string) => {
+    const layer = createAdjustmentLayer(spec.type, spec.opts, name);
+    layer.adjustment = spec;
+    useStore.setState((s) => ({
+      doc: { ...s.doc, layers: [...s.doc.layers, layer], activeLayerId: layer.id },
+      rev: s.rev + 1,
+    }));
+  };
+
   const handleAddAdjustmentLayer = (kind: 'tone-curve' | 'gradient-map' | 'hue-saturation') => {
-    const id = `adj-${Date.now()}`;
-    const spec = kind === 'tone-curve'
-      ? { type: 'tone-curve' as const, curvePoints: [[0, 0], [96, 128], [255, 255]] as Array<[number, number]> }
+    const spec: AdjustmentSpec = kind === 'tone-curve'
+      ? { type: kind, curvePoints: [[0, 0], [96, 128], [255, 255]] }
       : kind === 'gradient-map'
         ? {
-            type: 'gradient-map' as const,
+            type: kind,
             gradientStops: [
               { pos: 0, r: 22, g: 18, b: 56 },
               { pos: 0.55, r: 196, g: 92, b: 120 },
               { pos: 1, r: 255, g: 244, b: 214 },
             ],
           }
-        : { type: 'hue-saturation' as const, opts: { hue: 15, saturation: 20 } };
-    useStore.setState((s) => ({
-      doc: {
-        ...s.doc,
-        layers: [
-          ...s.doc.layers,
-          {
-            id,
-            name: kind === 'tone-curve' ? 'トーンカーブ補正' : kind === 'gradient-map' ? 'グラデーションマップ' : '色相・彩度補正',
-            kind: 'adjustment',
-            visible: true,
-            opacity: 1,
-            blendMode: 'normal',
-            locked: false,
-            clipping: false,
-            adjustment: spec,
-          },
-        ],
-        activeLayerId: id,
-      },
-      rev: s.rev + 1,
-    }));
+        : { type: kind, opts: { hue: 15, saturation: 20 } };
+    const name = kind === 'tone-curve' ? 'トーンカーブ補正' : kind === 'gradient-map' ? 'グラデーションマップ' : '色相・彩度補正';
+    addAdjustmentLayer(spec, name);
     setStatusMsg(`非破壊・色調補正レイヤーを追加 (${kind})`);
   };
 
@@ -1367,6 +1362,43 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
     const { camDistM, camYawDeg, camPitchDeg, camFovDeg, ...body } = sanitizeMannequinPose(pose);
     setMannequinBodyPose(body);
     setMannequinCamera({ camDistM, camYawDeg, camPitchDeg, camFovDeg });
+  };
+
+  const handleApplyAsset = ({ name, category, payload }: AssetItem): boolean => {
+    if (category === 'tone') {
+      const { lpi, density, angle, shape } = payload;
+      if (typeof lpi !== 'number' || lpi < 10 || lpi > 150
+        || typeof density !== 'number' || density < 0 || density > 1
+        || typeof angle !== 'number' || angle < 0 || angle > 90
+        || (shape !== 'circle' && shape !== 'line' && shape !== 'cross' && shape !== 'noise')) return false;
+      setToneLpi(lpi);
+      setToneDensity(density);
+      setToneAngle(angle);
+      setToneShape(shape);
+      return true;
+    }
+    if (category === 'gradient') {
+      if (!Array.isArray(payload.stops)) return false;
+      const gradientStops: GradientMapStop[] = [];
+      for (const stop of payload.stops) {
+        const { position, color } = stop ?? {};
+        if (typeof position !== 'number' || position < 0 || position > 1
+          || !Array.isArray(color) || color.length !== 3
+          || !color.every((channel) => typeof channel === 'number' && channel >= 0 && channel <= 255)) return false;
+        const [r, g, b] = color;
+        gradientStops.push({ pos: position, r, g, b });
+      }
+      if (gradientStops.length < 2) return false;
+      addAdjustmentLayer({ type: 'gradient-map', gradientStops }, name);
+      return true;
+    }
+    if (category === 'pose') {
+      const { armLeftDeg, armRightDeg, headTiltDeg } = payload;
+      if (typeof armLeftDeg !== 'number' || typeof armRightDeg !== 'number' || typeof headTiltDeg !== 'number') return false;
+      applyPosePreset({ ...mannequinCamera, armLeftDeg, armRightDeg, headTiltDeg });
+      return true;
+    }
+    return false;
   };
 
   const setArmPose = (hand: 'handL' | 'handR', degrees: number) => {
@@ -1596,19 +1628,37 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   };
 
   // --- Sub View Reference Image & Click-to-Eyedropper ---
-  const handleDrawDemoSubView = () => {
+  const showSubViewReference = (reference: SubViewReference) => {
     const canvas = subViewCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas?.getContext('2d');
+    if (canvas && ctx) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(reference.canvas, 0, 0, canvas.width, canvas.height);
+    }
+    setActiveSubViewId(reference.id);
+    setSubViewLoaded(true);
+  };
+
+  const addSubViewReference = (reference: SubViewReference) => {
+    setSubViewReferences((previous) => [...previous, reference]);
+    showSubViewReference(reference);
+  };
+
+  const handleDrawDemoSubView = () => {
+    const source = document.createElement('canvas');
+    source.width = 160;
+    source.height = 96;
+    const ctx = source.getContext('2d');
     if (!ctx) return;
     const palette = ['#e63946', '#f4a261', '#e9c46a', '#2a9d8f', '#457b9d', '#1d3557', '#ffcdb2', '#b5838d'];
-    const cellW = canvas.width / 4;
-    const cellH = canvas.height / 2;
+    const cellW = source.width / 4;
+    const cellH = source.height / 2;
     palette.forEach((hex, idx) => {
       ctx.fillStyle = hex;
       ctx.fillRect((idx % 4) * cellW, Math.floor(idx / 4) * cellH, cellW, cellH);
     });
-    setSubViewLoaded(true);
+    const index = subViewReferences.length + 1;
+    addSubViewReference({ id: uid('subref'), name: `参照色票 ${index}`, canvas: source });
     setStatusMsg('サブビュー: テスト参照パレット表示 (クリックでスポイト)');
   };
 
@@ -1620,26 +1670,85 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
     const url = URL.createObjectURL(blob);
     const img = new Image();
     img.onload = () => {
-      const canvas = subViewCanvasRef.current;
-      const ctx = canvas?.getContext('2d');
-      if (canvas && ctx) {
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        setSubViewLoaded(true);
+      URL.revokeObjectURL(url);
+      const source = document.createElement('canvas');
+      source.width = 160;
+      source.height = 96;
+      const ctx = source.getContext('2d');
+      if (ctx) {
+        ctx.clearRect(0, 0, source.width, source.height);
+        ctx.drawImage(img, 0, 0, source.width, source.height);
+        addSubViewReference({ id: uid('subref'), name: picked.name, canvas: source });
         setStatusMsg(`サブビュー読込: ${picked.name}`);
       }
+    };
+    img.onerror = () => {
       URL.revokeObjectURL(url);
+      setStatusMsg('サブビュー画像を読み込めませんでした。別の画像をお試しください。');
     };
     img.src = url;
   };
 
+  const handleSelectSubViewReference = (reference: SubViewReference) => {
+    showSubViewReference(reference);
+    setStatusMsg(`サブビュー切替: ${reference.name}`);
+  };
+
+  const changeSubViewZoom = (delta: number) => {
+    setSubViewZoom((current) => Math.min(4, Math.max(0.5, Math.round((current + delta) * 100) / 100)));
+  };
+
+  const resetSubViewTransform = () => {
+    setSubViewZoom(1);
+    setSubViewFlipX(false);
+    setSubViewPanX(0);
+    setSubViewPanY(0);
+  };
+
+  const handleSubViewPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    subViewDragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      panX: subViewPanX,
+      panY: subViewPanY,
+      moved: false,
+    };
+    subViewSuppressClickRef.current = false;
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+  };
+
+  const handleSubViewPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const drag = subViewDragRef.current;
+    if (!drag) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (!drag.moved && Math.hypot(dx, dy) < 3) return;
+    drag.moved = true;
+    setSubViewPanX(drag.panX + dx);
+    setSubViewPanY(drag.panY + dy);
+  };
+
+  const handleSubViewPointerUp = () => {
+    const drag = subViewDragRef.current;
+    if (drag?.moved) subViewSuppressClickRef.current = true;
+    subViewDragRef.current = null;
+  };
+
   const handleSubViewPick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (subViewSuppressClickRef.current) {
+      subViewSuppressClickRef.current = false;
+      return;
+    }
     const canvas = subViewCanvasRef.current;
     const ctx = canvas?.getContext('2d');
     if (!canvas || !ctx || typeof ctx.getImageData !== 'function') return;
+    // The transformed canvas rect already includes pan and zoom, but not axis direction.
     const rect = canvas.getBoundingClientRect();
-    const x = Math.max(0, Math.min(canvas.width - 1, Math.floor(((e.clientX - rect.left) / Math.max(1, rect.width)) * canvas.width)));
-    const y = Math.max(0, Math.min(canvas.height - 1, Math.floor(((e.clientY - rect.top) / Math.max(1, rect.height)) * canvas.height)));
+    if (!rect.width || !rect.height) return;
+    const dx = subViewFlipX ? rect.right - e.clientX : e.clientX - rect.left;
+    const dy = e.clientY - rect.top;
+    const x = Math.max(0, Math.min(canvas.width - 1, Math.floor(dx * canvas.width / rect.width)));
+    const y = Math.max(0, Math.min(canvas.height - 1, Math.floor(dy * canvas.height / rect.height)));
     const px = ctx.getImageData(x, y, 1, 1).data;
     if (px[3] === 0) return;
     setPrimary({ r: px[0], g: px[1], b: px[2], a: 255 });
@@ -1854,6 +1963,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
                 value={brush.postCorrection ?? 0}
                 onChange={(e) => setBrush({ postCorrection: Number(e.target.value) })}
               />
+              <PressureCurveEditor />
               <label className="ex-row">
                 <span>水彩混色</span>
                 <input
@@ -2054,25 +2164,71 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
 
             <div className="ex-card">
               <h4>サブビュー (参照画像スポイト)</h4>
-              <canvas
-                ref={subViewCanvasRef}
-                width={160}
-                height={96}
-                aria-label="サブビュー参照画像"
-                onClick={handleSubViewPick}
+              <div
                 style={{
+                  boxSizing: 'content-box',
+                  position: 'relative',
                   width: '100%',
                   height: 96,
+                  overflow: 'hidden',
                   background: 'var(--studio-bg)',
                   border: '1px solid var(--studio-border)',
-                  cursor: subViewLoaded ? 'crosshair' : 'default',
-                  display: 'block',
                 }}
-              />
+              >
+                <canvas
+                  ref={subViewCanvasRef}
+                  width={160}
+                  height={96}
+                  aria-label="サブビュー参照画像"
+                  onClick={handleSubViewPick}
+                  onPointerDown={handleSubViewPointerDown}
+                  onPointerMove={handleSubViewPointerMove}
+                  onPointerUp={handleSubViewPointerUp}
+                  onPointerCancel={handleSubViewPointerUp}
+                  style={{
+                    width: '100%',
+                    height: 96,
+                    cursor: subViewLoaded ? 'crosshair' : 'default',
+                    display: 'block',
+                    transform: `translate(${subViewPanX}px, ${subViewPanY}px) scale(${subViewZoom * (subViewFlipX ? -1 : 1)}, ${subViewZoom})`,
+                    transformOrigin: 'center',
+                    touchAction: 'none',
+                  }}
+                />
+              </div>
               <div className="ex-row">
+                <button type="button" className="ex-btn" title="縮小" onClick={() => changeSubViewZoom(-0.25)}>-</button>
+                <span className="ex-status tabular-nums">ズーム: {Math.round(subViewZoom * 100)}%</span>
+                <button type="button" className="ex-btn" title="拡大" onClick={() => changeSubViewZoom(0.25)}>+</button>
+                <button type="button" className="ex-btn" title="表示リセット" onClick={resetSubViewTransform}>リセット</button>
+              </div>
+              <div className="ex-row">
+                <button
+                  type="button"
+                  className={subViewFlipX ? 'ex-btn primary' : 'ex-btn'}
+                  aria-pressed={subViewFlipX}
+                  onClick={() => setSubViewFlipX((value) => !value)}
+                >
+                  左右反転
+                </button>
                 <button type="button" className="ex-btn" onClick={() => reportRejection(handleLoadSubViewImage())}>画像読込</button>
                 <button type="button" className="ex-btn" onClick={handleDrawDemoSubView}>参照色票</button>
               </div>
+              {subViewReferences.length > 0 && (
+                <div className="ex-row" style={{ flexWrap: 'wrap', gap: 4 }}>
+                  {subViewReferences.map((reference) => (
+                    <button
+                      key={reference.id}
+                      type="button"
+                      className={activeSubViewId === reference.id ? 'ex-btn primary' : 'ex-btn'}
+                      aria-pressed={activeSubViewId === reference.id}
+                      onClick={() => handleSelectSubViewReference(reference)}
+                    >
+                      {reference.name}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           </>
         )}
@@ -2326,12 +2482,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
               </div>
             </div>
 
-            <div className="ex-card">
-              <h4>ストーリーエディター (全P一括置換)</h4>
-              <input type="text" placeholder="検索語" value={storySearch} onChange={(e) => setStorySearch(e.target.value)} />
-              <input type="text" placeholder="置換後" value={storyReplace} onChange={(e) => setStoryReplace(e.target.value)} />
-              <button type="button" className="ex-btn" onClick={() => reportRejection(handleStoryReplace())}>全ページ一括置換</button>
-            </div>
+            <StoryEditorPanel storyDrafts={storyDrafts} />
 
             <div className="ex-card">
               <h4>作品保存・CMYK印刷PDF (.hitbook)</h4>
@@ -2354,6 +2505,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
 
         {activeTab === 'quick' && (
           <>
+            <AssetLibraryPanel onApplyAsset={handleApplyAsset} />
             <div className="ex-card">
               <h4>オートアクション</h4>
               <button type="button" className={isRecordingAction ? 'ex-btn primary' : 'ex-btn'} onClick={handleToggleActionRecord}>
@@ -2436,15 +2588,18 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
         )}
 
         {activeTab === 'subtool' && (
-          <div className="ex-card">
-            <h4>サブツール / ワークスペース</h4>
-            <SubToolPalette
-              activeWorkspace={workspacePreset}
-              onSelectWorkspace={handleSelectWorkspace}
-              onAnnounce={setStatusMsg}
-            />
-            <div className="ex-status">キャンバス: {doc.width}×{doc.height} px</div>
-          </div>
+          <>
+            <div className="ex-card">
+              <h4>サブツール / ワークスペース</h4>
+              <SubToolPalette
+                activeWorkspace={workspacePreset}
+                onSelectWorkspace={handleSelectWorkspace}
+                onAnnounce={setStatusMsg}
+              />
+              <div className="ex-status">キャンバス: {doc.width}×{doc.height} px</div>
+            </div>
+            <AssetLibraryPanel onApplyAsset={handleApplyAsset} />
+          </>
         )}
 
         {statusMsg && <div className="ex-status" role="status">{statusMsg}</div>}

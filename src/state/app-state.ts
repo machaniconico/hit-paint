@@ -40,6 +40,7 @@ export interface AppState extends ToolSlice, SelectionSlice, ClipboardSlice, Ani
   loadBookJsonAsync: (pending: Promise<string>) => Promise<boolean>;
   removePage: (pageId: string) => boolean;
   removeAnimFrame: (index: number) => void;
+  commitStoryBook: (previous: PaintBook, updated: PaintBook) => boolean;
 
   // painting
   beginStroke: (s: PointerSample) => void;

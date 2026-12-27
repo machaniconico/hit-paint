@@ -312,8 +312,13 @@ describe('AC-01 Dark Graphite form controls', () => {
     for (const label of LABELS) expect(source, label).toContain(`aria-label="${label}"`);
     expect(source).toContain('aria-label={`混色 ${idx + 1}`}');
     expect(source.match(/aria-label=/g)).toHaveLength(LABELS.length + 1);
-    expect(source.match(/<input\b/g)).toHaveLength(30);
+    expect(source.match(/<input\b/g)).toHaveLength(28);
     expect(source.match(/<select\b/g)).toHaveLength(12);
+    expect(source).toContain('<StoryEditorPanel storyDrafts={storyDrafts} />');
+    const story = readFileSync('src/ui/palettes/StoryEditorPanel.tsx', 'utf8');
+    expect(story.match(/<input\b/g)).toHaveLength(2);
+    expect(story).toContain('aria-label="検索語"');
+    expect(story).toContain('aria-label="置換後"');
 
     const hardCoded = source.match(
       /\b(border(Top|Right|Bottom|Left)?(Color)?|background(Color)?|color)\s*:\s*[^,}\n]*#[0-9a-fA-F]{3,8}\b/g,
