@@ -2,6 +2,7 @@ import type { AppState, LayerEditDataSnapshot } from './app-state';
 import type { DirtyRect } from './dirty-rect-hint';
 import { createRasterLayer, findLayer, layerIndex } from '../core/document';
 import { HISTORY_CONFLICT, SOURCE_DIMS_DECLINED, HistoryPublication } from '../core/history';
+import { markPixelsChanged } from '../core/pixel-revisions';
 import type { TextLayerData } from '../text/text-layer';
 import type { Layer, LayerId, PaintBook, PaintDocument } from '../types';
 import {
@@ -258,10 +259,11 @@ export function createOwnedFrameEdits(
       if (hasRole) next.role = saved.role;
       return next;
     }, rect);
+    const pixels = layer.pixels;
     const publication = changed ? apply(updated) : prepareHistoryPublication(set, owner.pageHistory, {
       rev: state.rev + 1,
       ...(finishStroke && { isStroking: false }),
-    }, rect ? { dirtyRect: { layerId, rect } } : undefined);
+    }, rect ? { dirtyRect: { layerId, rect } } : { commit: () => markPixelsChanged(pixels) });
     if (typeof publication !== 'object') return;
     owner.pageHistory.push({
       label,

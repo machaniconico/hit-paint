@@ -2,6 +2,7 @@ import type { StoreApi } from 'zustand';
 import type { Timeline } from '../anim/timeline';
 import { findLayer } from '../core/document';
 import type { Command, History } from '../core/history';
+import { markPixelsChanged } from '../core/pixel-revisions';
 import type { Layer, LayerId, PaintBook, PaintDocument } from '../types';
 import type { AppState } from './app-state';
 import { setDirtyRectHint, type DirtyRect } from './dirty-rect-hint';
@@ -236,6 +237,8 @@ export function setActiveDocument(
     sidecars.maskSource = source;
     // Bind the hint to the state that will be assigned before listeners run.
     if (stage?.dirtyRect) {
+      const pixels = findLayer(assigned.doc, stage.dirtyRect.layerId)?.pixels;
+      if (pixels) markPixelsChanged(pixels);
       setDirtyRectHint({ rev: assigned.rev, docId: assigned.doc.id, ...stage.dirtyRect });
     } else if (assigned.rev !== current.rev || assigned.pageSession !== current.pageSession
       || assigned.doc.id !== current.doc.id || assigned.doc.layers !== current.doc.layers

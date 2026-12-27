@@ -7,9 +7,9 @@ import type { Layer, PaintDocument } from '../../src/types';
 /**
  * ViewportPresenter の WebGL2 回帰テスト。
  * テクスチャ生成順は ensureInit に依存:
- * 1=below 2=active 3=temp 4=src 5=ping 6=pong 7=mask 8=clip
+ * 1=below 2=active 3=temp 4=src 5=ping 6=pong
  */
-const T = { below: 1, active: 2, temp: 3, src: 4, ping: 5, pong: 6, mask: 7, clip: 8 };
+const T = { below: 1, active: 2, temp: 3, ping: 5 };
 
 interface DrawRecord {
   /** 描画先テクスチャ id。画面(既定フレームバッファ)なら 'screen' */
@@ -152,7 +152,7 @@ afterEach(() => {
 
 describe('ViewportPresenter WebGL2 回帰', () => {
   it('マスク/クリップのアップロードがユニット 0..3 のバインドを上書きしない', () => {
-    const { gl, draws } = makeGl();
+    const { gl, draws, uploads } = makeGl();
     const { canvas } = makeCanvas(gl);
     const presenter = createZeroReadbackPresenter(canvas)!;
     const below = px(10);
@@ -167,20 +167,19 @@ describe('ViewportPresenter WebGL2 回帰', () => {
 
     // below パス(1 回) + active パス + 上位パス
     expect(draws.length).toBe(3);
-    // below パス: backdrop=ping, source=src、マスクなし
-    expect(draws[0].units[0]).toBe(T.ping);
-    expect(draws[0].units[1]).toBe(T.src);
-    for (const d of draws.slice(1)) {
-      expect(d.units[0]).not.toBe(d.units[1]);
-    }
-    // active パス: マスク+クリップ有り → unit2=mask, unit3=clip、unit0/1 は below/active
+    const textureFor = (pixels: Uint8ClampedArray | undefined) => {
+      const matching = uploads.filter(upload => upload.data === pixels);
+      expect(matching).toHaveLength(1);
+      return matching[0].tex;
+    };
+    const belowSource = textureFor(below.pixels);
+    expect(draws[0].units.slice(0, 2)).toEqual([T.ping, belowSource]);
     expect(draws[1].hasMask).toBe(1);
     expect(draws[1].hasClip).toBe(1);
-    expect(draws[1].units).toEqual([T.below, T.active, T.mask, T.clip]);
-    // 上位パス: マスク有り → unit2=mask、source=src
+    expect(draws[1].units).toEqual([T.below, T.active, textureFor(active.mask), belowSource]);
     expect(draws[2].hasMask).toBe(1);
-    expect(draws[2].units[1]).toBe(T.src);
-    expect(draws[2].units[2]).toBe(T.mask);
+    expect(draws[2].units.slice(0, 3)).toEqual([T.temp, textureFor(top.pixels), textureFor(top.mask)]);
+
   });
 
   it('active 上が全て非表示でも active パスが画面へ出力される', () => {
@@ -242,10 +241,10 @@ describe('ViewportPresenter WebGL2 回帰', () => {
       const doc = { ...docOf([red], 0, 1, 1), activeLayerId: activeId };
 
       expect(presenter.setDocument(doc, activeId as string)).toBe(true);
-      // 赤の画素が src テクスチャへ転送される
+      // 赤の画素が描画時のソースへ転送される
       const redUploads = uploads.filter((u) => u.data === red.pixels);
       expect(redUploads.length).toBe(1);
-      expect(redUploads[0].tex).toBe(T.src);
+      expect(redUploads[0].tex).toBe(draws[0].units[1]);
       expect(Array.from(red.pixels!)).toEqual([255, 0, 0, 255]);
       // 赤 → belowTex、最終パス(below をそのまま出力) → 画面
       expect(draws.map((d) => d.target)).toEqual([T.below, 'screen']);
@@ -259,11 +258,11 @@ describe('ViewportPresenter WebGL2 回帰', () => {
     const presenter = createZeroReadbackPresenter(canvas)!;
     const small = px();
     expect(presenter.setDocument(docOf([small], 0), small.id)).toBe(true);
-    expect(counts.createTexture).toBe(8);
+    expect(counts.createTexture).toBe(6);
 
     const big = createRasterLayer(8, 2, 'big', { r: 1, g: 1, b: 1, a: 255 });
     expect(presenter.setDocument(docOf([big], 0, 8, 2), big.id)).toBe(false);
-    expect(counts.deleteTexture).toBe(8);
+    expect(counts.deleteTexture).toBe(6);
     expect(counts.deleteProgram).toBe(1);
     expect(presenter.updateActivePreview(new Uint8ClampedArray(16))).toBe(false);
 
@@ -281,7 +280,7 @@ describe('ViewportPresenter WebGL2 回帰', () => {
 
     state.failNextTexImage = true;
     expect(presenter.setDocument(doc, l.id)).toBe(false);
-    expect(counts.deleteTexture).toBe(8);
+    expect(counts.deleteTexture).toBe(6);
 
     expect(presenter.setDocument(doc, l.id)).toBe(true);
   });
@@ -309,7 +308,7 @@ describe('ViewportPresenter WebGL2 回帰', () => {
     expect(counts.createProgram).toBe(1);
     expect(presenter.setDocument(doc, l.id)).toBe(true);
     expect(counts.createProgram).toBe(2);
-    expect(counts.createTexture).toBe(16);
+    expect(counts.createTexture).toBe(12);
     expect(draws.length).toBeGreaterThan(drawsBefore);
   });
 
@@ -321,6 +320,6 @@ describe('ViewportPresenter WebGL2 回帰', () => {
     expect(presenter.setDocument(docOf([l], 0), l.id)).toBe(true);
     presenter.dispose();
     expect(listeners.size).toBe(0);
-    expect(counts.deleteTexture).toBe(8);
+    expect(counts.deleteTexture).toBe(6);
   });
 });
