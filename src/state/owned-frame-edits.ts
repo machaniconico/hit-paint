@@ -3,10 +3,10 @@ import type { DirtyRect } from './dirty-rect-hint';
 import { createRasterLayer, findLayer, layerIndex } from '../core/document';
 import { HISTORY_CONFLICT, SOURCE_DIMS_DECLINED, HistoryPublication } from '../core/history';
 import type { TextLayerData } from '../text/text-layer';
-import type { Layer, LayerId, PaintDocument } from '../types';
+import type { Layer, LayerId, PaintBook, PaintDocument } from '../types';
 import {
   cloneLayerSnapshot, cloneShapeData, cloneTextLayerData, cloneVectorLayerData,
-  layerContentEquals, validActiveLayerId, withLayerPatch,
+  layerContentEquals, pixelsEqual, validActiveLayerId, withLayerPatch,
 } from './layer-snapshots';
 import {
   sameDimensions, type FrameOwner, type GetAppState, type MaskViews, type PageHistory, type SetAppState,
@@ -25,6 +25,7 @@ function cloneBalloonData(data: Layer['balloonData']): Layer['balloonData'] {
 interface FrameChange {
   layers: Layer[];
   activeLayerId?: LayerId | null;
+  project?: PaintBook;
   stage?: Pick<StoreStage, 'commit' | 'dirtyRect'>;
 }
 
@@ -107,10 +108,11 @@ export function createOwnedFrameEdits(
     const historyNotice = target.active ? null : { pageId: owner.pageId, frameId: owner.frameId };
     const patch: Partial<AppState> = { rev: state.rev + 1, historyNotice };
     if (change) {
-      if (target.active) {
+      if (change.project) patch.project = change.project;
+      if (target.active && (change.layers !== target.layers || change.activeLayerId !== undefined)) {
         const { layers, activeLayerId = state.doc.activeLayerId } = change;
         patch.doc = { ...state.doc, layers, activeLayerId };
-      } else {
+      } else if (!target.active) {
         const frames = [...state.timeline.frames];
         frames[target.index] = { ...frames[target.index], layers: change.layers };
         patch.timeline = { ...state.timeline, frames };
@@ -271,8 +273,79 @@ export function createOwnedFrameEdits(
 
   function createLayerActions(
     get: GetAppState, set: SetAppState,
-  ): Pick<AppState, 'addLayer' | 'removeLayer' | 'setLayerProps'> {
+  ): Pick<AppState, 'addLayer' | 'removeLayer' | 'setLayerProps' | 'commitStoryBook'> {
     return {
+      commitStoryBook: (previous, updated) => {
+        const state = get();
+        const owner = frameOwner(state);
+        if (!owner || state.project !== previous || state.isStroking || state.quickMaskMode) return false;
+        const snapshot = (layer: Pick<Layer, 'pixels' | 'textData' | 'balloonData'>) => ({
+          pixels: layer.pixels?.slice(),
+          textData: layer.textData && cloneTextLayerData(layer.textData),
+          balloonData: cloneBalloonData(layer.balloonData),
+        });
+        const edits = updated.pages.flatMap((page, i) => {
+          const old = previous.pages[i];
+          if (old === page) return [];
+          const changes = page.layers.flatMap((layer, j) => {
+            const before = old.layers[j];
+            return layer === before ? [] : [{ id: layer.id, before: snapshot(before), after: snapshot(layer) }];
+          });
+          return [{ id: page.id, width: page.width, height: page.height, changes }];
+        });
+        if (!edits.length) return false;
+
+        // The owning frame may be parked. Other pages live in the current book.
+        const apply = (direction?: 'undo' | 'redo') => prepareOwnedFrame(get, set, owner, (layers) => {
+          const { project } = get();
+          let pages = project.pages;
+          let ownerLayers = layers;
+          for (const edit of edits) {
+            const index = uniqueOwnerIndex(pages, edit.id);
+            if (index < 0 || !sameDimensions(pages[index], edit)) {
+              if (!direction) return HISTORY_CONFLICT;
+              continue;
+            }
+            const page = pages[index];
+            const current = page.id === owner.pageId ? layers : page.layers;
+            let next = current;
+            for (const change of edit.changes) {
+              const j = uniqueOwnerIndex(current, change.id);
+              if (j < 0) {
+                if (!direction) return HISTORY_CONFLICT;
+                continue;
+              }
+              const layer = current[j];
+              const undo = direction === 'undo';
+              const expected = undo ? change.after : change.before;
+              if (direction && (layer.textData?.text !== expected.textData?.text
+                || layer.balloonData?.text !== expected.balloonData?.text
+                || !pixelsEqual(layer.pixels, expected.pixels))) continue;
+              if (next === current) next = current.slice();
+              next[j] = { ...layer, ...snapshot(undo ? change.before : change.after) };
+            }
+            if (next === current) continue;
+            if (page.id === owner.pageId) {
+              ownerLayers = next;
+            } else {
+              if (pages === project.pages) pages = pages.slice();
+              pages[index] = { ...page, layers: next };
+            }
+          }
+          // A fully skipped replay still publishes and advances the history cursor.
+          if (pages === project.pages && ownerLayers === layers) return null;
+          return { layers: ownerLayers, project: pages === project.pages ? undefined : { ...project, pages } };
+        });
+        const publication = apply();
+        if (typeof publication !== 'object') return false;
+        owner.pageHistory.push({
+          label: 'ストーリー編集',
+          ownerFrame: owner.frameId,
+          undo: () => apply('undo'),
+          redo: () => apply('redo'),
+        }, publication);
+        return true;
+      },
       addLayer: () => {
         const state = get();
         const { doc } = state;

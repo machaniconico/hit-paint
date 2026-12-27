@@ -437,7 +437,13 @@ export class StoreStrokeEngine {
     }
   }
 
-  private stamp(x: number, y: number, pressure: number, taperFactor = 1): void {
+  private mapPressure(pressure: number): number {
+    const curve = this.brush.pressureCurve;
+    return curve ? samplePressureCurve(curve, pressure) : pressure;
+  }
+
+  private stamp(x: number, y: number, rawPressure: number, taperFactor = 1): void {
+    const pressure = this.mapPressure(rawPressure);
     const sizePressure = this.brush.pressureSize ? Math.max(0.05, pressure) : 1;
     const opacityPressure = this.brush.pressureOpacity ? Math.max(0.05, pressure) : 1;
     const dab = applyDynamics(
@@ -706,7 +712,7 @@ export class StoreStrokeEngine {
     const dx = s.x - prev.x;
     const dy = s.y - prev.y;
     const dist = Math.sqrt(dx * dx + dy * dy);
-    const avgPressure = (prev.pressure + s.pressure) / 2;
+    const avgPressure = this.mapPressure((prev.pressure + s.pressure) / 2);
     const size = (this.brush.pressureSize ? Math.max(0.05, avgPressure) : 1) * this.brush.size;
     // tip + 筆圧サイズカーブがある場合のみ、stampStroke と同様に step へ筆圧倍率を
     // 反映する(US-3904)。tip 無し or カーブ無しのときは従来計算と完全一致を保つ。

@@ -1,9 +1,9 @@
 /**
  * Wave 2: CLIP STUDIO PAINT EX Story Editor (ストーリーエディター).
- * Extracts all text layers across every page of a PaintBook for unified script editing,
+ * Extracts text and balloon layers across every page of a PaintBook for unified script editing,
  * batch search-and-replace, and immutable page update.
  */
-import type { PaintBook } from '../../types';
+import type { Layer, PaintBook } from '../../types';
 
 export interface StoryEntry {
   readonly pageId: string;
@@ -20,15 +20,16 @@ export function extractStoryEntries(book: PaintBook): StoryEntry[] {
   for (let pi = 0; pi < book.pages.length; pi += 1) {
     const page = book.pages[pi];
     for (const layer of page.layers) {
-      if (!layer.textData) continue;
+      const data = layer.balloonData ?? layer.textData;
+      if (!data) continue;
       entries.push({
         pageId: page.id,
         pageIndex: pi,
         pageName: page.name,
         layerId: layer.id,
         layerName: layer.name,
-        text: layer.textData.text,
-        vertical: Boolean(layer.textData.vertical),
+        text: data.text,
+        vertical: Boolean(data.vertical),
       });
     }
   }
@@ -42,6 +43,10 @@ export interface StoryEditPatch {
   readonly vertical?: boolean;
 }
 
+export const storyEntryKey = (pageId: string, layerId: string): string => JSON.stringify([pageId, layerId]);
+
+type StoryRasterizer = (layer: Layer, width: number, height: number) => Uint8ClampedArray;
+
 /**
  * Apply one or more story text edits across pages immutably.
  * Returns the updated PaintBook and the count of modified text layers.
@@ -49,32 +54,38 @@ export interface StoryEditPatch {
 export function applyStoryEdits(
   book: PaintBook,
   edits: readonly StoryEditPatch[],
+  rasterize?: StoryRasterizer,
 ): { book: PaintBook; updatedCount: number } {
   if (edits.length === 0) return { book, updatedCount: 0 };
   const editMap = new Map<string, StoryEditPatch>();
-  for (const e of edits) editMap.set(`${e.pageId}:${e.layerId}`, e);
+  for (const edit of edits) editMap.set(storyEntryKey(edit.pageId, edit.layerId), edit);
 
   let updatedCount = 0;
   const pages = book.pages.map((page) => {
     let pageChanged = false;
     const layers = page.layers.map((layer) => {
-      if (!layer.textData) return layer;
-      const patch = editMap.get(`${page.id}:${layer.id}`);
+      const data = layer.balloonData ?? layer.textData;
+      if (!data) return layer;
+      const patch = editMap.get(storyEntryKey(page.id, layer.id));
       if (!patch) return layer;
-      const nextVertical = patch.vertical ?? layer.textData.vertical;
-      if (layer.textData.text === patch.text && layer.textData.vertical === nextVertical) {
+      const nextVertical = patch.vertical ?? data.vertical;
+      if (data.text === patch.text && data.vertical === nextVertical) {
         return layer;
       }
       pageChanged = true;
       updatedCount += 1;
-      return {
-        ...layer,
-        textData: {
+      const updated: Layer = { ...layer };
+      if (layer.balloonData) {
+        updated.balloonData = { ...layer.balloonData, text: patch.text, vertical: patch.vertical ?? layer.balloonData.vertical };
+      } else if (layer.textData) {
+        updated.textData = {
           ...layer.textData,
           text: patch.text,
-          ...(nextVertical !== undefined ? { vertical: nextVertical } : {}),
-        },
-      };
+          ...(nextVertical !== undefined && { vertical: nextVertical }),
+        };
+      }
+      if (rasterize) updated.pixels = rasterize(updated, page.width, page.height);
+      return updated;
     });
     return pageChanged ? { ...page, layers } : page;
   });
@@ -92,6 +103,7 @@ export function replaceStoryText(
   book: PaintBook,
   search: string,
   replacement: string,
+  rasterize?: StoryRasterizer,
 ): { book: PaintBook; updatedCount: number } {
   if (!search) return { book, updatedCount: 0 };
   const entries = extractStoryEntries(book);
@@ -105,5 +117,5 @@ export function replaceStoryText(
       });
     }
   }
-  return applyStoryEdits(book, patches);
+  return applyStoryEdits(book, patches, rasterize);
 }
