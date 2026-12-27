@@ -58,6 +58,12 @@ export async function getDefaultProjectsDirNative(): Promise<string | null> {
   return tauri.invoke<string>('get_default_projects_dir');
 }
 
+export async function fileExistsNative(path: string): Promise<boolean> {
+  const tauri = getTauriInternals();
+  if (!tauri) return false;
+  return tauri.invoke<boolean>('file_exists', { path });
+}
+
 export async function exportTimelapseFolderNative(
   dir: string,
   frames: ReadonlyArray<{ name: string; data: Uint8Array }>,

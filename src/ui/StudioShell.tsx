@@ -6,6 +6,7 @@ import { createContext, lazy, useContext, useEffect, useLayoutEffect, useRef, us
 import { LazyPart } from './LazyPart';
 import { StudioToasts } from './StudioToasts';
 import { notifyStudio } from './studio-notify';
+import { isDocumentDirty } from './document-dirty';
 import { useMediaQuery } from './use-ui-state';
 import { FloatingPaletteProvider } from './floating-palettes';
 import { closeMenu, isEscapeHandled, isModalOpen, markEscapeHandled, topmostOpenMenu } from './menu-popover';
@@ -235,10 +236,36 @@ export function StudioShell({ children, showExDockByDefault = false }: StudioShe
       cleanup?.();
     };
   }, []);
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (isDocumentDirty()) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
 
   return (
     <div className="studio-shell" data-handed={leftHanded ? 'left' : undefined} data-ex-open={exDockOpen || undefined}
-      style={{ display: 'flex', flex: 1, minHeight: 0, width: '100%' }}>
+      style={{ display: 'flex', flex: 1, minHeight: 0, width: '100%' }}
+      onDragOver={(e) => {
+        const dt = e.dataTransfer;
+        if (dt && (Array.from(dt.types ?? []).includes('Files') || (dt.files?.length ?? 0) > 0)) {
+          e.preventDefault();
+        }
+      }}
+      onDrop={(e) => {
+        const files = Array.from(e.dataTransfer?.files ?? []);
+        if (!files.length) return;
+        e.preventDefault();
+        void import('./desktop-session')
+          .then(({ handleDroppedFiles }) => handleDroppedFiles(files))
+          .catch((err: unknown) => notifyStudio(
+            'ファイルを開けませんでした: ' + (err instanceof Error ? err.message : String(err)), 'error',
+          ));
+      }}>
       <div ref={mainColumn} style={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0 }}>
         <HandedContext.Provider value={{ leftHanded, toggleHanded }}>
           <ExDockContext.Provider value={{ open: exDockOpen, toggle: () => setExDockOpen((v) => !v) }}>

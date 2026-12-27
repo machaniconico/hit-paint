@@ -19,6 +19,7 @@ import {
 } from './layer-convert-kind';
 import { viewAroundCenter } from './StatusBar';
 import { useExDock, useHandedLayout } from './StudioShell';
+import type { RecentFileEntry } from './desktop-session';
 
 const NewDocumentDialog = lazy(() => import('./NewDocumentDialog'));
 const LayerConvertDialog = lazy(() => import('./LayerConvertDialog'));
@@ -29,18 +30,32 @@ async function openFile(): Promise<void> {
   try {
     const pendingImport = pickFile('.hitbook,.hitproj,.json,.psd,.clip,.png,.jpg,.jpeg,.webp,.gif,image/*').then(async (picked) => {
       if (!picked) return null;
-      return (await import('./decode-file')).decodeFile(picked);
+      const [{ decodeFile }, session] = await Promise.all([import('./decode-file'), import('./desktop-session')]);
+      return { result: await decodeFile(picked), name: picked.name, session };
     });
-    const applied = await useStore.getState().loadDocumentAsync(pendingImport.then((result) =>
-      result ? ('book' in result ? result.book : 'json' in result ? result.json : result.doc) ?? null : null,
-    ));
+    const applied = await useStore.getState().loadDocumentAsync(
+      pendingImport.then((opened) => opened ? opened.session.documentFromDecode(opened.result) : null),
+    );
     if (!applied) return;
-    const result = await pendingImport;
-    if (result?.warnings.length) {
+    const opened = await pendingImport;
+    if (!opened) return;
+    const { name, result, session } = opened;
+    session.clearCurrentFile();
+    session.recordRecentFile({ name, format: session.extensionOf(name), openedAt: Date.now() });
+    if (result.warnings.length) {
       notifyStudio('読み込み時の注意:\n' + result.warnings.join('\n'), 'warn');
     }
   } catch (err) {
     notifyStudio('読み込みに失敗しました: ' + (err instanceof Error ? err.message : String(err)), 'error');
+  }
+}
+
+async function overwriteSave(): Promise<void> {
+  try {
+    const { saveCurrentDocumentOverwrite } = await import('./desktop-session');
+    await saveCurrentDocumentOverwrite();
+  } catch (err) {
+    notifyStudio('上書き保存に失敗しました: ' + (err instanceof Error ? err.message : String(err)), 'error');
   }
 }
 
@@ -128,7 +143,11 @@ const saveBook = () => {
 const openBook = async (file: File | undefined) => {
   if (!file) return;
   try {
-    await useStore.getState().loadBookJsonAsync(file.text());
+    const pending = Promise.all([file.text(), import('./desktop-session')]);
+    if (await useStore.getState().loadBookJsonAsync(pending.then(([json]) => json))) {
+      const [, session] = await pending;
+      session.clearCurrentFile();
+    }
   } catch (error) {
     notifyStudio(`作品を読み込めませんでした。\n${String(error)}`, 'error');
   }
@@ -209,7 +228,9 @@ function moveMenuFocus(e: KeyboardEvent<HTMLDetailsElement>) {
   items[next].focus();
 }
 
-function Menu({ label, onClose, children }: { label: string; onClose?: () => void; children: ReactNode }) {
+function Menu({ label, onClose, onOpen, children }: {
+  label: string; onClose?: () => void; onOpen?: () => void; children: ReactNode;
+}) {
   return (
     <details
       className="menu-popover"
@@ -219,6 +240,7 @@ function Menu({ label, onClose, children }: { label: string; onClose?: () => voi
         // Escape で最後に開いた 1 つだけ閉じられるよう、開いた順を記録する。
         markMenuOpened(self);
         openMenus().forEach((other) => { if (other !== self) other.open = false; });
+        onOpen?.();
       }}
       onClick={(e) => {
         if (!(e.target as Element).closest('button')) return;
@@ -255,10 +277,60 @@ function Item({ label, kbd, checked, ...props }: ItemProps) {
 const Sep = () => <hr className="menu-sep" />;
 
 function FileMenu({ onNew, onOpenFile }: { onNew: () => void; onOpenFile?: () => void }) {
+  const [recent, setRecent] = useState<RecentFileEntry[]>([]);
+  const refreshRecent = async () => {
+    try {
+      const { getRecentFiles } = await import('./desktop-session');
+      setRecent(getRecentFiles());
+    } catch {
+      setRecent([]);
+    }
+  };
+  useEffect(() => {
+    void refreshRecent();
+  }, []);
+  const openRecent = async (entry: RecentFileEntry) => {
+    try {
+      const { openRecentFileEntry, getRecentFiles } = await import('./desktop-session');
+      await openRecentFileEntry(entry);
+      setRecent(getRecentFiles());
+    } catch (err) {
+      notifyStudio('ファイルを開けませんでした: ' + (err instanceof Error ? err.message : String(err)), 'error');
+    }
+  };
+  const clearRecent = async () => {
+    try {
+      const { clearRecentFiles } = await import('./desktop-session');
+      clearRecentFiles();
+      setRecent([]);
+    } catch {
+      setRecent([]);
+    }
+  };
   return (
-    <Menu label="ファイル">
+    <Menu label="ファイル" onOpen={() => { void refreshRecent(); }}>
       <Item label="新規" onClick={onNew} />
       <Item label="開く" kbd="Ctrl+O" onClick={onOpenFile} />
+      <Item label="上書き保存" kbd="Ctrl+S" onClick={() => { void overwriteSave(); }} />
+      <details className="modify-menu" onToggle={(e) => { if (e.currentTarget.open) void refreshRecent(); }}>
+        <summary>最近開いたファイル <UiIcon name="chevron" /></summary>
+        {recent.length === 0 ? (
+          <Item label="履歴なし" disabled />
+        ) : (
+          <>
+            {recent.map((entry) => (
+              <Item
+                key={entry.path ?? entry.name}
+                label={entry.name}
+                title={entry.path ?? entry.name}
+                onClick={() => { void openRecent(entry); }}
+              />
+            ))}
+            <Sep />
+            <Item label="履歴をクリア" onClick={() => { void clearRecent(); }} />
+          </>
+        )}
+      </details>
       <Sep />
       <Item label="PSD保存" title="Photoshop形式で保存" onClick={savePSD} />
       <Item label="CLIP保存" title="CLIP形式で保存（HIT Paintで再読込可）" onClick={saveCLIP} />
@@ -463,7 +535,7 @@ function isTypingTarget(e: globalThis.KeyboardEvent): boolean {
 function handleShortcut(e: globalThis.KeyboardEvent, open: OpenModify['open'], onOpenFile?: () => void): void {
   if (isModalOpen()) {
     // Ctrl+O はブラウザ既定だと別のファイルへ画面遷移しうるので、実行せず既定動作だけ止める。
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') e.preventDefault();
+    if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'o' || e.key.toLowerCase() === 's')) e.preventDefault();
     return;
   }
   const refine = e.ctrlKey && e.altKey && !e.shiftKey && e.key.toLowerCase() === 'r';
@@ -489,6 +561,7 @@ function handleShortcut(e: globalThis.KeyboardEvent, open: OpenModify['open'], o
     else if (key === 'j') run = plain ? s.duplicateSelectionToLayer : s.cutSelectionToLayer;
     else if (key === 'd' && plain) run = () => { if (selected) s.clearSelection(); };
     else if (key === 'o' && plain && onOpenFile) run = () => { if (!e.repeat) onOpenFile(); };
+    else if (key === 's' && plain) run = () => { if (!e.repeat) void overwriteSave(); };
     else if (key === '=' || key === '+') run = () => zoomBy(ZOOM_STEP);
     else if (key === '-') run = () => zoomBy(1 / ZOOM_STEP);
     else if (key === '0') run = () => viewAroundCenter({ zoom: 1 });

@@ -1,0 +1,376 @@
+import type { PickedFile } from '../types';
+import { useStore } from '../state/store';
+import {
+  documentSaveSnapshot,
+  isDocumentDirty,
+  markDocumentSaved as markSaved,
+  setSavedSnapshot,
+} from './document-dirty';
+import { notifyStudio } from './studio-notify';
+import {
+  fileExistsNative,
+  getDefaultProjectsDirNative,
+  isTauriDesktop,
+  readBinaryFileNative,
+  saveBinaryFileNative,
+} from '../platform/browser/tauri-bridge';
+
+export type DesktopFileFormat = 'hitbook' | 'hitproj' | 'psd' | 'clip' | 'json';
+
+export interface RecentFileEntry {
+  name: string;
+  path?: string;
+  format: string;
+  openedAt: number;
+}
+
+const RECENT_STORAGE_KEY = 'hitpaint.recentFiles.v1';
+const MAX_RECENT_FILES = 10;
+const MAX_SAVE_CANDIDATES = 1000;
+const BOOK_JSON_SUFFIX = '.hitpaint-book.json';
+const SUPPORTED_DROP = /\.(hitbook|hitproj|json|psd|clip|png|jpe?g|webp|gif|sut)$/i;
+
+type Workspace = ReturnType<typeof useStore.getState>;
+
+interface FileBinding {
+  path: string;
+  format: DesktopFileFormat;
+  projectId: string;
+  docId?: string;
+}
+
+let currentFile: FileBinding | null = null;
+let bindingRevision = 0;
+let saving = false;
+let volatileRecent: RecentFileEntry[] | null = null;
+let armedDiscard: { key: string; expiresAt: number } | null = null;
+
+function formatFromPath(path: string): DesktopFileFormat | null {
+  const ext = extensionOf(path);
+  return ext === 'hitbook' || ext === 'hitproj' || ext === 'psd'
+    || ext === 'clip' || ext === 'json' ? ext : null;
+}
+
+export function extensionOf(name: string): string {
+  const lower = name.toLowerCase();
+  const at = lower.lastIndexOf('.');
+  return at >= 0 ? lower.slice(at + 1) : '';
+}
+
+function sanitizeRecent(value: unknown): RecentFileEntry[] {
+  if (!Array.isArray(value)) return [];
+  const out: RecentFileEntry[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const { name, path, format, openedAt } = item as Record<string, unknown>;
+    if (typeof name !== 'string' || !name) continue;
+    out.push({
+      name,
+      ...(typeof path === 'string' && path ? { path } : {}),
+      format: typeof format === 'string' ? format : 'json',
+      openedAt: typeof openedAt === 'number' && Number.isFinite(openedAt) ? openedAt : 0,
+    });
+  }
+  return out;
+}
+
+function cloneEntries(entries: readonly RecentFileEntry[]): RecentFileEntry[] {
+  return entries.map((entry) => ({ ...entry }));
+}
+
+function activeFile({ project, doc }: Workspace): FileBinding | null {
+  if (currentFile && (currentFile.projectId !== project.id
+    || (currentFile.docId !== undefined && (currentFile.docId !== doc.id || project.pages.length > 1)))) {
+    currentFile = null;
+  }
+  return currentFile;
+}
+
+export function getCurrentFilePath(): string | null {
+  return activeFile(useStore.getState())?.path ?? null;
+}
+
+export function getCurrentFileFormat(): DesktopFileFormat | null {
+  return activeFile(useStore.getState())?.format ?? null;
+}
+
+export { isDocumentDirty } from './document-dirty';
+export { markDocumentSaved as markClean };
+
+export function markDocumentSaved(rev?: number): void {
+  armedDiscard = null;
+  markSaved(rev);
+}
+
+function confirmDiscardDirty(key: string): boolean {
+  if (!isDocumentDirty()) {
+    armedDiscard = null;
+    return true;
+  }
+  const now = Date.now();
+  if (armedDiscard && armedDiscard.key === key && now <= armedDiscard.expiresAt) {
+    armedDiscard = null;
+    return true;
+  }
+  armedDiscard = { key, expiresAt: now + 8000 };
+  notifyStudio('未保存の変更があります。破棄して開くにはもう一度同じ操作を行ってください', 'warn');
+  return false;
+}
+
+function bindFile(path: string | null, { project, doc }: Workspace): void {
+  bindingRevision += 1;
+  const format = path ? formatFromPath(path) : null;
+  const singlePage = format === 'psd' || format === 'clip'
+    || (format === 'json' && !path?.toLowerCase().endsWith(BOOK_JSON_SUFFIX));
+  currentFile = path && format
+    ? { path, format, projectId: project.id, docId: singlePage ? doc.id : undefined }
+    : null;
+}
+
+export function setCurrentFile(path: string | null): void {
+  bindFile(path, useStore.getState());
+  markDocumentSaved();
+}
+
+export const setActiveFile = setCurrentFile;
+
+export function clearCurrentFile(): void {
+  setCurrentFile(null);
+}
+
+export function getRecentFiles(): RecentFileEntry[] {
+  if (volatileRecent) return cloneEntries(volatileRecent);
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const raw = localStorage.getItem(RECENT_STORAGE_KEY);
+    if (!raw) return [];
+    return sanitizeRecent(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+export function recordRecentFile(entry: RecentFileEntry): void {
+  const normalized: RecentFileEntry = {
+    name: entry.name,
+    ...(entry.path ? { path: entry.path } : {}),
+    format: entry.format,
+    openedAt: typeof entry.openedAt === 'number' && Number.isFinite(entry.openedAt)
+      ? entry.openedAt
+      : Date.now(),
+  };
+  const key = normalized.path ?? normalized.name;
+  const next = [
+    normalized,
+    ...getRecentFiles().filter((item) => (item.path ?? item.name) !== key),
+  ].slice(0, MAX_RECENT_FILES);
+  volatileRecent = next;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(next));
+      volatileRecent = null;
+    }
+  } catch {
+    volatileRecent = next;
+  }
+}
+
+export function clearRecentFiles(): void {
+  volatileRecent = null;
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.removeItem(RECENT_STORAGE_KEY);
+  } catch {
+    volatileRecent = [];
+  }
+}
+
+export function resetDesktopSessionForTest(): void {
+  clearCurrentFile();
+  clearRecentFiles();
+}
+
+async function serializeCurrent(state: Workspace, format: DesktopFileFormat): Promise<Uint8Array> {
+  if (format === 'psd') {
+    const { exportPSD } = await import('../io/psd');
+    return new Uint8Array(exportPSD(state.doc));
+  }
+  if (format === 'clip') {
+    const { exportCLIP } = await import('../io/clip');
+    return new Uint8Array(await exportCLIP(state.doc));
+  }
+  if (format === 'hitbook') {
+    const { serializeHitbook } = await import('../io/hitbook');
+    return serializeHitbook(state.project, { revision: Date.now() }).archive;
+  }
+  return new TextEncoder().encode(state.saveBookJson());
+}
+
+function safeBaseName(name: string): string {
+  const base = name.replace(/^[.\s]+|[.\s]+$/g, '')
+    .replace(/(?:[\\/<>:"|?*\p{Cc}]|\.{2,})+/gu, '-').slice(0, 100).trimEnd() || 'untitled';
+  const reserved = /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\s*\.|$)/i.test(base);
+  return (reserved ? `_${base}` : base).slice(0, 100).replace(/[\uD800-\uDBFF]$/, '');
+}
+
+async function getUnusedBookPath(dir: string, base: string): Promise<{ path: string; name: string }> {
+  for (let n = 1; n <= MAX_SAVE_CANDIDATES; n += 1) {
+    const name = `${base}${n === 1 ? '' : `-${n}`}${BOOK_JSON_SUFFIX}`;
+    const path = `${dir}/${name}`;
+    if (!(await fileExistsNative(path))) return { path, name };
+  }
+  throw new Error('空いている保存ファイル名が見つかりませんでした');
+}
+
+export async function saveCurrentDocumentOverwrite(): Promise<boolean> {
+  if (saving) return false;
+  saving = true;
+  try {
+    const state = useStore.getState();
+    const snapshot = documentSaveSnapshot(state);
+    const file = activeFile(state);
+    const revision = bindingRevision;
+    const stillActive = () => {
+      const current = useStore.getState();
+      return revision === bindingRevision && current.project.id === state.project.id
+        && (file?.docId === undefined || file.docId === current.doc.id);
+    };
+    const markSnapshotSaved = () => {
+      armedDiscard = null;
+      setSavedSnapshot(snapshot);
+    };
+    if (isTauriDesktop() && file) {
+      const bytes = await serializeCurrent(state, file.format);
+      await saveBinaryFileNative(file.path, bytes);
+      if (stillActive()) markSnapshotSaved();
+      notifyStudio(`上書き保存しました: ${file.path}`, 'info');
+      return true;
+    }
+    const json = state.saveBookJson();
+    if (isTauriDesktop()) {
+      const dir = await getDefaultProjectsDirNative();
+      if (dir) {
+        const { path, name } = await getUnusedBookPath(dir, safeBaseName(state.doc.name));
+        await saveBinaryFileNative(path, new TextEncoder().encode(json));
+        if (stillActive()) {
+          bindFile(path, state);
+          markSnapshotSaved();
+        }
+        recordRecentFile({ name, path, format: 'json', openedAt: Date.now() });
+        notifyStudio(`保存しました: ${path}`, 'info');
+        return true;
+      }
+    }
+    const { downloadBlob } = await import('../io/files');
+    downloadBlob(new Blob([json], { type: 'application/json' }), `${safeBaseName(state.project.name)}${BOOK_JSON_SUFFIX}`);
+    if (stillActive()) markSnapshotSaved();
+    notifyStudio('作品を保存しました', 'info');
+    return true;
+  } catch (error) {
+    notifyStudio(
+      '上書き保存に失敗しました: ' + (error instanceof Error ? error.message : String(error)),
+      'error',
+    );
+    return false;
+  } finally {
+    saving = false;
+  }
+}
+
+type DecodeResult = Awaited<ReturnType<(typeof import('./decode-file'))['decodeFile']>>;
+
+export function documentFromDecode(result: DecodeResult) {
+  return ('book' in result ? result.book : 'json' in result ? result.json : result.doc) ?? null;
+}
+
+async function readPickedBuffer(file: File): Promise<ArrayBuffer> {
+  if (typeof file.arrayBuffer === 'function') return file.arrayBuffer();
+  const text = await (file as Blob).text();
+  return new TextEncoder().encode(text).buffer;
+}
+
+export async function openRecentFileEntry(entry: RecentFileEntry): Promise<boolean> {
+  try {
+    if (!isTauriDesktop() || !entry.path) {
+      notifyStudio(
+        'ブラウザからは最近のファイルを直接開けません。Ctrl+O かドラッグ＆ドロップでファイルを選んでください。',
+        'info',
+      );
+      return false;
+    }
+    const { path } = entry;
+    const format = extensionOf(path);
+    if (format !== 'sut' && !confirmDiscardDirty('recent:' + path)) return false;
+    const pendingBytes = readBinaryFileNative(path).then((bytes) => {
+      if (!bytes) throw new Error('ファイルを読み込めませんでした');
+      return bytes;
+    });
+    if (format === 'sut') {
+      await useStore.getState().importSutBrush(await pendingBytes);
+      recordRecentFile({ ...entry, format, openedAt: Date.now() });
+      notifyStudio(`ブラシを読み込みました: ${entry.name}`, 'info');
+      return true;
+    }
+    const pendingDecode = pendingBytes.then(async (bytes) => {
+      const { decodeFile } = await import('./decode-file');
+      return decodeFile({ buffer: bytes.slice().buffer, name: path.split(/[\\/]/).pop() ?? path });
+    });
+    const applied = await useStore.getState().loadDocumentAsync(pendingDecode.then(documentFromDecode));
+    if (!applied) return false;
+    setCurrentFile(path);
+    recordRecentFile({ ...entry, format, openedAt: Date.now() });
+    const result = await pendingDecode;
+    if (result.warnings.length) {
+      notifyStudio('読み込み時の注意:\n' + result.warnings.join('\n'), 'warn');
+    }
+    return true;
+  } catch (error) {
+    notifyStudio(
+      'ファイルを開けませんでした: ' + (error instanceof Error ? error.message : String(error)),
+      'error',
+    );
+    return false;
+  }
+}
+
+export async function handleDroppedFiles(files: FileList | File[]): Promise<boolean> {
+  const list = Array.from(files as ArrayLike<File>);
+  if (list.length === 0) return false;
+  const file = list.find((item) => SUPPORTED_DROP.test(item.name));
+  if (!file) {
+    notifyStudio(`対応していないファイル形式です: ${list[0]?.name ?? ''}`, 'warn');
+    return false;
+  }
+  try {
+    const ext = extensionOf(file.name);
+    if (ext === 'sut') {
+      const bytes = new Uint8Array(await readPickedBuffer(file));
+      await useStore.getState().importSutBrush(bytes);
+      recordRecentFile({ name: file.name, format: 'sut', openedAt: Date.now() });
+      notifyStudio(`ブラシを読み込みました: ${file.name}`, 'info');
+      return true;
+    }
+    if (!confirmDiscardDirty('drop:' + file.name + ':' + file.size)) return false;
+    const pendingDecode = readPickedBuffer(file).then(async (buffer) => {
+      const picked: PickedFile = { buffer, name: file.name };
+      const { decodeFile } = await import('./decode-file');
+      return decodeFile(picked);
+    });
+    const applied = await useStore.getState().loadDocumentAsync(pendingDecode.then(documentFromDecode));
+    if (!applied) return false;
+    clearCurrentFile();
+    recordRecentFile({ name: file.name, format: ext, openedAt: Date.now() });
+    const result = await pendingDecode;
+    if (result.warnings.length) {
+      notifyStudio('読み込み時の注意:\n' + result.warnings.join('\n'), 'warn');
+    } else {
+      notifyStudio(`読み込みました: ${file.name}`, 'info');
+    }
+    return true;
+  } catch (error) {
+    notifyStudio(
+      '読み込みに失敗しました: ' + (error instanceof Error ? error.message : String(error)),
+      'error',
+    );
+    return false;
+  }
+}

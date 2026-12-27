@@ -223,6 +223,11 @@ fn get_default_projects_dir() -> String {
 }
 
 #[tauri::command]
+fn file_exists(path: String) -> bool {
+    Path::new(&path).is_file()
+}
+
+#[tauri::command]
 fn save_binary_file(path: String, bytes: Vec<u8>) -> Result<usize, String> {
     atomic_write_bytes(&PathBuf::from(path), &bytes)
 }
@@ -440,6 +445,7 @@ pub fn run() {
             app_info,
             native_sha256,
             get_default_projects_dir,
+            file_exists,
             save_binary_file,
             read_binary_file,
             list_project_files,
@@ -479,6 +485,21 @@ mod tests {
         assert_eq!(written, payload.len());
         let read_back = fs::read(&target).expect("read back succeeds");
         assert_eq!(read_back, payload);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_exists_reports_existing_files_only() {
+        let dir = std::env::temp_dir().join(format!("hitpaint-rust-exists-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("present.hitbook");
+        fs::write(&file, b"x").unwrap();
+
+        assert!(file_exists(file.to_string_lossy().to_string()));
+        assert!(!file_exists(dir.to_string_lossy().to_string()));
+        assert!(!file_exists(dir.join("missing.hitbook").to_string_lossy().to_string()));
 
         let _ = fs::remove_dir_all(&dir);
     }
