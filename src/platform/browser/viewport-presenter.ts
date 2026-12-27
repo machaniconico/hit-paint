@@ -3,7 +3,8 @@
  * Caches BelowCache / ActivePreview / AboveChain on the GPU and presents
  * directly to the display canvas with gl.scissor — zero readPixels calls.
  */
-import type { PaintDocument } from '../../types';
+import type { Layer, PaintDocument } from '../../types';
+import { markPixelsChanged, pixelRevision } from '../../core/pixel-revisions';
 import {
   FRAGMENT_SHADER,
   VERTEX_SHADER,
@@ -16,6 +17,12 @@ type DirtyRect = { x: number; y: number; width: number; height: number };
 export interface ZeroReadbackViewportPresenter {
   readonly readbackCount: number;
   readonly canvas: HTMLCanvasElement;
+  /**
+   * A full setDocument always refreshes the active layer's pixels.
+   * Non-active layers cache pixels by array reference and `pixelRevision(pixels)`.
+   * After an in-place edit to a non-active layer, replace its `pixels` array
+   * or call `markPixelsChanged(pixels)` before the next setDocument.
+   */
   setDocument(doc: PaintDocument, activeLayerId: string | null, dirtyRect?: DirtyRect | null): boolean;
   updateActivePreview(
     pixels: Uint8ClampedArray,
@@ -37,6 +44,17 @@ function compile(gl: WebGL2RenderingContext, type: number, src: string): WebGLSh
   return s;
 }
 
+function bindNearest(
+  gl: WebGL2RenderingContext,
+  tex: WebGLTexture,
+): void {
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+}
+
 function uploadRGBA(
   gl: WebGL2RenderingContext,
   tex: WebGLTexture,
@@ -44,15 +62,14 @@ function uploadRGBA(
   h: number,
   data: ArrayBufferView | null,
 ): void {
-  gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  bindNearest(gl, tex);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
 }
 
-export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): (ZeroReadbackViewportPresenter & {
+export function createZeroReadbackPresenter(
+  displayCanvas: HTMLCanvasElement,
+  { layerTextureBudgetBytes = 512 * 1024 * 1024 }: { layerTextureBudgetBytes?: number } = {},
+): (ZeroReadbackViewportPresenter & {
   suspend(): void;
   resume(): void;
 }) | null {
@@ -85,46 +102,85 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): (
   let srcTex: WebGLTexture | null = null;
   let pingTex: WebGLTexture | null = null;
   let pongTex: WebGLTexture | null = null;
-  let maskTex: WebGLTexture | null = null;
-  let clipTex: WebGLTexture | null = null;
 
   let width = 0;
   let height = 0;
   let cachedDoc: PaintDocument | null = null;
   let cachedActiveIndex = -1;
 
-  const aboveTexMap = new Map<string, { tex: WebGLTexture; pixels: Uint8ClampedArray }>();
-  const masks = new Map<Uint8ClampedArray, WebGLTexture>();
-  const clips = new Map<Uint8ClampedArray, WebGLTexture>();
+  let allocatedWidth = 0;
+  let allocatedHeight = 0;
+  let clipTex: WebGLTexture | null = null;
+  let sourceAllocated = false;
+  let hasActivePixels = false;
+  let presentedLayers: Array<Layer & { revision: number }> = [];
 
-  // srcTex doubles as the first upper source once the backdrop is complete.
-  const pruneChain = (doc?: PaintDocument, index = -1) => {
-    const keep = new Set<string>();
-    if (doc && doc.width === width && doc.height === height && index >= 0) {
-      for (const layer of doc.layers.slice(index + 1)) if (isDrawable(layer)) keep.add(layer.id);
+  const layerTexMap = new Map<string, {
+    tex: WebGLTexture; pixels: Uint8ClampedArray; revision: number;
+  }>();
+  const masks = new Map<Uint8ClampedArray, { tex: WebGLTexture; revision: number }>();
+  const clips = new Map<Uint8ClampedArray, { tex: WebGLTexture; revision: number }>();
+
+  // Both caches hold full-size RGBA textures and share one budget.
+  const hasCacheSpace = () =>
+    (layerTexMap.size + clips.size + 1) * width * height * 4 <= layerTextureBudgetBytes;
+
+  const deleteLayerTexture = (id: string): void => {
+    const entry = layerTexMap.get(id);
+    if (!entry) return;
+    gl.deleteTexture(entry.tex);
+    layerTexMap.delete(id);
+  };
+
+  const pruneTextures = (doc?: PaintDocument, active?: Layer, refresh = false): void => {
+    const layers = new Map(doc?.layers.map(layer => [layer.id, layer.pixels]));
+    for (const [id, entry] of layerTexMap) {
+      if (refresh || layers.get(id) !== entry.pixels || pixelRevision(entry.pixels) !== entry.revision) {
+        deleteLayerTexture(id);
+      }
     }
-    for (const [id, { tex }] of aboveTexMap) {
-      if (keep.has(id)) continue;
-      if (tex !== srcTex) gl.deleteTexture(tex);
-      aboveTexMap.delete(id);
+    const maskRefs = new Set(doc?.layers.map(layer => layer.mask));
+    const clipRefs = new Set<Uint8ClampedArray>();
+    doc?.layers.forEach((layer, i) => {
+      if (!layer.clipping || !isDrawable(layer)) return;
+      const base = findClipBase(doc, i);
+      if (base?.pixels && base.id !== active?.id) clipRefs.add(base.pixels);
+    });
+    if (!clipRefs.size && clipTex) {
+      gl.deleteTexture(clipTex);
+      clipTex = null;
     }
-    for (const tex of masks.values()) if (tex !== maskTex) gl.deleteTexture(tex);
-    for (const tex of clips.values()) if (tex !== clipTex) gl.deleteTexture(tex);
-    masks.clear();
-    clips.clear();
+    for (const [data, entry] of masks) {
+      if (maskRefs.has(data)) continue;
+      gl.deleteTexture(entry.tex);
+      masks.delete(data);
+    }
+    for (const [data, entry] of clips) {
+      if (clipRefs.has(data)) {
+        if (refresh) entry.revision = -1;
+        continue;
+      }
+      gl.deleteTexture(entry.tex);
+      clips.delete(data);
+    }
   };
 
   let contextLost = false;
 
   // GL ハンドルを破棄せず null に戻す(コンテキスト喪失後は旧ハンドルが無効なため)
   const resetHandles = (): void => {
-    aboveTexMap.clear();
+    layerTexMap.clear();
+    allocatedWidth = allocatedHeight = 0;
+    sourceAllocated = false;
+    hasActivePixels = false;
+    presentedLayers = [];
     masks.clear();
     clips.clear();
+    clipTex = null;
     program = null;
     fbo = null;
     vbo = null;
-    belowTex = activeTex = tempTex = srcTex = pingTex = pongTex = maskTex = clipTex = null;
+    belowTex = activeTex = tempTex = srcTex = pingTex = pongTex = null;
     uBackdrop = uSource = uOpacity = uBlend = uHasMask = uHasClip = uMask = uClipMask = null;
     posLoc = 0;
     cachedDoc = null;
@@ -135,8 +191,8 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): (
   const releaseResources = (): void => {
     if (!gl.isContextLost()) {
       try {
-        pruneChain();
-        for (const t of [belowTex, activeTex, tempTex, srcTex, pingTex, pongTex, maskTex, clipTex]) {
+        pruneTextures();
+        for (const t of [belowTex, activeTex, tempTex, srcTex, pingTex, pongTex]) {
           if (t) gl.deleteTexture(t);
         }
         if (fbo) gl.deleteFramebuffer(fbo);
@@ -205,9 +261,7 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): (
       srcTex = gl.createTexture();
       pingTex = gl.createTexture();
       pongTex = gl.createTexture();
-      maskTex = gl.createTexture();
-      clipTex = gl.createTexture();
-      if (!fbo || !vbo || !belowTex || !activeTex || !tempTex || !srcTex || !pingTex || !pongTex || !maskTex || !clipTex) return false;
+      if (!fbo || !vbo || !belowTex || !activeTex || !tempTex || !srcTex || !pingTex || !pongTex) return false;
 
       posLoc = gl.getAttribLocation(prog, 'a_position');
       gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
@@ -226,41 +280,93 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): (
     }
   };
 
-  const uploadR8 = (tex: WebGLTexture, data: Uint8ClampedArray): void => {
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, width, height, 0, gl.RED, gl.UNSIGNED_BYTE, data);
+  const attach = (tex: WebGLTexture): void => {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
   };
 
-  // Keep the scratch texture for the last distinct mask. Only spill to a
-  // separate texture when another pass would overwrite a cached source.
-  const auxiliary = (
-    cache: Map<Uint8ClampedArray, WebGLTexture>, scratch: WebGLTexture,
-    data: Uint8ClampedArray, chain: boolean,
-  ) => {
-    const cached = cache.get(data);
-    if (cached) return cached;
-    const upload = (tex: WebGLTexture, bytes: Uint8ClampedArray) => {
-      if (cache === masks) uploadR8(tex, bytes);
-      else uploadRGBA(gl, tex, width, height, bytes);
-    };
-    if (chain) {
-      for (const [previous, tex] of cache) {
-        if (tex !== scratch) continue;
-        const saved = gl.createTexture();
-        if (!saved) throw new Error('mask allocation failed');
-        cache.set(previous, saved);
-        upload(saved, previous);
-        break;
-      }
-      cache.set(data, scratch);
+  const clearTexture = (tex: WebGLTexture): void => {
+    attach(tex);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+  };
+
+  const cachedLayerTexture = (layer: Layer): WebGLTexture | undefined => {
+    const entry = layerTexMap.get(layer.id);
+    if (!entry || entry.pixels !== layer.pixels || entry.revision !== pixelRevision(entry.pixels)) return;
+    // Insertion order tracks the least recently used entry first.
+    layerTexMap.delete(layer.id);
+    layerTexMap.set(layer.id, entry);
+    return entry.tex;
+  };
+
+  const cacheLayer = (layer: Layer, pending: Set<string>): WebGLTexture | undefined => {
+    const pixels = layer.pixels!;
+    deleteLayerTexture(layer.id);
+    while (!hasCacheSpace()) {
+      const oldest = layerTexMap.keys().next().value;
+      // Stream this miss if admitting it would evict a source still needed in this render.
+      if (oldest === undefined || pending.has(oldest)) return;
+      deleteLayerTexture(oldest);
     }
-    upload(scratch, data);
-    return scratch;
+    const tex = gl.createTexture();
+    if (!tex) throw new Error('layer allocation failed');
+    layerTexMap.set(layer.id, { tex, pixels, revision: pixelRevision(pixels) });
+    uploadRGBA(gl, tex, width, height, pixels);
+    return tex;
+  };
+
+  const sourceTexture = (layer: Layer, pending: Set<string>): WebGLTexture => {
+    pending.delete(layer.id);
+    const tex = cachedLayerTexture(layer) ?? cacheLayer(layer, pending);
+    if (tex) return tex;
+    if (sourceAllocated) {
+      gl.bindTexture(gl.TEXTURE_2D, srcTex);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, layer.pixels!);
+    } else {
+      uploadRGBA(gl, srcTex!, width, height, layer.pixels!);
+      sourceAllocated = true;
+    }
+    return srcTex!;
+  };
+
+  const auxiliary = (
+    cache: typeof masks, data: Uint8ClampedArray,
+  ): WebGLTexture => {
+    const isMask = cache === masks;
+    const revision = isMask ? 0 : pixelRevision(data);
+    const cached = cache.get(data);
+    if (cached) {
+      if (cached.revision !== revision) {
+        gl.bindTexture(gl.TEXTURE_2D, cached.tex);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, isMask ? gl.RED : gl.RGBA, gl.UNSIGNED_BYTE, data);
+        cached.revision = revision;
+      }
+      return cached.tex;
+    }
+    if (!isMask && !hasCacheSpace()) {
+      // The layer source may already be streaming through srcTex in this pass.
+      if (clipTex) {
+        gl.bindTexture(gl.TEXTURE_2D, clipTex);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, data);
+      } else {
+        clipTex = gl.createTexture();
+        if (!clipTex) throw new Error('clip allocation failed');
+        uploadRGBA(gl, clipTex, width, height, data);
+      }
+      return clipTex;
+    }
+    const tex = gl.createTexture();
+    if (!tex) throw new Error('mask or clip allocation failed');
+    cache.set(data, { tex, revision });
+    if (isMask) {
+      bindNearest(gl, tex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, width, height, 0, gl.RED, gl.UNSIGNED_BYTE, data);
+    } else {
+      uploadRGBA(gl, tex, width, height, data);
+    }
+    return tex;
   };
 
   const findClipBase = (doc: PaintDocument, idx: number) => {
@@ -280,7 +386,6 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): (
     blend: number,
     mask?: Uint8ClampedArray | null,
     clipBase?: PaintDocument['layers'][number] | null,
-    chain = false,
   ): void => {
     gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
     if (targetFbo && targetTex) {
@@ -289,10 +394,10 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): (
     // マスク/クリップのアップロードはその時点のアクティブユニットへ bind するため、
     // ユニット 0..3 のバインドより前に済ませる(後から上書きされるのを防ぐ。gpu-compositor.ts と同順)。
     gl.activeTexture(gl.TEXTURE0);
-    const maskSource = mask && auxiliary(masks, maskTex!, mask, chain);
-    const clipSource = clipBase && (clipBase === cachedDoc?.layers[cachedActiveIndex]
+    const maskSource = mask && auxiliary(masks, mask);
+    const clipSource = clipBase && (clipBase.id === cachedDoc?.layers[cachedActiveIndex]?.id
       ? activeTex
-      : aboveTexMap.get(clipBase.id)?.tex ?? auxiliary(clips, clipTex!, clipBase.pixels!, chain));
+      : cachedLayerTexture(clipBase) ?? auxiliary(clips, clipBase.pixels!));
     gl.bindTexture(gl.TEXTURE_2D, backdrop);
     gl.uniform1i(uBackdrop, 0);
     gl.activeTexture(gl.TEXTURE1);
@@ -332,7 +437,7 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): (
     return -1;
   };
 
-  const presentChain = (dirtyRect?: DirtyRect): void => {
+  const presentChain = (dirtyRect?: DirtyRect, pending?: Set<string>): void => {
     if (!program || !fbo || !vbo || !cachedDoc || !belowTex || !activeTex || !tempTex || !srcTex || !pingTex || !pongTex) return;
     gl.useProgram(program);
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
@@ -358,39 +463,31 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): (
       hasAbove ? tempTex : null,
       belowTex,
       activeTex,
-      activeLayer?.visible ? activeLayer.opacity : 0,
+      hasActivePixels && activeLayer?.visible ? activeLayer.opacity : 0,
       activeLayer ? blendModeId(activeLayer.blendMode) : 0,
       activeLayer?.mask,
-      activeLayer?.clipping ? findClipBase(cachedDoc, cachedActiveIndex) : null,
-      true,
+      activeLayer?.clipping && isDrawable(activeLayer) ? findClipBase(cachedDoc, cachedActiveIndex) : null,
     );
 
     if (hasAbove) {
+      const upperSources = pending ?? new Set(cachedDoc.layers.slice(cachedActiveIndex + 1)
+        .filter(isDrawable).map(layer => layer.id));
       let cur = tempTex;
       let toggle = false;
       for (let i = cachedActiveIndex + 1; i <= lastAbove; i += 1) {
         const layer = cachedDoc.layers[i];
         if (!isDrawable(layer)) continue;
-        let entry = aboveTexMap.get(layer.id);
-        if (!dirtyRect || !entry || entry.pixels !== layer.pixels) {
-          const tex = entry?.tex ?? (aboveTexMap.size ? gl.createTexture() : srcTex);
-          if (!tex) throw new Error('layer allocation failed');
-          entry = { tex, pixels: layer.pixels! };
-          aboveTexMap.set(layer.id, entry);
-          uploadRGBA(gl, tex, width, height, entry.pixels);
-        }
         const isLast = i === lastAbove;
         const outTex = toggle ? pongTex : pingTex;
         drawPass(
           isLast ? null : fbo,
           isLast ? null : outTex,
           cur,
-          entry.tex,
+          sourceTexture(layer, upperSources),
           layer.opacity,
           blendModeId(layer.blendMode),
           layer.mask,
           layer.clipping ? findClipBase(cachedDoc, i) : null,
-          true,
         );
         if (!isLast) {
           cur = outTex;
@@ -414,6 +511,12 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): (
   const updateActive = (pixels: Uint8ClampedArray, dirty?: DirtyRect): boolean => {
     if (contextLost || gl.isContextLost() || !program || !activeTex || !cachedDoc) return false;
     try {
+      const active = cachedDoc.layers[cachedActiveIndex];
+      if (active?.pixels) {
+        markPixelsChanged(active.pixels);
+        deleteLayerTexture(active.id);
+      }
+      hasActivePixels = true;
       gl.bindTexture(gl.TEXTURE_2D, activeTex);
       if (dirty) {
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -431,6 +534,8 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): (
           gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
         }
       }
+      const presented = presentedLayers[cachedActiveIndex];
+      if (presented?.pixels) presented.revision = pixelRevision(presented.pixels);
       presentChain(dirty);
       if (!drainGlError() && !gl.isContextLost()) return true;
     } catch {
@@ -450,42 +555,45 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): (
         resetHandles();
         return false;
       }
-      if (!canUseGpuPath(doc)) {
+      if (!Number.isInteger(doc.width) || !Number.isInteger(doc.height)
+        || doc.width <= 0 || doc.height <= 0 || !canUseGpuPath(doc)) {
         releaseResources();
         return false;
       }
-      if (!Number.isInteger(doc.width) || !Number.isInteger(doc.height)) return false;
       try {
         drainGlError(); // 以前のエラーを今回の判定へ持ち込まない
         const index = doc.layers.findIndex(l => l.id === activeLayerId);
-        const previous = cachedDoc;
-        const pixels = doc.layers[index]?.pixels;
-        // Layers can be edited in place. Only a bounded active-layer edit can reuse the backdrop.
-        const dirty = clampDirtyRect(dirtyRect);
-        if (dirty && program && belowTex && activeTex && previous && pixels && index >= 0 && index === cachedActiveIndex
-          && doc.width === width && doc.height === height && doc.layers.length === previous.layers.length
-          && doc.layers.every((layer, i) => {
-            const old = previous.layers[i];
+        const active = doc.layers[index];
+        const pixels = active?.pixels;
+        const sameSize = doc.width === allocatedWidth && doc.height === allocatedHeight;
+        const sameLayout = cachedDoc?.id === doc.id && index === cachedActiveIndex
+          && doc.layers.length === presentedLayers.length && doc.layers.every((layer, i) => {
+            const old = presentedLayers[i];
             return layer.id === old.id && layer.visible === old.visible && layer.opacity === old.opacity
-              && layer.blendMode === old.blendMode && layer.clipping === old.clipping && layer.mask === old.mask
-              && (i === index || layer.pixels === old.pixels);
-          })) {
+              && layer.blendMode === old.blendMode && layer.clipping === old.clipping && layer.mask === old.mask;
+          });
+        const matchesPixels = (layer: Layer, i: number): boolean => {
+          const old = presentedLayers[i];
+          return layer.pixels === old.pixels && (!layer.pixels || pixelRevision(layer.pixels) === old.revision);
+        };
+        const dirty = clampDirtyRect(dirtyRect);
+        if (dirty && sameSize && sameLayout && pixels
+          && doc.layers.every((layer, i) => i === index || matchesPixels(layer, i))) {
+          if (pixels !== presentedLayers[index].pixels) pruneTextures(doc, active);
           cachedDoc = doc;
+          presentedLayers[index] = { ...active, revision: pixelRevision(pixels) };
           return updateActive(pixels, dirty);
         }
-        // Size limits are constant for a live context. A cached document
-        // of the same dimensions already passed both driver queries.
-        // テクスチャ/ビューポート上限を超える文書は GPU に載せず 2D フォールバックへ
-        const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
-        if (typeof maxTex === 'number' && maxTex > 0 && (doc.width > maxTex || doc.height > maxTex)) {
-          releaseResources();
-          return false;
-        }
-        const maxVp = gl.getParameter(gl.MAX_VIEWPORT_DIMS) as ArrayLike<number> | null;
-        if (maxVp && typeof maxVp.length === 'number' && maxVp.length >= 2) {
-          const vw = Number(maxVp[0]);
-          const vh = Number(maxVp[1]);
-          if ((vw > 0 && doc.width > vw) || (vh > 0 && doc.height > vh)) {
+
+        if (!sameSize) {
+          const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+          if (typeof maxTex === 'number' && maxTex > 0 && (doc.width > maxTex || doc.height > maxTex)) {
+            releaseResources();
+            return false;
+          }
+          const maxVp = gl.getParameter(gl.MAX_VIEWPORT_DIMS) as ArrayLike<number> | null;
+          if (maxVp && maxVp.length >= 2
+            && ((maxVp[0] > 0 && doc.width > maxVp[0]) || (maxVp[1] > 0 && doc.height > maxVp[1]))) {
             releaseResources();
             return false;
           }
@@ -494,18 +602,53 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): (
           releaseResources();
           return false;
         }
-        pruneChain(doc, index);
-        width = doc.width;
-        height = doc.height;
-        if (displayCanvas.width !== width) displayCanvas.width = width;
-        if (displayCanvas.height !== height) displayCanvas.height = height;
+        // A full refresh with unchanged inputs can be an unannounced in-place edit.
+        const refresh = sameLayout && doc.layers.every(matchesPixels) && !dirtyRect;
+        if (dirtyRect && pixels) markPixelsChanged(pixels);
+        if (!sameSize) {
+          pruneTextures();
+          allocatedWidth = allocatedHeight = 0;
+          if (sourceAllocated) uploadRGBA(gl, srcTex, 1, 1, null);
+          sourceAllocated = false;
+          width = doc.width;
+          height = doc.height;
+          if (displayCanvas.width !== width) displayCanvas.width = width;
+          if (displayCanvas.height !== height) displayCanvas.height = height;
+          for (const tex of [belowTex, activeTex, tempTex, pingTex, pongTex]) {
+            uploadRGBA(gl, tex, width, height, tex === activeTex ? pixels ?? null : null);
+          }
+          allocatedWidth = width;
+          allocatedHeight = height;
+        } else {
+          pruneTextures(doc, active, refresh);
+          // Full renders may receive masks edited in place. Refresh their bytes on first use.
+          for (const entry of masks.values()) entry.revision = -1;
+        }
+
+        const pending = new Set(doc.layers.filter(isDrawable).map(layer => layer.id));
+        const previousActive = presentedLayers[cachedActiveIndex];
+        if (previousActive?.pixels && previousActive.id !== active?.id) {
+          // Active pixels may have changed in place since either texture was uploaded.
+          const clip = clips.get(previousActive.pixels);
+          if (clip) clip.revision = -1;
+        }
+        hasActivePixels = !!pixels;
+        if (active) {
+          pending.delete(active.id);
+          deleteLayerTexture(active.id);
+        }
+        // A full render must see in-place edits even when the revision is unchanged.
+        if (sameSize && pixels) {
+          gl.bindTexture(gl.TEXTURE_2D, activeTex);
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        }
+
         cachedDoc = doc;
         cachedActiveIndex = index;
-        uploadRGBA(gl, belowTex, width, height, null);
-        uploadRGBA(gl, activeTex, width, height, null);
-        uploadRGBA(gl, tempTex, width, height, null);
-        uploadRGBA(gl, pingTex, width, height, null);
-        uploadRGBA(gl, pongTex, width, height, null);
+        presentedLayers = doc.layers.map(layer => ({
+          ...layer, revision: layer.pixels ? pixelRevision(layer.pixels) : 0,
+        }));
+        gl.disable(gl.SCISSOR_TEST);
 
         // active より下で最後に描画されるレイヤー。結果は必ず belowTex へ書く。
         // active が無い(activeIndex < 0)文書は全レイヤーを below に合成し、presentChain がそのまま画面へ出す
@@ -517,22 +660,19 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): (
           gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
           gl.disable(gl.BLEND);
           gl.disable(gl.DEPTH_TEST);
-          gl.disable(gl.SCISSOR_TEST);
-          // Preserve cached upper sources across a backdrop rebuild.
-          const lowerSource = aboveTexMap.size ? tempTex : srcTex;
+          clearTexture(pingTex);
           let cur = pingTex;
           let toggle = false;
           for (let i = 0; i <= lastBelow; i += 1) {
             const layer = doc.layers[i];
             if (!isDrawable(layer)) continue;
-            uploadRGBA(gl, lowerSource, width, height, layer.pixels ?? null);
             const isLast = i === lastBelow;
             const outTex = isLast ? belowTex : (toggle ? pingTex : pongTex);
             drawPass(
               fbo,
               outTex,
               cur,
-              lowerSource,
+              sourceTexture(layer, pending),
               layer.opacity,
               blendModeId(layer.blendMode),
               layer.mask,
@@ -541,12 +681,12 @@ export function createZeroReadbackPresenter(displayCanvas: HTMLCanvasElement): (
             cur = outTex;
             toggle = !toggle;
           }
+        } else {
+          clearTexture(belowTex);
         }
 
-        const active = cachedActiveIndex >= 0 ? doc.layers[cachedActiveIndex] : null;
-        if (active?.pixels) uploadRGBA(gl, activeTex, width, height, active.pixels);
         // 表示レイヤーが 0 枚でも presentChain が必ず最終出力(空の backdrop の描画 = 画面クリア)を行う
-        presentChain();
+        presentChain(undefined, pending);
         if (drainGlError() || gl.isContextLost()) {
           releaseResources();
           return false;

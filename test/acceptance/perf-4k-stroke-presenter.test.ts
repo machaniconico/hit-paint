@@ -250,7 +250,7 @@ describe('Cached WebGL2 chain', () => {
       ['UNPACK_ROW_LENGTH', 0], ['UNPACK_SKIP_PIXELS', 0], ['UNPACK_SKIP_ROWS', 0],
     ]);
     presenter.dispose();
-    expect(calls.deleteTexture).toHaveBeenCalledTimes(9);
+    expect(calls.deleteTexture).toHaveBeenCalledTimes(10);
   });
 
   it.each([1, 4])('rebuilds after an in-place edit to layer %i without a dirty rect', index => {
@@ -259,18 +259,19 @@ describe('Cached WebGL2 chain', () => {
     expect(presenter.setDocument(doc, doc.activeLayerId)).toBe(true);
     expect(calls.texImage2D.mock.calls.some(args => args[8] === edited)).toBe(true);
     expect(calls.drawArrays).toHaveBeenCalledTimes(5);
-    expect(calls.texSubImage2D).not.toHaveBeenCalled();
+    expect(calls.texSubImage2D.mock.calls[0].slice(2, 6)).toEqual([0, 0, 32, 16]);
     expect(calls.scissor).not.toHaveBeenCalled();
     presenter.dispose();
   });
 
-  it.each([null, { x: 32, y: 0, width: 2, height: 2 }])('uploads every layer with dirty rect %j', rect => {
+  it.each([null, { x: 32, y: 0, width: 2, height: 2 }])('uploads the full active layer with dirty rect %j', rect => {
     const { presenter, next, calls } = scene();
     expect(presenter.setDocument(next, next.activeLayerId, rect)).toBe(true);
-    const uploaded = calls.texImage2D.mock.calls.map(args => args[8]);
-    for (const layer of next.layers) expect(uploaded.some(data => data === layer.pixels)).toBe(true);
+    expect(calls.texImage2D).not.toHaveBeenCalled();
     expect(calls.drawArrays).toHaveBeenCalledTimes(5);
-    expect(calls.texSubImage2D).not.toHaveBeenCalled();
+    expect(calls.texSubImage2D).toHaveBeenCalledOnce();
+    expect(calls.texSubImage2D.mock.calls[0].slice(2, 6)).toEqual([0, 0, 32, 16]);
+    expect(calls.texSubImage2D.mock.calls[0][8]).toBe(next.layers[2].pixels);
     expect(calls.scissor).not.toHaveBeenCalled();
     presenter.dispose();
   });
@@ -293,7 +294,7 @@ describe('Cached WebGL2 chain', () => {
     const { presenter, next, calls } = scene();
     calls.texSubImage2D.mockImplementationOnce(() => { throw new Error('upload failed'); });
     expect(presenter.setDocument(next, next.activeLayerId, { x: 0, y: 0, width: 2, height: 2 })).toBe(false);
-    expect(calls.deleteTexture).toHaveBeenCalledTimes(9);
+    expect(calls.deleteTexture).toHaveBeenCalledTimes(10);
     expect(presenter.setDocument(next, next.activeLayerId)).toBe(true);
     expect(calls.drawArrays).toHaveBeenCalledTimes(5);
     presenter.dispose();
@@ -304,9 +305,11 @@ describe('Cached WebGL2 chain', () => {
     if (key === 'opacity') next.layers[1] = { ...next.layers[1], opacity: 0.5 };
     else next.layers[4] = { ...next.layers[4], pixels: next.layers[4].pixels!.slice() };
     expect(presenter.setDocument(next, next.activeLayerId, { x: 0, y: 0, width: 2, height: 2 })).toBe(true);
-    expect(calls.texImage2D).toHaveBeenCalled();
+    const uploads = calls.texImage2D.mock.calls.map(args => args[8]);
+    expect(uploads).toEqual(key === 'pixels' ? [next.layers[4].pixels] : []);
     expect(calls.drawArrays).toHaveBeenCalledTimes(5);
-    expect(calls.texSubImage2D).not.toHaveBeenCalled();
+    expect(calls.texSubImage2D.mock.calls[0].slice(2, 6)).toEqual([0, 0, 32, 16]);
+    expect(calls.scissor).not.toHaveBeenCalled();
     presenter.dispose();
   });
 });
@@ -412,7 +415,10 @@ describe('Canvas pixel history', () => {
         expect(getDirtyRectHint(rev, doc)).toBeNull();
         expect(setDocument.mock.calls).toEqual([[doc, doc.activeLayerId, null]]);
         expect(calls.texImage2D).toHaveBeenCalled();
-        expect(calls.texSubImage2D).not.toHaveBeenCalled();
+        expect(calls.scissor).not.toHaveBeenCalled();
+        for (const args of calls.texSubImage2D.mock.calls) {
+          expect(args.slice(2, 6)).toEqual([0, 0, 32, 16]);
+        }
       }
     } finally {
       dispose();
@@ -445,7 +451,7 @@ describe('Canvas pixel history', () => {
       act(store.bump);
       expect(setDocument.mock.calls).toEqual([[before.doc, before.doc.activeLayerId, null]]);
       expect(calls.texImage2D).toHaveBeenCalled();
-      expect(calls.texSubImage2D).not.toHaveBeenCalled();
+      expect(calls.scissor).not.toHaveBeenCalled();
     } finally {
       dispose();
     }
@@ -490,7 +496,10 @@ describe('Canvas pixel history', () => {
         expect(setDocument.mock.lastCall?.[0]).toBe(doc);
         for (const [, , rect] of setDocument.mock.calls) expect(rect).toBeNull();
         expect(calls.texImage2D).toHaveBeenCalled();
-        expect(calls.texSubImage2D).not.toHaveBeenCalled();
+        expect(calls.scissor).not.toHaveBeenCalled();
+        for (const args of calls.texSubImage2D.mock.calls) {
+          expect(args.slice(2, 6)).toEqual([0, 0, 32, 16]);
+        }
       }
     } finally {
       dispose();

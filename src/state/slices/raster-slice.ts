@@ -4,6 +4,7 @@ import { editableRasterLayer } from './layer-slice';
 import type { HistorySlice } from './history-slice';
 import type { LiquifyMode } from './tool-slice';
 import { bloatDab, pinchDab, pushDab } from '../../tools/liquify';
+import { markPixelsChanged } from '../../core/pixel-revisions';
 import { cloneStampDab, type CloneStampOptions } from '../../tools/clone-stamp';
 import { moveLayerPixels } from '../../tools/transform';
 import { worleyField, worleyToGrayscale } from '../../engine/cellular';
@@ -172,6 +173,7 @@ export function paintLiquifyDab(
     }
   }
 
+  markPixelsChanged(layer.pixels);
   set({ ...preview, rev: rev + 1 }, undefined, begin ? { mask: null } : undefined);
 }
 
