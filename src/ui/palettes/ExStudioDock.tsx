@@ -44,7 +44,7 @@ import { evaluateCamera2D } from '../../domain/anim/camera2d';
 import { AUDIO_SAMPLE_RATE, renderMixedAudioTimeline } from '../../domain/anim/audio-sync';
 import { frameToSeconds } from '../../domain/anim/cel-bank';
 import { synthesizeCueAudioTrack } from '../../io/audio-wav';
-import type { VideoExportRequest } from '../../io/video';
+import type { VideoExportPath, VideoExportRequest } from '../../io/video';
 import { KnifeControls, PdfPrintControls, SpreadControls, spreadRecords, type KnifeDirection } from './MangaExControls';
 import { MannequinBodyPicker, MannequinCameraControls, MannequinPhysiqueSliders, MannequinPosePresets } from './MannequinPhysiqueControls';
 import {
@@ -397,6 +397,10 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   const [savedActions, setSavedActions] = useState<AutoActionSet[]>([]);
   const [timelapseOn, setTimelapseOn] = useState(false);
   const [timelapseCount, setTimelapseCount] = useState(0);
+  const [timelapseExporting, setTimelapseExporting] = useState(false);
+  const timelapseExportPending = useRef(false);
+  const [timelapseFormat, setTimelapseFormat] = useState<'gif' | 'png-zip' | 'video'>('gif');
+  const [timelapseFps, setTimelapseFps] = useState<6 | 12 | 24 | 30>(12);
   const actionStepsRef = useRef<Array<{ action: string; params?: Record<string, unknown> }>>([]);
   const timelapseRef = useRef<TimelapseRecorder | null>(null);
 
@@ -1522,18 +1526,105 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
     setStatusMsg(`オートアクション再生完了 (${count}ステップ)`);
   };
 
-  const handleExportTimelapseZip = async () => {
+  const handleExportTimelapse = async () => {
     const rec = timelapseRef.current;
-    if (!rec || rec.frameCount === 0) return;
-    const { writeZip64 } = await import('../../io/hitbook');
-    const { downloadBlob } = await import('../../io/files');
-    const entries = rec.getFrames().map((f, i) => ({
-      name: `timelapse_${String(i + 1).padStart(4, '0')}_${f.width}x${f.height}.rgba`,
-      data: new Uint8Array(f.pixels.buffer, f.pixels.byteOffset, f.pixels.byteLength),
-    }));
-    const zip = writeZip64(entries);
-    downloadBlob(new Blob([zip.buffer as ArrayBuffer], { type: 'application/zip' }), `${doc.name || 'timelapse'}.zip`);
-    setStatusMsg(`タイムラプスZIP64書出完了 (${entries.length}フレーム)`);
+    if (timelapseExportPending.current || !rec || rec.frameCount === 0) return;
+    timelapseExportPending.current = true;
+    setTimelapseExporting(true);
+    try {
+      const frames = rec.getFrames().slice();
+      const fps = timelapseFps;
+      const baseName = doc.name || 'timelapse';
+      const [{ downloadBlob }, { encodeTimelapseGif, encodeTimelapsePngZip, normalizeTimelapseFrames }] = await Promise.all([
+        import('../../io/files'),
+        import('../../io/timelapse-export'),
+      ]);
+
+      const writePngZip = (reason?: string) => {
+        const zip = encodeTimelapsePngZip(frames, fps);
+        downloadBlob(new Blob([zip as Uint8Array<ArrayBuffer>], { type: 'application/zip' }), `${baseName}.zip`);
+        setStatusMsg(
+          `タイムラプスPNG連番ZIP64書出完了 (${frames.length}フレーム${reason ? ` / ${reason}` : ''})`,
+        );
+      };
+
+      if (timelapseFormat === 'gif') {
+        const gif = encodeTimelapseGif(frames, fps);
+        downloadBlob(new Blob([gif as Uint8Array<ArrayBuffer>], { type: 'image/gif' }), `${baseName}.gif`);
+        setStatusMsg(`タイムラプスGIF書出完了 (${frames.length}フレーム / ${fps}fps)`);
+        return;
+      }
+      if (timelapseFormat === 'png-zip') {
+        writePngZip();
+        return;
+      }
+
+      const webCodecsVideo = typeof VideoEncoder === 'function';
+      const mediaRecorder = typeof MediaRecorder === 'function';
+      if (!webCodecsVideo && !mediaRecorder) {
+        writePngZip('WebCodecs/MediaRecorder非対応');
+        return;
+      }
+
+      const browserVideo = await import('./anim-ex-browser-video').catch(() => undefined);
+      if (!browserVideo) {
+        writePngZip('動画エンコーダ利用不可');
+        return;
+      }
+      const { width, height, frames: normalized } = normalizeTimelapseFrames(frames);
+      const frameCount = normalized.length;
+      const request: VideoExportRequest = {
+        width,
+        height,
+        rate: { num: fps, den: 1 },
+        totalFrames: frameCount,
+        includeAudio: false,
+        requireStrictCfr: false,
+        renderFrame: (frameIndex) => normalized[frameIndex],
+      };
+      let video: { bytes: Uint8Array; mimeType: string; path: VideoExportPath } | undefined;
+      if (webCodecsVideo) {
+        try {
+          const { exportAnimationVideo } = await import('../../io/video');
+          const adapter = await browserVideo.createWebCodecsAdapter(request, AUDIO_SAMPLE_RATE);
+          if (adapter) {
+            try {
+              const result = await exportAnimationVideo(request, {
+                webCodecsVideo: true,
+                webCodecsAudio: false,
+                mediaRecorder: false,
+              }, adapter);
+              if (result.archiveBytes?.byteLength) {
+                video = { bytes: result.archiveBytes, mimeType: result.mimeType ?? 'video/webm', path: result.path };
+              }
+            } finally {
+              await adapter.dispose();
+            }
+          }
+        } catch {
+          // If WebCodecs did not produce a usable video, continue with MediaRecorder.
+        }
+      }
+      if (!video && mediaRecorder) {
+        try {
+          const recording = await browserVideo.recordBrowserVideo(request, undefined, AUDIO_SAMPLE_RATE);
+          if (recording?.bytes.byteLength) video = { ...recording, path: 'mediarecorder-vfr' };
+        } catch {
+          // Continue with the PNG sequence if recording fails.
+        }
+      }
+      if (!video) {
+        writePngZip('動画エンコード利用不可');
+        return;
+      }
+      const { bytes, mimeType, path } = video;
+      const extension = mimeType.startsWith('video/mp4') ? 'mp4' : 'webm';
+      downloadBlob(new Blob([bytes as Uint8Array<ArrayBuffer>], { type: mimeType }), `${baseName}.${extension}`);
+      setStatusMsg(`タイムラプス動画書出完了 (${path} / ${frameCount}コマ)`);
+    } finally {
+      timelapseExportPending.current = false;
+      setTimelapseExporting(false);
+    }
   };
 
   // --- Sub View Reference Image & Click-to-Eyedropper ---
@@ -2434,8 +2525,35 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
                 <input type="checkbox" aria-label="タイムラプス自動録画" checked={timelapseOn} onChange={(e) => setTimelapseOn(e.target.checked)} />
               </label>
               <div className="ex-status">記録フレーム: {timelapseCount}</div>
-              <button type="button" className="ex-btn" disabled={timelapseCount === 0} onClick={() => reportRejection(handleExportTimelapseZip())}>
-                タイムラプスZIP64書出
+              <label className="ex-row">
+                <span>形式</span>
+                <select
+                  className="ex-select"
+                  aria-label="タイムラプス形式"
+                  value={timelapseFormat}
+                  onChange={(e) => setTimelapseFormat(e.target.value as 'gif' | 'png-zip' | 'video')}
+                >
+                  <option value="gif">GIF</option>
+                  <option value="png-zip">PNG連番 ZIP</option>
+                  <option value="video">WebM/MP4動画</option>
+                </select>
+              </label>
+              <label className="ex-row">
+                <span>FPS</span>
+                <select
+                  className="ex-select"
+                  aria-label="タイムラプスFPS"
+                  value={String(timelapseFps)}
+                  onChange={(e) => setTimelapseFps(Number(e.target.value) as 6 | 12 | 24 | 30)}
+                >
+                  <option value="6">6</option>
+                  <option value="12">12</option>
+                  <option value="24">24</option>
+                  <option value="30">30</option>
+                </select>
+              </label>
+              <button type="button" className="ex-btn" disabled={timelapseExporting || timelapseCount === 0} onClick={() => reportRejection(handleExportTimelapse())}>
+                タイムラプス書出
               </button>
             </div>
           </>

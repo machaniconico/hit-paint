@@ -307,13 +307,13 @@ describe('AC-01 Dark Graphite form controls', () => {
       '線数', '角度', 'トーン濃度', 'EX Blend Mode', 'サブビュー参照画像', '3D左腕', '3D右腕', '3D頭傾き',
       '3Dカメラ距離', '3D頭身', '3D肩幅', '3D接地影', '3Dオービットプレビュー', 'アニメFPS', 'コマ割りテンプレート',
       'コマ間隔', '枠線幅', '直接ハンドル表示', 'フキダシ形状', 'しっぽ形状', 'フキダシセリフ', 'マンガ書体',
-      'CMYK PDF', 'タイムラプス自動録画',
+      'CMYK PDF', 'タイムラプス自動録画', 'タイムラプス形式', 'タイムラプスFPS',
     ];
     for (const label of LABELS) expect(source, label).toContain(`aria-label="${label}"`);
     expect(source).toContain('aria-label={`混色 ${idx + 1}`}');
     expect(source.match(/aria-label=/g)).toHaveLength(LABELS.length + 1);
     expect(source.match(/<input\b/g)).toHaveLength(28);
-    expect(source.match(/<select\b/g)).toHaveLength(10);
+    expect(source.match(/<select\b/g)).toHaveLength(12);
     expect(source).toContain('<StoryEditorPanel storyDrafts={storyDrafts} />');
     const story = readFileSync('src/ui/palettes/StoryEditorPanel.tsx', 'utf8');
     expect(story.match(/<input\b/g)).toHaveLength(2);
