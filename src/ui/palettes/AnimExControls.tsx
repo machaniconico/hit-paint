@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AudioSyncController, type AudioClipSpec, type AudioClockHost } from '../../domain/anim/audio-sync';
 import { cameraPoseToMatrix, evaluateCamera2D, invertMat2D, type CameraEasing, type CameraKeyframe, type CameraPose } from '../../domain/anim/camera2d';
-import { frameToSeconds, type RationalRate } from '../../domain/anim/cel-bank';
+import { frameToSeconds, migrateLegacyTimeline, type RationalRate, type TimelineV3 } from '../../domain/anim/cel-bank';
 import { decodePcm16Wav } from '../../io/audio-wav';
 import { pickFile } from '../../io/files';
+import { snapshotCurrentTimelineFrame } from '../../state/slices/animation-slice';
 import { useStore } from '../../state/store';
 import type { Viewport } from '../../types';
 
@@ -33,6 +34,40 @@ export const ANIM_RATES = {
   '23.976': { num: 24000, den: 1001 },
   '12': { num: 12, den: 1 },
 } satisfies Record<string, RationalRate>;
+
+function snapshotTimesheet(rate: RationalRate): { timeline: TimelineV3; basename: string } {
+  const { timeline, doc } = useStore.getState();
+  const snapshot = snapshotCurrentTimelineFrame(timeline, doc);
+  // Migration uses millisecond ticks. Give each source frame one tick to keep one sheet row per frame.
+  const { timeline: migrated } = migrateLegacyTimeline({
+    ...snapshot,
+    frames: snapshot.frames.map((frame) => ({ ...frame, durationMs: 1 })),
+  }, doc.width, doc.height);
+  const names = new Map<string, string>();
+  for (const frame of snapshot.frames) {
+    for (const layer of frame.layers) {
+      if (!names.has(layer.id)) names.set(layer.id, layer.name || layer.id);
+    }
+  }
+  const migratedExposures = new Map(migrated.tracks.map((track) => [track.id, track.exposures]));
+  const tracks = [...names].map(([id, name]) => {
+    const celExposures = migratedExposures.get(id);
+    const exposures = new Map<number, string | null>();
+    let previous: string | null = null;
+    for (let frameIndex = 0; frameIndex < migrated.totalFrames; frameIndex += 1) {
+      // Layers without a pixel buffer retain their existing text exposure.
+      const celId = celExposures?.get(frameIndex);
+      const layer = celId ? undefined : snapshot.frames[frameIndex].layers.find((item) => item.id === id && !item.pixels);
+      const current = celId ?? (layer ? layer.name || id : null);
+      if (current !== previous) {
+        exposures.set(frameIndex, current);
+        previous = current;
+      }
+    }
+    return { id, name, exposures };
+  });
+  return { timeline: { ...migrated, rate, tracks }, basename: doc.name || 'animation' };
+}
 
 export function getAnimSession(docId: string): AnimSessionState {
   return sessions.get(docId) ?? emptySession;
@@ -417,6 +452,36 @@ export function AnimExControls({ docId, rate, onStatus }: {
     } } });
   };
 
+  const exportXdtsSheet = async () => {
+    try {
+      const { timeline, basename } = snapshotTimesheet(rate);
+      const [{ exportXdts }, { downloadBlob }] = await Promise.all([
+        import('../../io/xdts'),
+        import('../../io/files'),
+      ]);
+      const text = exportXdts(timeline, { scene: basename, cut: '', name: basename });
+      downloadBlob(new Blob([text], { type: 'application/json' }), `${basename}.xdts`);
+      onStatus(`XDTS書出完了 (${timeline.totalFrames}コマ)`);
+    } catch (error) {
+      onStatus(`XDTS書出失敗: ${String(error)}`);
+    }
+  };
+
+  const exportTimesheetCsvFile = async () => {
+    try {
+      const { timeline, basename } = snapshotTimesheet(rate);
+      const [{ exportTimesheetCsv }, { downloadBlob }] = await Promise.all([
+        import('../../io/xdts'),
+        import('../../io/files'),
+      ]);
+      const text = exportTimesheetCsv(timeline);
+      downloadBlob(new Blob([text], { type: 'text/csv' }), `${basename}.csv`);
+      onStatus(`CSVタイムシート書出完了 (${timeline.totalFrames}コマ)`);
+    } catch (error) {
+      onStatus(`CSVタイムシート書出失敗: ${String(error)}`);
+    }
+  };
+
   return (
     <>
       <div className="ex-card">
@@ -465,6 +530,15 @@ export function AnimExControls({ docId, rate, onStatus }: {
           <button type="button" className="ex-btn" disabled={playing || loading || !frameCount}
             onClick={() => { normalizeAudioDraft(); void play(); }}>再生</button>
           <button type="button" className="ex-btn" disabled={!playing} onClick={stop}>停止</button>
+        </div>
+      </div>
+      <div className="ex-card">
+        <h4>タイムシート書出</h4>
+        <div className="ex-row">
+          <button type="button" className="ex-btn" disabled={!frameCount}
+            onClick={() => void exportXdtsSheet()}>XDTS書出</button>
+          <button type="button" className="ex-btn" disabled={!frameCount}
+            onClick={() => void exportTimesheetCsvFile()}>CSVシート</button>
         </div>
       </div>
     </>
