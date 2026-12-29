@@ -47,6 +47,8 @@ import { synthesizeCueAudioTrack } from '../../io/audio-wav';
 import type { VideoExportPath, VideoExportRequest } from '../../io/video';
 import { KnifeControls, PdfPrintControls, SpreadControls, spreadRecords, type KnifeDirection } from './MangaExControls';
 import { LazyPart } from '../LazyPart';
+import { LiquifyLiveControls } from './LiquifyLiveControls';
+import { MannequinJointRigControls } from './MannequinJointRigControls';
 import { MannequinBodyPicker, MannequinCameraControls, MannequinPhysiqueSliders, MannequinPosePresets } from './MannequinPhysiqueControls';
 import { PuppetWarpPanel } from './PuppetWarpPanel';
 import {
@@ -2057,6 +2059,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
               </label>
               <button type="button" className="ex-btn" onClick={() => reportRejection(handleApplyLiquifyCenter())}>ゆがみ適用</button>
             </div>
+            <LiquifyLiveControls />
           </>
         )}
 
@@ -2285,6 +2288,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
                 </label>
               </MannequinCameraControls>
               <MannequinPosePresets pose={mannequinPose} onApply={applyPosePreset} onStatus={setStatusMsg} />
+              <MannequinJointRigControls pose={mannequinPose} onChange={applyPosePreset} />
               <label className="ex-row">
                 <span>左腕 ({armLeftDeg}°)</span>
                 <input type="range" aria-label="3D左腕" min={-90} max={90} value={armLeftDeg} onChange={(e) => setArmPose('handL', Number(e.target.value))} />

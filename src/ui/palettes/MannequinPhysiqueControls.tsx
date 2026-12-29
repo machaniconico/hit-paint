@@ -14,6 +14,7 @@ import {
   MANNEQUIN_CAMERA_LIMITS,
   MANNEQUIN_CAMERA_PRESETS,
   MANNEQUIN_GENDER_PRESETS,
+  MANNEQUIN_FK_JOINTS,
   mannequinBoneRadius,
   poseMannequin,
   sanitizeMannequinCameraValue,
@@ -600,6 +601,11 @@ function isSameBodyPose(a: MannequinPose, b: MannequinPose): boolean {
     && a.armRightDeg === b.armRightDeg
     && a.headTiltDeg === b.headTiltDeg
     && (a.headPitchDeg ?? 0) === (b.headPitchDeg ?? 0)
+    && MANNEQUIN_FK_JOINTS.every(({ id }) => {
+      const p = a.jointAngles?.[id], q = b.jointAngles?.[id];
+      return (p?.pitchDeg ?? 0) === (q?.pitchDeg ?? 0) && (p?.yawDeg ?? 0) === (q?.yawDeg ?? 0)
+        && (p?.rollDeg ?? 0) === (q?.rollDeg ?? 0);
+    })
     && IK_HANDLES.every(([limb]) => {
       const p = a.ikTargets?.[limb];
       const q = b.ikTargets?.[limb];

@@ -49,7 +49,7 @@ export function computeMannequinWorldBones(
   const headScale = morph?.headScale ?? 1.0;
   const limbThick = morph?.limbThickness ?? 1.0;
   return computeMannequinBoneTransforms(scene, morph).map(({ bone: { id }, start, end }, i) => {
-    const radiusM = id === 'head' ? 0.11 * headScale : id === 'spine' || id === 'pelvis' ? 0.13 * limbThick : 0.055 * limbThick;
+    const radiusM = id === 'head' ? 0.11 * headScale : id === 'spine' || id === 'chest' || id === 'pelvis' ? 0.13 * limbThick : 0.055 * limbThick;
     return { id, objectId: i + 1, start, end, radiusM };
   });
 }
@@ -72,11 +72,14 @@ function shapeBody(bones: WorldBoneSegment[], radiusFor: (partId: string) => num
   };
   const spine = byId.get('spine');
   if (spine) {
-    const along = (t: number) => vec3Add(spine.start, vec3Scale(vec3Sub(spine.end, spine.start), t));
-    link('chest', spine, along(0.58), along(0.8));
+    const chest = byId.get('chest');
+    const torso = chest ?? spine;
+    const along = (t: number) => vec3Add(torso.start, vec3Scale(vec3Sub(torso.end, torso.start), t));
+    // Older scenes have a single spine segment and need a synthetic chest.
+    if (!chest) link('chest', spine, along(0.58), along(0.8));
     for (const [id, armId] of [['collarL', 'upperArmL'], ['collarR', 'upperArmR']]) {
       const arm = byId.get(armId);
-      if (arm) link(id, spine, along(0.86), arm.start);
+      if (arm) link(id, torso, along(chest ? 0.92 : 0.86), arm.start);
     }
   }
   const pelvis = byId.get('pelvis');
