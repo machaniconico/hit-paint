@@ -340,6 +340,11 @@ function FileMenu({ onNew, onOpenFile }: { onNew: () => void; onOpenFile?: () =>
       <Item label="PNG書き出し" onClick={exportPng} />
       <Item label="SVG書き出し" onClick={exportSvg} />
       <Sep />
+      <Item label="アップデートを確認" onClick={() => {
+        void import('./desktop-session').then(m => m.checkForAppUpdates())
+          .catch(() => notifyStudio('アップデートの確認に失敗しました。', 'error'));
+      }} />
+      <Sep />
       <Item label="プロジェクト保存(JSON)" onClick={saveProjectJson} />
       <Item label="作品保存" onClick={saveBook} />
       <label className="menu-file">
@@ -355,11 +360,6 @@ function FileMenu({ onNew, onOpenFile }: { onNew: () => void; onOpenFile?: () =>
           }}
         />
       </label>
-      <Sep />
-      <Item label="アップデートを確認" onClick={() => {
-        void import('./desktop-session').then(m => m.checkForAppUpdates())
-          .catch(() => notifyStudio('アップデートの確認に失敗しました。', 'error'));
-      }} />
     </Menu>
   );
 }
