@@ -119,7 +119,7 @@ export function LiquifyLiveControls() {
         <canvas key={cpuOnly ? 'cpu' : 'gpu'} ref={canvas} aria-label="ゆがみプレビュー"
           width={Math.max(1, Math.round(width * scale))} height={Math.max(1, Math.round(height * scale))}
           style={{ width: '100%', maxWidth: 240 * width / height, height: 'auto', alignSelf: 'center',
-            background: '#fff', touchAction: 'none', cursor: 'crosshair' }}
+            background: 'var(--studio-bg)', touchAction: 'none', cursor: 'crosshair' }}
           onPointerDown={dab} onPointerMove={dab} onPointerUp={end} onPointerCancel={end} onLostPointerCapture={end} />
         <div className="ex-row">
           <button type="button" className="ex-btn" disabled={!dirty} onClick={reset}>ゆがみリセット</button>
