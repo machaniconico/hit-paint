@@ -160,7 +160,7 @@ export function computeMannequinBoneTransforms(scene: MannequinScene, morph?: Bo
     };
     const start = vec3Add(parent?.start ?? { x: 0, y: 0, z: 0 }, quatRotateVec(parentRotation, local));
     const rotation = quatMul(parentRotation, bone.rotation);
-    const up = bone.id === 'head' || bone.id === 'spine' || bone.id === 'pelvis';
+    const up = bone.id === 'head' || bone.id === 'spine' || bone.id === 'chest' || bone.id === 'neck' || bone.id === 'pelvis';
     const length = bone.lengthM * (bone.id === 'head' ? (morph?.headScale ?? 1) : heightScale);
     const end = vec3Add(start, quatRotateVec(rotation, { x: 0, y: up ? length : -length, z: 0 }));
     world.set(bone.id, { start, rotation });
@@ -316,11 +316,13 @@ export function createDefaultMannequin(id = 'mannequin-1'): MannequinScene {
     proportionScale: { height: 1, shoulderWidth: 1, limbLength: 1 },
     bones: [
       { id: 'pelvis', parentId: null, lengthM: 0.15, localPosition: { x: 0, y: 0.95, z: 0 }, rotation: idQuat },
-      { id: 'spine', parentId: 'pelvis', lengthM: 0.45, localPosition: { x: 0, y: 0.15, z: 0 }, rotation: idQuat },
-      { id: 'head', parentId: 'spine', lengthM: 0.22, localPosition: { x: 0, y: 0.45, z: 0 }, rotation: idQuat },
-      { id: 'upperArmL', parentId: 'spine', lengthM: 0.30, localPosition: { x: -0.2, y: 0.4, z: 0 }, rotation: idQuat, limit: limitArm },
+      { id: 'spine', parentId: 'pelvis', lengthM: 0.24, localPosition: { x: 0, y: 0.15, z: 0 }, rotation: idQuat },
+      { id: 'chest', parentId: 'spine', lengthM: 0.16, localPosition: { x: 0, y: 0.24, z: 0 }, rotation: idQuat },
+      { id: 'neck', parentId: 'chest', lengthM: 0.05, localPosition: { x: 0, y: 0.16, z: 0 }, rotation: idQuat },
+      { id: 'head', parentId: 'neck', lengthM: 0.22, localPosition: { x: 0, y: 0.05, z: 0 }, rotation: idQuat },
+      { id: 'upperArmL', parentId: 'chest', lengthM: 0.30, localPosition: { x: -0.2, y: 0.16, z: 0 }, rotation: idQuat, limit: limitArm },
       { id: 'foreArmL', parentId: 'upperArmL', lengthM: 0.27, localPosition: { x: 0, y: -0.30, z: 0 }, rotation: idQuat, limit: limitArm },
-      { id: 'upperArmR', parentId: 'spine', lengthM: 0.30, localPosition: { x: 0.2, y: 0.4, z: 0 }, rotation: idQuat, limit: limitArm },
+      { id: 'upperArmR', parentId: 'chest', lengthM: 0.30, localPosition: { x: 0.2, y: 0.16, z: 0 }, rotation: idQuat, limit: limitArm },
       { id: 'foreArmR', parentId: 'upperArmR', lengthM: 0.27, localPosition: { x: 0, y: -0.30, z: 0 }, rotation: idQuat, limit: limitArm },
       { id: 'thighL', parentId: 'pelvis', lengthM: 0.44, localPosition: { x: -0.1, y: 0, z: 0 }, rotation: idQuat },
       { id: 'shinL', parentId: 'thighL', lengthM: 0.43, localPosition: { x: 0, y: -0.44, z: 0 }, rotation: idQuat },
@@ -408,7 +410,7 @@ export function applyPhysiqueToMannequin(scene: MannequinScene, physique: Manneq
     if (b.id === 'pelvis') {
       y += (limb - 1) * legLengthM;
       lengthM *= torso;
-    } else if (b.id === 'spine') {
+    } else if (b.id === 'spine' || b.id === 'chest' || b.id === 'neck') {
       y *= torso;
       lengthM *= torso;
     } else if (b.id === 'head') {
@@ -505,7 +507,34 @@ export function getMannequinLimbPositions(scene: MannequinScene): Partial<Record
   return positions;
 }
 
+export const MANNEQUIN_FK_JOINTS = [
+  { id: 'spine', label: '背骨' }, { id: 'chest', label: '胸' },
+  { id: 'neck', label: '首' }, { id: 'head', label: '頭' },
+  { id: 'upperArmL', label: '左上腕' }, { id: 'forearmL', label: '左前腕' },
+  { id: 'upperArmR', label: '右上腕' }, { id: 'forearmR', label: '右前腕' },
+  { id: 'thighL', label: '左太もも' }, { id: 'shinL', label: '左すね' },
+  { id: 'thighR', label: '右太もも' }, { id: 'shinR', label: '右すね' },
+] as const;
+
+export type MannequinFkJointId = typeof MANNEQUIN_FK_JOINTS[number]['id'];
+
+export interface JointEulerDeg {
+  readonly pitchDeg: number;
+  readonly yawDeg: number;
+  readonly rollDeg: number;
+}
+
+/** Local X pitch, then Y yaw, then Z roll. */
+export function quatFromEulerDeg({ pitchDeg, yawDeg, rollDeg }: JointEulerDeg): Quat {
+  const rad = (v: number) => Number.isFinite(v) ? (v % 360) * Math.PI / 180 : 0;
+  const pitch = quatFromAxisAngle({ x: 1, y: 0, z: 0 }, rad(pitchDeg));
+  const yaw = quatFromAxisAngle({ x: 0, y: 1, z: 0 }, rad(yawDeg));
+  const roll = quatFromAxisAngle({ x: 0, y: 0, z: 1 }, rad(rollDeg));
+  return quatMul(roll, quatMul(yaw, pitch));
+}
+
 export interface MannequinPose {
+  readonly jointAngles?: Partial<Record<MannequinFkJointId, JointEulerDeg>>;
   readonly armLeftDeg: number;
   readonly armRightDeg: number;
   readonly headTiltDeg: number;
@@ -515,6 +544,28 @@ export interface MannequinPose {
   readonly camPitchDeg?: number;
   readonly camFovDeg?: number;
   readonly ikTargets?: Partial<Record<MannequinIkLimb, Vec3>>;
+}
+
+function opposite<T extends MannequinFkJointId | MannequinIkLimb>(id: T): T {
+  return id.replace(/[LR]$/, side => side === 'L' ? 'R' : 'L') as T;
+}
+
+export function mirrorMannequinPose(pose: MannequinPose): MannequinPose {
+  const jointAngles: NonNullable<MannequinPose['jointAngles']> = {};
+  for (const { id } of MANNEQUIN_FK_JOINTS) {
+    const e = pose.jointAngles?.[id];
+    if (e) jointAngles[opposite(id)] = { pitchDeg: e.pitchDeg, yawDeg: -e.yawDeg, rollDeg: -e.rollDeg };
+  }
+  const ikTargets: NonNullable<MannequinPose['ikTargets']> = {};
+  for (const [id] of IK_CHAINS) {
+    const target = pose.ikTargets?.[id];
+    if (target) ikTargets[opposite(id)] = { ...target, x: -target.x };
+  }
+  return {
+    ...pose, armLeftDeg: pose.armRightDeg, armRightDeg: pose.armLeftDeg, headTiltDeg: -pose.headTiltDeg,
+    ...(pose.jointAngles && { jointAngles }),
+    ...(pose.ikTargets && { ikTargets }),
+  };
 }
 
 export type MannequinCameraPose = Required<Pick<MannequinPose, 'camDistM' | 'camYawDeg' | 'camPitchDeg' | 'camFovDeg'>>;
@@ -592,6 +643,17 @@ export function sanitizeMannequinCameraValue(key: keyof MannequinCameraPose, val
 
 export function sanitizeMannequinPose(raw: unknown): MannequinPose & MannequinCameraPose {
   const src = asRecord(raw);
+  const angles = asRecord(src.jointAngles);
+  const jointAngles: NonNullable<MannequinPose['jointAngles']> = {};
+  for (const { id } of MANNEQUIN_FK_JOINTS) {
+    const { pitchDeg, yawDeg, rollDeg } = asRecord(angles[id]);
+    if (![pitchDeg, yawDeg, rollDeg].some(finiteNumber)) continue;
+    jointAngles[id] = {
+      pitchDeg: boundedNumber(pitchDeg, 0, -180, 180),
+      yawDeg: boundedNumber(yawDeg, 0, -180, 180),
+      rollDeg: boundedNumber(rollDeg, 0, -180, 180),
+    };
+  }
   const targets = asRecord(src.ikTargets);
   const ikTargets: Partial<Record<MannequinIkLimb, Vec3>> = {};
   for (const [limb] of IK_CHAINS) {
@@ -607,6 +669,7 @@ export function sanitizeMannequinPose(raw: unknown): MannequinPose & MannequinCa
     camYawDeg: sanitizeMannequinCameraValue('camYawDeg', src.camYawDeg),
     camPitchDeg: sanitizeMannequinCameraValue('camPitchDeg', src.camPitchDeg),
     camFovDeg: sanitizeMannequinCameraValue('camFovDeg', src.camFovDeg),
+    ...(Object.keys(jointAngles).length ? { jointAngles } : {}),
     ...(Object.keys(ikTargets).length > 0 ? { ikTargets } : {}),
   };
 }
@@ -643,11 +706,18 @@ export function poseMannequin(scene: MannequinScene, pose: MannequinPose): Manne
     ...scene,
     camera: { ...scene.camera, position, yawDeg, pitchDeg, fovYDeg },
     bones: scene.bones.map((bone) => {
-      if (!(bone.id in degByBone)) return bone;
-      const tilt = quatFromAxisAngle({ x: 0, y: 0, z: 1 }, degByBone[bone.id] * Math.PI / 180);
-      const rotation = bone.id === 'head' && headPitch !== 0
-        ? quatMul(tilt, quatFromAxisAngle({ x: 1, y: 0, z: 0 }, headPitch * Math.PI / 180))
-        : tilt;
+      // Serialized scenes use foreArmL/R, while the public FK ids use forearmL/R.
+      const id = bone.id.replace(/^foreArm/, 'forearm') as MannequinFkJointId;
+      const angles = pose.jointAngles?.[id];
+      let rotation = bone.rotation;
+      if (bone.id in degByBone) {
+        rotation = quatFromAxisAngle({ x: 0, y: 0, z: 1 }, degByBone[bone.id] * Math.PI / 180);
+        if (bone.id === 'head' && headPitch !== 0) {
+          rotation = quatMul(rotation, quatFromAxisAngle({ x: 1, y: 0, z: 0 }, headPitch * Math.PI / 180));
+        }
+      } else if (!angles) return bone;
+      if (angles) rotation = quatMul(rotation, quatFromEulerDeg(angles));
+      if (bone.limit) rotation = clampSwingTwist(rotation, bone.limit);
       return { ...bone, rotation };
     }),
   };
