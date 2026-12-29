@@ -60,6 +60,7 @@ jobs:
     runs-on: windows-latest
     env:
       RELEASE_STAGING_DIR: release-assets
+      WINDOWS_SIGNING_ENABLED: ${{ secrets.WINDOWS_CERT_PFX_BASE64 != '' && secrets.WINDOWS_CERT_PASSWORD != '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -80,6 +81,29 @@ jobs:
 
       - name: Build Windows Tauri bundles
         run: npx --yes @tauri-apps/cli@^2 build
+
+      - name: Sign Windows installers with Authenticode
+        if: env.WINDOWS_SIGNING_ENABLED == 'true'
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $tool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (!$tool) { throw 'Windows SDK signtool.exe was not found' }
+          $installers = @(Get-ChildItem -Path src-tauri/target/release/bundle -Recurse -File -Include *.exe,*.msi)
+          if (!$installers.Count) { throw 'No Windows installers found' }
+          $pfx = Join-Path $env:RUNNER_TEMP "$([guid]::NewGuid()).pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            foreach ($installer in $installers) {
+              & $tool.FullName sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfx /p $env:WINDOWS_CERT_PASSWORD $installer.FullName
+              if ($LASTEXITCODE -ne 0) { throw "Signing failed for $($installer.Name)" }
+            }
+          } finally {
+            if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx -Force }
+          }
 
       - name: Stage Windows release assets and generate SHA256SUMS.txt
         run: npx --no-install vite-node --script scripts/stage-windows-release.ts

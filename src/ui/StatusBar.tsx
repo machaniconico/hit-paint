@@ -59,7 +59,7 @@ export function viewAroundCenter(
 }
 
 /** 回転を保ったまま文書全体を 16px の余白つきでステージ中央へ収める。未計測のステージでは何も書かない。 */
-function fitToView(): void {
+export function fitToView(): void {
   const { doc, viewport } = useStore.getState();
   const stage = document.querySelector('.stage');
   const sw = stage?.clientWidth ?? 0;

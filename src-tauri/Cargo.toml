@@ -1,6 +1,6 @@
 [package]
 name = "hit-paint-desktop"
-version = "0.2.0"
+version = "0.3.0"
 description = "HIT Paint EX — Native Rust Desktop Application (Tauri v2)"
 authors = ["HIT Paint Contributors"]
 license = "MIT"

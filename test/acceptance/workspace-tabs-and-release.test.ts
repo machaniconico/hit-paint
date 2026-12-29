@@ -545,14 +545,14 @@ describe('desktop release metadata', () => {
   const workflow = readFileSync(resolve('.github/workflows/release-desktop.yml'), 'utf8');
   const publishStep = workflow.split('      - name: Publish GitHub Release\n')[1];
 
-  it('keeps app version 0.2.0 consistent across package and Tauri manifests', () => {
+  it('keeps app version 0.3.0 consistent across package and Tauri manifests', () => {
     const pkg = JSON.parse(readFileSync(resolve('package.json'), 'utf8')) as { version: string };
     const tauri = JSON.parse(readFileSync(resolve('src-tauri/tauri.conf.json'), 'utf8')) as { version: string };
     const cargo = readFileSync(resolve('src-tauri/Cargo.toml'), 'utf8');
     const cargoVersion = /^version\s*=\s*"([^"]+)"/m.exec(cargo)?.[1];
-    expect(pkg.version).toBe('0.2.0');
-    expect(tauri.version).toBe('0.2.0');
-    expect(cargoVersion).toBe('0.2.0');
+    expect(pkg.version).toBe('0.3.0');
+    expect(tauri.version).toBe('0.3.0');
+    expect(cargoVersion).toBe('0.3.0');
   });
 
   it('bundles an existing .ico icon for Windows installers', () => {

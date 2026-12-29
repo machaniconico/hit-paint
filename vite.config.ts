@@ -1,3 +1,4 @@
+import { version } from './package.json';
 import { createHash } from 'node:crypto';
 import {
   defineConfig,
@@ -204,6 +205,7 @@ export default defineConfig(({ command }) => {
   plugins.push(react(production ? { jsxRuntime: 'classic' } : {}), optimizer);
   return {
     plugins,
+    define: { __HITPAINT_VERSION__: JSON.stringify(version) },
     ...(production
       ? {
           esbuild: {

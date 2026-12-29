@@ -1,3 +1,6 @@
+import { isModalOpen } from './menu-popover';
+import { fitToView, viewAroundCenter } from './StatusBar';
+import { undoRedoWithOrder } from './layer-groups';
 import type { PickedFile } from '../types';
 import { useStore } from '../state/store';
 import {
@@ -12,6 +15,9 @@ import {
   fileExistsNative,
   getDefaultProjectsDirNative,
   isTauriDesktop,
+  listenNativeMenuAction,
+  listenNativeOpenFiles,
+  takeLaunchFilesNative,
   readBinaryFileNative,
   saveBinaryFileNative,
 } from '../platform/browser/tauri-bridge';
@@ -377,4 +383,108 @@ export async function handleDroppedFiles(files: FileList | File[]): Promise<bool
     );
     return false;
   }
+}
+
+let launchFilesQueue = Promise.resolve();
+
+export function openLaunchFilesOnStartup(): Promise<void> {
+  const pending = launchFilesQueue.then(drainLaunchFiles);
+  launchFilesQueue = pending.catch(() => {});
+  return pending;
+}
+
+async function drainLaunchFiles(): Promise<void> {
+  for (const path of await takeLaunchFilesNative()) {
+    if (!SUPPORTED_DROP.test(path)) continue;
+    await openRecentFileEntry({
+      name: path.split(/[\\/]/).pop() || path, path, format: extensionOf(path), openedAt: Date.now(),
+    });
+  }
+}
+
+function versionParts(value: string): number[] {
+  if (!/^v?\d+\.\d+\.\d+$/.test(value)) throw new Error('Invalid version');
+  const parts = value.replace(/^v/, '').split('.').map(Number);
+  if (!parts.every(Number.isSafeInteger)) throw new Error('Invalid version');
+  return parts;
+}
+
+export function compareSemver(a: string, b: string): number {
+  const left = versionParts(a);
+  const right = versionParts(b);
+  return Math.sign(left[0] - right[0] || left[1] - right[1] || left[2] - right[2]);
+}
+
+declare const __HITPAINT_VERSION__: string;
+
+export async function checkForAppUpdates(
+  { currentVersion = __HITPAINT_VERSION__, fetchImpl }: { currentVersion?: string; fetchImpl?: typeof fetch } = {},
+): Promise<boolean> {
+  try {
+    const response = await (fetchImpl ?? fetch)('https://api.github.com/repos/machaniconico/hit-paint/releases/latest');
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const { tag_name, html_url } = await response.json();
+    if (typeof tag_name !== 'string' || typeof html_url !== 'string' || !html_url.trim()) {
+      throw new Error('Invalid release');
+    }
+    const newer = compareSemver(tag_name, currentVersion) > 0;
+    notifyStudio(newer
+      ? `新しいバージョン ${tag_name} が利用できます。\n${html_url}`
+      : `お使いのバージョン（${currentVersion}）は最新です。`, 'info');
+    return newer;
+  } catch {
+    notifyStudio('アップデートの確認に失敗しました。時間をおいて再試行してください。', 'error');
+    return false;
+  }
+}
+
+export async function handleNativeMenuAction(action: string): Promise<boolean> {
+  const state = useStore.getState();
+  if (state.isStroking || isModalOpen() || document.querySelector('.app')?.closest('[inert]')) return false;
+  switch (action) {
+    case 'save': return saveCurrentDocumentOverwrite();
+    case 'undo':
+    case 'redo': undoRedoWithOrder(action); break;
+    case 'zoom-in':
+    case 'zoom-out':
+      viewAroundCenter({ zoom: state.viewport.zoom * (action === 'zoom-in' ? 1.25 : 1 / 1.25) });
+      break;
+    case 'zoom-fit': fitToView(); break;
+    case 'check-updates': await checkForAppUpdates(); break;
+    case 'new':
+    case 'open':
+      if (!confirmDiscardDirty('native:' + action)) return false;
+      window.dispatchEvent(new Event('hitpaint:native-' + action));
+      break;
+    default: return false;
+  }
+  return true;
+}
+
+let disposeDesktop: (() => void) | undefined;
+
+export function initDesktopIntegration(): () => void {
+  if (!isTauriDesktop()) return () => {};
+  if (disposeDesktop) return disposeDesktop;
+  let disposed = false;
+  const listeners: Array<() => void> = [];
+  const report = (error: unknown) => notifyStudio('デスクトップ連携に失敗しました: ' + String(error), 'error');
+  const openFiles = () => {
+    if (!disposed) void openLaunchFilesOnStartup().catch(report);
+  };
+  const keepListener = (stop: () => void) => {
+    if (disposed) stop();
+    else listeners.push(stop);
+  };
+  // Register first so the initial drain also covers files queued before the listener was ready.
+  void listenNativeOpenFiles(openFiles).then(keepListener).catch(report).then(openFiles);
+  void listenNativeMenuAction(action => {
+    if (!disposed) void handleNativeMenuAction(action).catch(report);
+  }).then(keepListener).catch(report);
+  return disposeDesktop = () => {
+    if (disposed) return;
+    disposed = true;
+    disposeDesktop = undefined;
+    for (const stop of listeners) stop();
+  };
 }
