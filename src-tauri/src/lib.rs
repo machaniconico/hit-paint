@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -232,9 +233,17 @@ fn save_binary_file(path: String, bytes: Vec<u8>) -> Result<usize, String> {
     atomic_write_bytes(&PathBuf::from(path), &bytes)
 }
 
+fn read_regular_file_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("READ_FILE_FAILED: {e}"))?;
+    if !meta.is_file() {
+        return Err("NOT_A_REGULAR_FILE".to_string());
+    }
+    fs::read(path).map_err(|e| format!("READ_FILE_FAILED: {e}"))
+}
+
 #[tauri::command]
 fn read_binary_file(path: String) -> Result<Vec<u8>, String> {
-    fs::read(&path).map_err(|e| format!("READ_FILE_FAILED: {e}"))
+    read_regular_file_bytes(Path::new(&path))
 }
 
 #[tauri::command]
@@ -438,10 +447,169 @@ fn list_system_fonts_cmd() -> Vec<String> {
     list_system_fonts()
 }
 
+pub fn extract_launch_file_args(args: &[String]) -> Vec<String> {
+    extract_launch_file_args_os(args)
+}
+
+pub fn extract_launch_file_args_os<I, S>(args: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut files = Vec::new();
+    for arg in args.into_iter().skip(1) {
+        if let Some(path) = arg.as_ref().to_str().filter(|arg| !arg.starts_with('-')) {
+            push_supported_launch_path(&mut files, path);
+        }
+    }
+    files
+}
+
+pub fn extract_opened_file_urls(urls: &[tauri::Url]) -> Vec<String> {
+    let mut files = Vec::new();
+    for url in urls.iter().filter(|url| url.scheme() == "file") {
+        if let Ok(path) = url.to_file_path() {
+            if let Some(path) = path.to_str() {
+                push_supported_launch_path(&mut files, path);
+            }
+        }
+    }
+    files
+}
+
+fn push_supported_launch_path(files: &mut Vec<String>, path: &str) {
+    let supported = Path::new(path)
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| SUPPORTED_EXTENSIONS.iter().any(|e| ext.eq_ignore_ascii_case(e)));
+    if supported && !files.iter().any(|file| file == path) {
+        files.push(path.to_owned());
+    }
+}
+
+struct LaunchFilesState(std::sync::Mutex<Vec<String>>);
+
+#[tauri::command]
+fn take_launch_files(state: tauri::State<LaunchFilesState>) -> Vec<String> {
+    std::mem::take(&mut *state.0.lock().unwrap_or_else(|err| err.into_inner()))
+}
+
+pub fn menu_action_id_to_event(id: &str) -> Option<&'static str> {
+    match id {
+        "menu:new" => Some("new"),
+        "menu:open" => Some("open"),
+        "menu:save" => Some("save"),
+        "menu:undo" => Some("undo"),
+        "menu:redo" => Some("redo"),
+        "menu:zoom-in" => Some("zoom-in"),
+        "menu:zoom-out" => Some("zoom-out"),
+        "menu:zoom-fit" => Some("zoom-fit"),
+        "menu:check-updates" => Some("check-updates"),
+        _ => None,
+    }
+}
+
+fn version_parts(version: &str) -> Option<[u64; 3]> {
+    let mut parts = version.strip_prefix('v').unwrap_or(version).split('.');
+    let mut result = [0; 3];
+    for value in &mut result {
+        let part = parts.next()?;
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *value = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(result)
+}
+
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    matches!((version_parts(current), version_parts(latest)), (Some(a), Some(b)) if b > a)
+}
+
+#[derive(Debug, Serialize)]
+pub struct UpdateCheckResult {
+    pub tag_name: String,
+    pub html_url: String,
+    pub sha256sums_url: Option<String>,
+    pub update_available: bool,
+}
+
+pub fn parse_latest_release_info(
+    current_version: &str,
+    json: &str,
+) -> Result<UpdateCheckResult, String> {
+    #[derive(Deserialize)]
+    struct Release {
+        tag_name: String,
+        html_url: String,
+        #[serde(default)]
+        assets: Vec<Asset>,
+    }
+    #[derive(Deserialize)]
+    struct Asset {
+        name: String,
+        browser_download_url: Option<String>,
+    }
+    let release: Release = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    if version_parts(&release.tag_name).is_none()
+        || version_parts(current_version).is_none()
+        || release.html_url.trim().is_empty()
+    {
+        return Err("Invalid release metadata".into());
+    }
+    Ok(UpdateCheckResult {
+        update_available: is_newer_version(current_version, &release.tag_name),
+        tag_name: release.tag_name,
+        html_url: release.html_url,
+        sha256sums_url: release
+            .assets
+            .into_iter()
+            .find(|asset| asset.name == "SHA256SUMS.txt")
+            .and_then(|asset| asset.browser_download_url),
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let files = extract_launch_file_args_os(std::env::args_os());
+    let builder = tauri::Builder::default().manage(LaunchFilesState(files.into()));
+    #[cfg(desktop)]
+    let builder = builder.setup(|app| {
+        use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+        use tauri::Emitter;
+
+        let file = SubmenuBuilder::new(app, "File")
+            .text("menu:new", "New…")
+            .text("menu:open", "Open…")
+            .item(&PredefinedMenuItem::separator(app)?)
+            .text("menu:save", "Save")
+            .build()?;
+        let edit = SubmenuBuilder::new(app, "Edit")
+            .text("menu:undo", "Undo")
+            .text("menu:redo", "Redo")
+            .build()?;
+        let view = SubmenuBuilder::new(app, "View")
+            .text("menu:zoom-in", "Zoom In")
+            .text("menu:zoom-out", "Zoom Out")
+            .text("menu:zoom-fit", "Fit to View")
+            .build()?;
+        let updates =
+            MenuItemBuilder::with_id("menu:check-updates", "Check for Updates…").build(app)?;
+        let help = SubmenuBuilder::new(app, "Help").item(&updates).build()?;
+        let menu = MenuBuilder::new(app);
+        #[cfg(target_os = "macos")]
+        let menu = menu.item(&SubmenuBuilder::new(app, "HIT Paint EX").quit().build()?);
+        app.set_menu(menu.items(&[&file, &edit, &view, &help]).build()?)?;
+        app.on_menu_event(|app, event| {
+            if let Some(action) = menu_action_id_to_event(event.id().as_ref()) {
+                let _ = app.emit("hitpaint://menu-action", action);
+            }
+        });
+        Ok(())
+    });
+    builder
         .invoke_handler(tauri::generate_handler![
+            take_launch_files,
             app_info,
             native_sha256,
             get_default_projects_dir,
@@ -454,13 +622,162 @@ pub fn run() {
             encode_video_native,
             list_system_fonts_cmd,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running HIT Paint EX desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building HIT Paint EX desktop application")
+        .run(|_app, _event| {
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            if let tauri::RunEvent::Opened { urls } = _event {
+                use tauri::{Emitter, Manager};
+
+                let paths = extract_opened_file_urls(&urls);
+                if !paths.is_empty() {
+                    let state = _app.state::<LaunchFilesState>();
+                    {
+                        let mut pending = state.0.lock().unwrap_or_else(|err| err.into_inner());
+                        for path in paths {
+                            if !pending.contains(&path) {
+                                pending.push(path);
+                            }
+                        }
+                    }
+                    let _ = _app.emit("hitpaint://open-files", ());
+                }
+            }
+        });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_files_filter_and_preserve_order() {
+        let args = [
+            "app.psd",
+            "--flag.clip",
+            "-x.sut",
+            "a.PsD",
+            "x.txt",
+            "b.SUT",
+            "a.PsD",
+            "c.hitbook",
+        ];
+        assert_eq!(
+            extract_launch_file_args(&args.map(String::from)),
+            ["a.PsD", "b.SUT", "c.hitbook"]
+        );
+        assert!(extract_launch_file_args(&[]).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_files_skip_non_utf8_arguments() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let args = [
+            OsString::from("app"),
+            OsString::from("a.PsD"),
+            OsString::from_vec(b"\xff.psd".to_vec()),
+            OsString::from("--flag.clip"),
+            OsString::from("a.PsD"),
+            OsString::from("b.clip"),
+        ];
+        assert_eq!(extract_launch_file_args_os(args), ["a.PsD", "b.clip"]);
+    }
+
+    #[test]
+    fn opened_urls_decode_paths_and_filter_in_order() {
+        let dir = std::env::temp_dir();
+        let first = dir.join("first drawing.PsD");
+        let second = dir.join("second.SUT");
+        let first_url = tauri::Url::from_file_path(&first).unwrap();
+        let urls = [
+            first_url.clone(),
+            tauri::Url::parse("https://example.com/other.psd").unwrap(),
+            tauri::Url::from_file_path(dir.join("other.txt")).unwrap(),
+            tauri::Url::from_file_path(&second).unwrap(),
+            first_url,
+        ];
+        assert_eq!(
+            extract_opened_file_urls(&urls),
+            [first.to_str().unwrap(), second.to_str().unwrap()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opened_urls_skip_non_utf8_paths() {
+        let url = tauri::Url::parse("file:///tmp/%FF.psd").unwrap();
+        assert!(url.to_file_path().unwrap().to_str().is_none());
+        assert!(extract_opened_file_urls(&[url]).is_empty());
+    }
+
+    #[test]
+    fn menu_actions_are_allowlisted() {
+        for action in [
+            "new",
+            "open",
+            "save",
+            "undo",
+            "redo",
+            "zoom-in",
+            "zoom-out",
+            "zoom-fit",
+            "check-updates",
+        ] {
+            assert_eq!(
+                menu_action_id_to_event(&format!("menu:{action}")),
+                Some(action)
+            );
+        }
+        assert_eq!(menu_action_id_to_event("menu:quit"), None);
+        assert_eq!(menu_action_id_to_event("open"), None);
+    }
+
+    #[test]
+    fn compares_numeric_versions() {
+        for next in ["v2.0.0", "1.10.0", "1.2.10"] {
+            assert!(is_newer_version("v1.2.9", next));
+            assert!(!is_newer_version(next, "1.2.9"));
+        }
+        assert!(!is_newer_version("v1.2.3", "1.2.3"));
+        for bad in [
+            "",
+            "2.0",
+            "2..1",
+            "v2.a.0",
+            "2.0.1-beta",
+            "2.0.1.0",
+            "+2.0.0",
+        ] {
+            assert!(!is_newer_version("1.0.0", bad));
+            assert!(!is_newer_version(bad, "3.0.0"));
+        }
+    }
+
+    #[test]
+    fn parses_release_and_optional_checksums() {
+        let json = r#"{"tag_name":"v0.4.0","html_url":"https://example.com/release","assets":[
+            {"name":"installer.exe"},{"name":"SHA256SUMS.txt","browser_download_url":"https://example.com/sums"}]}"#;
+        let info = parse_latest_release_info("0.3.0", json).unwrap();
+        assert!(info.update_available);
+        assert_eq!(info.tag_name, "v0.4.0");
+        assert_eq!(info.html_url, "https://example.com/release");
+        assert_eq!(
+            info.sha256sums_url.as_deref(),
+            Some("https://example.com/sums")
+        );
+        let current = parse_latest_release_info(
+            "0.3.0",
+            r#"{"tag_name":"0.3.0","html_url":"https://example.com"}"#,
+        )
+        .unwrap();
+        assert!(!current.update_available);
+        assert!(current.sha256sums_url.is_none());
+        assert!(parse_latest_release_info("0.3.0", "{").is_err());
+        assert!(parse_latest_release_info("0.3.0", "{}").is_err());
+    }
 
     #[test]
     fn sha256_matches_nist_vectors() {
@@ -483,10 +800,29 @@ mod tests {
 
         let written = atomic_write_bytes(&target, payload).expect("atomic write succeeds");
         assert_eq!(written, payload.len());
-        let read_back = fs::read(&target).expect("read back succeeds");
+        let read_back = read_regular_file_bytes(&target).expect("read back succeeds");
         assert_eq!(read_back, payload);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_binary_file_rejects_fifo_without_a_writer() {
+        let fifo = std::env::temp_dir().join(format!("hitpaint-fifo-{}.psd", std::process::id()));
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+
+        // Bound the wait even if a regression blocks the reader on open.
+        let path = fifo.to_str().unwrap().to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(read_binary_file(path)).unwrap());
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        fs::remove_file(fifo).unwrap();
+        assert_eq!(result.unwrap(), Err("NOT_A_REGULAR_FILE".to_string()));
     }
 
     #[test]

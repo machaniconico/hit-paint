@@ -226,6 +226,12 @@ export function StudioShell({ children, showExDockByDefault = false }: StudioShe
   useEffect(() => {
     let cleanup: (() => void) | undefined;
     let cancelled = false;
+    let stopDesktop: (() => void) | undefined;
+    if ('__TAURI_INTERNALS__' in window) {
+      void import('./desktop-session').then(m => {
+        if (!cancelled) stopDesktop = m.initDesktopIntegration();
+      }).catch(console.error);
+    }
     void import('./input/shortcut-service').then(({ bindToolShortcuts }) => {
       if (!cancelled) cleanup = bindToolShortcuts(() => mainColumn.current);
     }).catch((err: unknown) => {
@@ -234,6 +240,7 @@ export function StudioShell({ children, showExDockByDefault = false }: StudioShe
     return () => {
       cancelled = true;
       cleanup?.();
+      stopDesktop?.();
     };
   }, []);
   useEffect(() => {

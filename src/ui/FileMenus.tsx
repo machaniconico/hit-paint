@@ -3,7 +3,7 @@
  * ネイティブ <details> のポップオーバー。保存・書き出し処理ごと React.lazy で読み込む。
  */
 import { ModifyDialog, modifiers, runCommand, type Modify } from './selection-modify';
-import { lazy, useEffect, useState, type ButtonHTMLAttributes, type KeyboardEvent, type ReactNode } from 'react';
+import { lazy, useEffect, useRef, useState, type ButtonHTMLAttributes, type KeyboardEvent, type ReactNode } from 'react';
 import { useStore } from '../state/store';
 import { exportPNG } from '../io/png';
 import { downloadBlob, pickFile } from '../io/files';
@@ -340,6 +340,11 @@ function FileMenu({ onNew, onOpenFile }: { onNew: () => void; onOpenFile?: () =>
       <Item label="PNG書き出し" onClick={exportPng} />
       <Item label="SVG書き出し" onClick={exportSvg} />
       <Sep />
+      <Item label="アップデートを確認" onClick={() => {
+        void import('./desktop-session').then(m => m.checkForAppUpdates())
+          .catch(() => notifyStudio('アップデートの確認に失敗しました。', 'error'));
+      }} />
+      <Sep />
       <Item label="プロジェクト保存(JSON)" onClick={saveProjectJson} />
       <Item label="作品保存" onClick={saveBook} />
       <label className="menu-file">
@@ -586,16 +591,54 @@ function handleShortcut(e: globalThis.KeyboardEvent, open: OpenModify['open'], o
   if (!s.isStroking) runCommand(run);
 }
 
+function NativeOpenDialog({ onOpenFile, onClose }: { onOpenFile: () => void; onClose: () => void }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = ref.current!;
+    dialog.showModal?.();
+    return () => { if (dialog.open) dialog.close(); };
+  }, []);
+  const close = () => {
+    if (ref.current?.open) ref.current.close();
+    onClose();
+  };
+  return (
+    <dialog ref={ref} className="panel selection-dialog" role="dialog" aria-modal="true"
+      aria-label="ファイルを開く" onCancel={e => { e.preventDefault(); close(); }}
+      onKeyDown={e => {
+        if (e.key !== 'Escape' || e.nativeEvent.isComposing || e.keyCode === 229) return;
+        e.preventDefault();
+        close();
+      }}>
+      <h3>ファイルを開く</h3>
+      <button type="button" className="mini" onClick={close}>キャンセル</button>
+      <button type="button" className="mini" onClick={() => {
+        close();
+        onOpenFile();
+      }}>ファイルを選択</button>
+    </dialog>
+  );
+}
+
 export function FileMenus(props: FileMenusProps = {}) {
   const { onOpenFile = openFile } = props;
   // ダイアログはメニューの外に置く。<details> 内だとダイアログ内のクリックでメニュー側の処理が走る。
   const [modify, setModify] = useState<Modify | null>(null);
   const [newDocOpen, setNewDocOpen] = useState(false);
+  const [nativeOpen, setNativeOpen] = useState(false);
   const [convertTarget, setConvertTarget] = useState<ConvertTarget | null>(null);
   useEffect(() => {
     const onKeyDown = (e: globalThis.KeyboardEvent) => handleShortcut(e, setModify, onOpenFile);
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    const onNew = () => setNewDocOpen(true);
+    const onNativeOpen = () => setNativeOpen(true);
+    window.addEventListener('hitpaint:native-new', onNew);
+    window.addEventListener('hitpaint:native-open', onNativeOpen);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('hitpaint:native-new', onNew);
+      window.removeEventListener('hitpaint:native-open', onNativeOpen);
+    };
   }, [onOpenFile]);
   useEffect(() => {
     const onPointerDown = (e: PointerEvent) => {
@@ -618,6 +661,7 @@ export function FileMenus(props: FileMenusProps = {}) {
       {modify && <ModifyDialog op={modify} close={() => setModify(null)} />}
       <ViewMenu />
       <WindowMenu {...props} />
+      {nativeOpen && <NativeOpenDialog onOpenFile={onOpenFile} onClose={() => setNativeOpen(false)} />}
       {newDocOpen && (
         <LazyPart>
           <NewDocumentDialog onClose={() => setNewDocOpen(false)} />

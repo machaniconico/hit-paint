@@ -6,6 +6,8 @@
  */
 
 interface TauriInternalsLike {
+  transformCallback?(callback: (event: { payload: unknown }) => void): number;
+  unregisterCallback?(id: number): void;
   invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
 }
 
@@ -106,4 +108,42 @@ export async function listNativeSystemFonts(): Promise<string[] | null> {
   const tauri = getTauriInternals();
   if (!tauri) return null;
   return tauri.invoke<string[]>('list_system_fonts_cmd');
+}
+
+export async function takeLaunchFilesNative(): Promise<string[]> {
+  return getTauriInternals()?.invoke<string[]>('take_launch_files') ?? [];
+}
+
+export function listenNativeMenuAction(handler: (action: string) => void): Promise<() => void> {
+  return listenNativeEvent('hitpaint://menu-action', ({ payload }) => {
+    if (typeof payload === 'string') handler(payload);
+  });
+}
+
+export function listenNativeOpenFiles(handler: () => void): Promise<() => void> {
+  return listenNativeEvent('hitpaint://open-files', handler);
+}
+
+async function listenNativeEvent(
+  event: string, handler: (event: { payload: unknown }) => void,
+): Promise<() => void> {
+  const tauri = getTauriInternals();
+  if (!tauri?.transformCallback) return () => {};
+  const callback = tauri.transformCallback(handler);
+  try {
+    const eventId = await tauri.invoke<number>('plugin:event|listen', {
+      event, target: { kind: 'Any' }, handler: callback,
+    });
+    return () => {
+      const plugin = (window as Window & {
+        __TAURI_EVENT_PLUGIN_INTERNALS__?: { unregisterListener(event: string, id: number): void };
+      }).__TAURI_EVENT_PLUGIN_INTERNALS__;
+      if (plugin) plugin.unregisterListener(event, eventId);
+      else tauri.unregisterCallback?.(callback);
+      void tauri.invoke('plugin:event|unlisten', { event, eventId }).catch(console.error);
+    };
+  } catch (error) {
+    tauri.unregisterCallback?.(callback);
+    throw error;
+  }
 }
