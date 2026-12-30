@@ -572,6 +572,7 @@ describe('NF-06 no re-render during strokes', () => {
     const path = resolvePath('src/ui/studio-notify.ts');
     const { notifyStudio } = (await import(/* @vite-ignore */ path)) as { notifyStudio: (m: string, t: string) => void };
     act(() => notifyStudio('計測中', 'error'));
+    await act(() => vi.dynamicImportSettled());
     expect($('.studio-toast')).not.toBeNull();
     await flush(50);
     stroke.begin();

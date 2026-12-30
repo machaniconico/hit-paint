@@ -1,4 +1,6 @@
 import { installBrowserCapabilities } from '../src/browser-bootstrap';
+import { registerFilePicker } from '../src/io/files';
+import * as filePicker from '../src/platform/browser/file-picker';
 
 /**
  * Test environment polyfills. jsdom (as bundled with vitest) does not implement
@@ -27,3 +29,4 @@ if (typeof (globalThis as any).ImageData === 'undefined') {
 }
 
 installBrowserCapabilities();
+registerFilePicker(filePicker);

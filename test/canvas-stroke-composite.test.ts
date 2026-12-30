@@ -52,7 +52,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it('updates the layer palette after a brush commit without scanning on live samples', () => {
+it('updates the layer palette after a brush commit without scanning on live samples', async () => {
   const store = useStore.getState();
   const activeLayerSwatches = vi.fn(store.activeLayerSwatches);
   try {
@@ -61,6 +61,7 @@ it('updates the layer palette after a brush commit without scanning on live samp
       store.setTool('brush');
       root.render(createElement(App));
     });
+    await act(() => vi.dynamicImportSettled());
     activeLayerSwatches.mockClear();
 
     act(() => store.beginStroke(first));
@@ -80,7 +81,7 @@ it('updates the layer palette after a brush commit without scanning on live samp
   }
 });
 
-it('keeps the layer palette through viewport and brush changes, then refreshes after pixel edits', () => {
+it('keeps the layer palette through viewport and brush changes, then refreshes after pixel edits', async () => {
   const store = useStore.getState();
   const scan = vi.fn(store.activeLayerSwatches);
   try {
@@ -88,6 +89,7 @@ it('keeps the layer palette through viewport and brush changes, then refreshes a
       useStore.setState({ activeLayerSwatches: scan });
       root.render(createElement(App));
     });
+    await act(() => vi.dynamicImportSettled());
     scan.mockClear();
 
     act(() => store.setViewport({ panX: 20, zoom: 1.5 }));

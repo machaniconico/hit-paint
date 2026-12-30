@@ -3,7 +3,7 @@
  * ネイティブ <details> のポップオーバー。保存・書き出し処理ごと React.lazy で読み込む。
  */
 import { ModifyDialog, modifiers, runCommand, type Modify } from './selection-modify';
-import { lazy, useEffect, useRef, useState, type ButtonHTMLAttributes, type KeyboardEvent, type ReactNode } from 'react';
+import { lazy, useEffect, useRef, useState, type ButtonHTMLAttributes, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { useStore } from '../state/store';
 import { exportPNG } from '../io/png';
 import { downloadBlob, pickFile } from '../io/files';
@@ -20,6 +20,7 @@ import {
 } from './layer-convert-kind';
 import { viewAroundCenter } from './StatusBar';
 import { useExDock, useHandedLayout } from './StudioShell';
+import { resetAllPanelWidths } from './panel-widths';
 import type { RecentFileEntry } from './desktop-session';
 
 const NewDocumentDialog = lazy(() => import('./NewDocumentDialog'));
@@ -492,6 +493,34 @@ function ViewMenu() {
   );
 }
 
+export function WorkspaceViewToggles({
+  toolPropsOpen, onToggleToolProps, toolPropsToggle, inspectorOpen, onToggleInspector,
+}: {
+  toolPropsOpen: boolean;
+  onToggleToolProps: () => void;
+  toolPropsToggle: RefObject<HTMLButtonElement>;
+  inspectorOpen: boolean;
+  onToggleInspector: () => void;
+}) {
+  const { leftHanded, toggleHanded } = useHandedLayout();
+  return (
+    <>
+      <button type="button" className="icon-button handed-toggle" aria-label="左利きレイアウト切替"
+        title="左利きレイアウト（左右反転）" aria-pressed={leftHanded} onClick={toggleHanded}>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M9 8H3l2-2M3 8l2 2m10 6h6l-2-2m2 2-2 2" /></svg>
+      </button>
+      <button type="button" className="icon-button tool-props-toggle" aria-label="ツール設定切替" title="ツール設定切替"
+        ref={toolPropsToggle} aria-expanded={toolPropsOpen} aria-controls="tool-props-panel" onClick={onToggleToolProps}>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /></svg>
+      </button>
+      <button type="button" className="icon-button inspector-toggle" aria-label="インスペクタ切替" title="インスペクタ切替"
+        aria-expanded={inspectorOpen} aria-controls="inspector-panel" onClick={onToggleInspector}>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M15 4v16" /></svg>
+      </button>
+    </>
+  );
+}
+
 export interface FileMenusProps {
   readonly onOpenFile?: () => void;
   readonly toolPropsOpen?: boolean;
@@ -506,11 +535,11 @@ export interface FileMenusProps {
 
 function WindowMenu({
   toolPropsOpen = false, onToggleToolProps, inspectorOpen = false, onToggleInspector,
-  onResetPanelWidths, onRedockAll, floatingCount,
+  onResetPanelWidths = resetAllPanelWidths, onRedockAll, floatingCount,
 }: FileMenusProps) {
   const exDock = useExDock();
   const resetPanelWidths = () => {
-    const pending = onResetPanelWidths?.();
+    const pending = onResetPanelWidths();
     if (pending) void pending.catch(() => notifyStudio('パネル幅のリセットに失敗しました。', 'error'));
   };
   return (

@@ -1,17 +1,29 @@
-# HIT Paint
+# HIT Paint EX (v0.3.0)
 
-CLIP STUDIO PAINT / Photoshop 系のレイヤー対応ラスターペイントアプリ（Web / Vite + React + TypeScript）。
+CLIP STUDIO PAINT / Photoshop 系のレイヤー対応ラスターペイントアプリ。
+Web (Vite + React + TypeScript) と Desktop (Tauri v2 / Windows NSIS & MSI) で動作します。
 クリスタ(`.clip`)と Photoshop(`.psd`)のデータ形式に対応することを主眼に設計しています。
 
 ## 起動
 
 ```bash
 npm install
-npm run dev        # 開発サーバ (http://localhost:5173)
-npm run build      # 本番ビルド -> dist/
-npm run preview    # ビルド結果のプレビュー
-npm test           # vitest (1067 tests)
-npm run typecheck  # tsc --noEmit
+npm run dev              # 開発サーバ (http://localhost:5173)
+npm run build            # 本番ビルド -> dist/
+npm run preview          # ビルド結果のプレビュー
+npm test                 # vitest (3,450+ tests)
+npm run typecheck        # tsc --noEmit
+npm run check:headless   # headless 構成の型チェック (tsconfig.headless.json)
+npm run test:arch        # アーキテクチャ依存ルール検査
+npm run check:initial-js # 初期 JS バンドル予算 (<= 125 KB gzip) 検査
+```
+
+### デスクトップ (Tauri v2)
+
+```bash
+npm run tauri:dev    # デスクトップ開発ウィンドウ (Vite dev サーバ + Tauri)
+npm run tauri:build  # デスクトップ本番ビルド (Windows は NSIS / MSI)
+npm run tauri:test   # Rust 側テスト (cargo test --manifest-path src-tauri/Cargo.toml)
 ```
 
 ### ワンクリック起動ショートカット
@@ -152,11 +164,37 @@ start.cmd build    :: build / preview も同様
 - **Undo/Redo** — 画素スナップショット方式のコマンド履歴(テキストレイヤーは textData も復元)。
 - **入出力** — 下記。
 
+## EX ワークスペース / 制作機能 (v0.2.0–v0.3.0)
+
+- **EX Studio ドック (12 パレット)** — ツール / サブツール / プロパティ / レイヤー / レイヤープロパティ /
+  カラー / サブビュー / ナビゲーター / タイムライン / ページ / クイック / コマンドを切り替え可能な
+  ドックに統合（レイアウト永続化・ワークスペースプリセット対応）。
+- **マルチキャンバス** — 複数ドキュメントのワークスペースタブ、分割ビューでの複数キャンバス同時プレビュー。
+- **アニメーション** — アニメーション用ライトテーブル（前後フレームの色付き参照）、EX タイムライン。
+- **リアルタイム液状化** — WebGL2 によるリアルタイム液状化（非対応環境では CPU へ自動フォールバック）。
+- **3D / 変形** — 3D プリミティブとプロシージャルマネキン（FK リグ・関節操作・体型スライダー・
+  ハンドポーズプリセット）、2D パペットワープ。
+- **マンガ EX** — 見開き、コマ枠（自動レイアウト・境界調整）、フキダシ、スクリーントーン、PDF 書き出し。
+
+## パフォーマンス
+
+- **Zero-Readback GPU コンポジター** — ビューポート提示を GPU 内で完結させ、スクラッチテクスチャを
+  再利用。レイヤーテクスチャキャッシュを統一し **512 MiB LRU** で上限管理。
+- **初期 JS 予算** — 初期バンドルは **<= 125 KB gzip**（`npm run check:initial-js` で検査）。
+
+## デスクトップ (Tauri v2)
+
+- **対応 OS 連携** — `.hitbook` / `.hitproj` / `.psd` / `.clip` / `.sut` のファイル関連付け。
+- **ネイティブメニューバー** — デスクトップ用メニューとアクション配線。
+- **アップデート確認** — GitHub Releases の semver 比較 + `SHA256SUMS.txt` による配布物検証。
+- **Windows リリース CI** — タグ `v*` で検証後に NSIS / MSI をビルドし、`SHA256SUMS.txt` とともに
+  GitHub Release へ成果物を公開（`.github/workflows/release-desktop.yml`）。
+
 ## データ形式対応
 
 | 形式 | 読み込み | 書き出し | 実装 |
 |------|---------|---------|------|
-| **PSD** (Photoshop) | ✅ レイヤー・ブレンドモード・不透明度・表示・位置 | ✅ レイヤー込み(マスクはアルファへ焼き込み) | `ag-psd` |
+| **PSD** (Photoshop) | ✅ レイヤー・ブレンドモード・不透明度・表示・位置・縦書きテキスト・Smart Object | ✅ レイヤー込み(マスクはアルファへ焼き込み)・編集可能な縦書きテキスト・Smart Object 往復・CMYK 印刷用 PSD・書き出しレポート | `ag-psd` |
 | **CLIP** (CLIP STUDIO) | △ 後述 | △ 後述 | `sql.js` (SQLite/WASM) |
 | **PNG / JPEG / WebP / GIF** | ✅ 単一レイヤーへ取り込み | ✅ PNG統合書き出し | Canvas |
 
@@ -174,8 +212,16 @@ start.cmd build    :: build / preview も同様
 - **読み込み (`importCLIP`)** — まず独自スキーマを検出し、あれば完全復元。なければ**本物の CSP `.clip`**
   とみなしてベストエフォート読込（`Canvas` のサイズ、`CanvasPreview` の統合プレビュー画像）を行い、
   「レイヤー構造の完全復元は未対応」と警告を返します。
+- **忠実度メタデータ** — 読み込み結果に `fidelity`（`exact` / `partial` / `preview-only`）を付与し、
+  復元できた範囲を明示します。
 
 PSD は実用レベルの相互運用（Photoshop / Krita / GIMP と往復）が可能です。
+v0.2.0–v0.3.0 で以下を追加:
+
+- **編集可能な縦書きテキスト**の PSD 往復、**Smart Object** の往復、**CMYK 印刷用 PSD** の書き出し、
+  書き出し内容の警告・件数をまとめた **PSD 書き出しレポート**。
+- **`.sut` 水彩パラメータ** — `BrushUseWaterColor` 由来の水彩量・密度・伸び（`waterColorAmount` /
+  `waterColorDensity` / `waterColorStretch`）を取り込み、描画設定へマッピング。
 
 ## アーキテクチャ
 
@@ -199,9 +245,13 @@ src/
               unsharp(アンシャープ) / replace-color(色置換) /
               lens(レンズ歪み) / vignette(ビネット)
   color/      color(RGB<->HSV / hex) / convert(HSL・色温度) / palette(スウォッチ・配色ハーモニー)
-  io/         psd / clip / png / files(DLとピッカー)
+  domain/     manga(見開き・コマ・フキダシ・トーン) / scene3d(マネキン・プリミティブ・ハンドポーズ) /
+              anim(ライトテーブル) / transform(puppet-warp) / workflow(自動アクション・素材)
+  platform/   browser(WebGL2 コンポジター・液状化・OPFS・Tauri ブリッジ)
+  io/         psd / clip / png / pdf / hitbook / sut / files(DLとピッカー)
   state/      store(zustand 統合点)
-  ui/         Canvas(描画+入力) / App(UIシェル)
+  ui/         Canvas(描画+入力) / App(UIシェル) / palettes(EX Studio ドック)
+src-tauri/    Tauri v2 デスクトップシェル(Rust / ネイティブメニュー・更新確認)
 ```
 
 ## 既知の制約 / 今後

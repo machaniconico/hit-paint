@@ -2,10 +2,11 @@
  * 低頻度のインスペクタ節。<details> で畳み、App から React.lazy で読み込んで初期 JS に含めない。
  * 閉じていても中身はマウントしたままなので、スライダ値は開閉をまたいで保持される。
  */
-import { lazy, useEffect, useRef, useState, type ReactNode } from 'react';
+import { lazy, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { toHex } from '../../color/swatches';
 import { type LiquifyMode } from '../../state/store';
 import type { LutPresetName } from '../../color/lut-presets';
-import type { AdjustmentSpec } from '../../types';
+import type { AdjustmentSpec, Layer } from '../../types';
 import type { AlignMode } from '../../core/layer-bounds';
 import type { SymmetryConfig } from '../../engine/symmetry';
 import { pickFile } from '../../io/files';
@@ -81,7 +82,43 @@ function Fold({ title, className, reveal, children }: {
   );
 }
 
-export function InspectorSections() {
+function LayerPalette({ state: s, activeLayer }: {
+  state: ReturnType<typeof useUiState>;
+  activeLayer: Layer | undefined;
+}) {
+  // active layer ref: layer selection/content, doc id/size and rev: in-place edits + undo/redo.
+  const layerSwatches = useMemo(
+    () => s.activeLayerSwatches(),
+    [activeLayer, s.doc.id, s.doc.width, s.doc.height, s.rev, s.activeLayerSwatches],
+  );
+
+  return (
+    <section className="panel palette-panel">
+      <details className="fold">
+        <summary>レイヤーパレット</summary>
+        <div className="swatches saved-swatches">
+          {layerSwatches.map((swatch, index) => {
+            const hex = toHex(swatch.color);
+            return (
+              <button
+                key={`${hex}-${index}`}
+                className="mini"
+                title={`${hex} ${Math.round(swatch.weight * 100)}%`}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                onClick={() => s.setPrimary({ ...swatch.color })}
+              >
+                <span className="swatch" style={{ background: hex }} />
+                <span>{hex}</span>
+              </button>
+            );
+          })}
+        </div>
+      </details>
+    </section>
+  );
+}
+
+export function InspectorSections({ showLayerPalette = false }: { showLayerPalette?: boolean } = {}) {
   const s = useUiState();
   const activeLayer = s.doc.layers.find((l) => l.id === s.doc.activeLayerId);
   const canFilterActive = Boolean(activeLayer?.pixels && activeLayer.kind === 'raster' && !activeLayer.locked);
@@ -126,6 +163,7 @@ export function InspectorSections() {
 
   return (
     <>
+      {showLayerPalette && <LayerPalette state={s} activeLayer={activeLayer} />}
       <Fold title="ブラシ詳細">
             <label className="check">
               <input type="checkbox" checked={s.brush.pressureSize}
