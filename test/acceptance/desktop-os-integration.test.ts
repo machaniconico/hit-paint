@@ -38,7 +38,7 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
-it('registers editor formats and keeps v0.3.0 aligned across manifests', () => {
+it('registers editor formats and keeps v0.4.0 aligned across manifests', () => {
   const associations = config.bundle.fileAssociations;
   expect(associations.flatMap(a => a.ext).sort()).toEqual(['clip', 'hitbook', 'hitproj', 'psd', 'sut']);
   for (const a of associations) {
@@ -47,7 +47,7 @@ it('registers editor formats and keeps v0.3.0 aligned across manifests', () => {
   }
   const cargo = readFileSync('src-tauri/Cargo.toml', 'utf8');
   expect([pkg.version, config.version, /^version = "([^"]+)"/m.exec(cargo)?.[1]])
-    .toEqual(['0.3.0', '0.3.0', '0.3.0']);
+    .toEqual(['0.4.0', '0.4.0', '0.4.0']);
 });
 
 it('imports brushes and opens documents in order across a rejected non-regular file', async () => {
@@ -300,7 +300,7 @@ it('checks GitHub from the menu and displays the newer release URL', async () =>
 });
 
 it('reports the current release and handles network errors', async () => {
-  await checkForAppUpdates({ currentVersion: '0.3.0', fetchImpl: release('v0.3.0') });
+  await checkForAppUpdates({ currentVersion: '0.4.0', fetchImpl: release('v0.4.0') });
   expect(notifyStudio).toHaveBeenCalledWith(expect.stringContaining('最新'), 'info');
   await checkForAppUpdates({ fetchImpl: vi.fn().mockRejectedValue(new Error('offline')) });
   expect(notifyStudio).toHaveBeenLastCalledWith(expect.stringContaining('失敗'), 'error');

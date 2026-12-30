@@ -758,25 +758,25 @@ mod tests {
 
     #[test]
     fn parses_release_and_optional_checksums() {
-        let json = r#"{"tag_name":"v0.4.0","html_url":"https://example.com/release","assets":[
+        let json = r#"{"tag_name":"v0.5.0","html_url":"https://example.com/release","assets":[
             {"name":"installer.exe"},{"name":"SHA256SUMS.txt","browser_download_url":"https://example.com/sums"}]}"#;
-        let info = parse_latest_release_info("0.3.0", json).unwrap();
+        let info = parse_latest_release_info("0.4.0", json).unwrap();
         assert!(info.update_available);
-        assert_eq!(info.tag_name, "v0.4.0");
+        assert_eq!(info.tag_name, "v0.5.0");
         assert_eq!(info.html_url, "https://example.com/release");
         assert_eq!(
             info.sha256sums_url.as_deref(),
             Some("https://example.com/sums")
         );
         let current = parse_latest_release_info(
-            "0.3.0",
-            r#"{"tag_name":"0.3.0","html_url":"https://example.com"}"#,
+            "0.4.0",
+            r#"{"tag_name":"0.4.0","html_url":"https://example.com"}"#,
         )
         .unwrap();
         assert!(!current.update_available);
         assert!(current.sha256sums_url.is_none());
-        assert!(parse_latest_release_info("0.3.0", "{").is_err());
-        assert!(parse_latest_release_info("0.3.0", "{}").is_err());
+        assert!(parse_latest_release_info("0.4.0", "{").is_err());
+        assert!(parse_latest_release_info("0.4.0", "{}").is_err());
     }
 
     #[test]
