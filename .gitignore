@@ -10,3 +10,6 @@ assetpass/
 
 # Rust / Tauri build artifacts
 src-tauri/target/
+
+# Generated WSLg cursor themes
+.hit-paint/
