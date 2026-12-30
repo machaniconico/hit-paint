@@ -247,6 +247,9 @@ export default defineConfig(({ command }) => {
     test: {
       globals: true,
       environment: 'jsdom',
+      // Acceptance tests read local assets with node:fs and import.meta.url.
+      // Keep file URLs intact while retaining the jsdom environment.
+      testTransformMode: { ssr: ['**/test/acceptance/**'] },
       setupFiles: ['./test/setup.ts'],
       include: ['test/**/*.test.ts', 'src/**/*.test.ts'],
     },

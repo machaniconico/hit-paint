@@ -2,7 +2,7 @@ import { uid } from '../core/document';
 import { BLEND_MODES } from '../types';
 import type { Layer, PaintBook, PaintDocument } from '../types';
 import { fitsShapeVertexBudget } from '../vector/shape';
-import { decodeProjectValue, encodeProjectValue, repairLegacyShapeSides, validBalloonData, type ShapeSideRepair } from './project';
+import { isPixelBuffer, decodeProjectValue, encodeProjectValue, repairLegacyShapeSides, validBalloonData, type ShapeSideRepair } from './project';
 import { validTextOptions } from './text-data';
 
 // Chromium CanvasRenderingContextHost::IsValidImageSize bounds.
@@ -163,10 +163,10 @@ export function validatePage(
     if (mode === 'v2' && layer.kind === 'raster' && layer.pixels === undefined) {
       throw new Error('Invalid book: missing raster layer pixels');
     }
-    if (layer.pixels !== undefined && (!(layer.pixels instanceof Uint8ClampedArray) || layer.pixels.length !== pixelCount * 4)) {
+    if (layer.pixels !== undefined && (!isPixelBuffer(layer.pixels) || layer.pixels.length !== pixelCount * 4)) {
       throw new Error('Invalid book: incorrect layer pixel length');
     }
-    if (layer.mask !== undefined && (!(layer.mask instanceof Uint8ClampedArray) || layer.mask.length !== pixelCount)) {
+    if (layer.mask !== undefined && (!isPixelBuffer(layer.mask) || layer.mask.length !== pixelCount)) {
       throw new Error('Invalid book: incorrect layer mask length');
     }
     validateEditableLayer(layer, isExtendedAdjustment);
@@ -183,7 +183,7 @@ export function validatePage(
   const selection = page.selection;
   if (selection !== null && (
     !isRecord(selection) || selection.width !== page.width || selection.height !== page.height
-    || !(selection.mask instanceof Uint8ClampedArray) || selection.mask.length !== pixelCount
+    || !isPixelBuffer(selection.mask) || selection.mask.length !== pixelCount
   )) {
     throw new Error('Invalid book: incorrect selection dimensions');
   }

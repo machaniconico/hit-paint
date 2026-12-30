@@ -104,8 +104,13 @@ function hasOwn(record: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(record, key);
 }
 
+// structuredClone may return pixel buffers from another realm when restoring tabs.
+export function isPixelBuffer(value: unknown): value is Uint8ClampedArray {
+  return ArrayBuffer.isView(value) && Object.prototype.toString.call(value) === '[object Uint8ClampedArray]';
+}
+
 function toJSONValue(value: unknown): unknown {
-  if (value instanceof Uint8ClampedArray) return encodeBase64(value);
+  if (isPixelBuffer(value)) return encodeBase64(value);
   if (Array.isArray(value)) return value.map((item) => toJSONValue(item));
   if (!isRecord(value)) return value;
 

@@ -1,6 +1,8 @@
 import type { PaintBook, PaintDocument } from '../../types';
-import { createDocument, uid } from '../../core/document';
-import { createPaintBook, isValidPageSize, serializePaintBook } from '../../io/book';
+import { createDocument, registerBookDecoder, uid } from '../../core/document';
+import { createPaintBook, deserializePaintBook, isValidPageSize, serializePaintBook } from '../../io/book';
+
+registerBookDecoder(json => deserializePaintBook(json));
 
 export interface BookSlice {
   project: PaintBook;

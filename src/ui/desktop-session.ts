@@ -4,6 +4,7 @@ import { undoRedoWithOrder } from './layer-groups';
 import type { PickedFile } from '../types';
 import { useStore } from '../state/store';
 import {
+  commitDocumentSave,
   documentSaveSnapshot,
   isDocumentDirty,
   markDocumentSaved as markSaved,
@@ -137,7 +138,8 @@ function bindFile(path: string | null, { project, doc }: Workspace): void {
 
 export function setCurrentFile(path: string | null): void {
   bindFile(path, useStore.getState());
-  markDocumentSaved();
+  armedDiscard = null;
+  restoreDocumentDirty(false);
 }
 
 export const setActiveFile = setCurrentFile;
@@ -244,14 +246,15 @@ export async function saveCurrentDocumentOverwrite(): Promise<boolean> {
       return revision === bindingRevision && current.project.id === state.project.id
         && (file?.docId === undefined || file.docId === current.doc.id);
     };
-    const markSnapshotSaved = () => {
+    const markSnapshotSaved = (wholeBook = true) => {
       armedDiscard = null;
-      setSavedSnapshot(snapshot);
+      if (wholeBook) commitDocumentSave(snapshot);
+      else setSavedSnapshot(snapshot);
     };
     if (isTauriDesktop() && file) {
       const bytes = await serializeCurrent(state, file.format);
       await saveBinaryFileNative(file.path, bytes);
-      if (stillActive()) markSnapshotSaved();
+      if (stillActive()) markSnapshotSaved(file.format !== 'psd' && file.format !== 'clip');
       notifyStudio(`上書き保存しました: ${file.path}`, 'info');
       return true;
     }

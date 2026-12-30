@@ -7,7 +7,23 @@ export function documentSaveSnapshot({ project, rev }: Workspace) {
     project.id, project.name, project.activePageId,
     project.pages.map(({ id, name }) => [id, name]),
   ]);
-  return { rev, structure, selections: project.pages.map((page) => page.savedSelections ?? []) };
+  return { projectId: project.id, rev, structure, selections: project.pages.map((page) => page.savedSelections ?? []) };
+}
+
+export type DocumentSaveSnapshot = ReturnType<typeof documentSaveSnapshot>;
+type Listener = (snapshot: DocumentSaveSnapshot) => void;
+const listeners = new Set<Listener>();
+
+export function subscribeDocumentSaved(listener: Listener): () => void {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+export function commitDocumentSave(snapshot: DocumentSaveSnapshot): void {
+  setSavedSnapshot(snapshot);
+  for (const listener of [...listeners]) {
+    try { listener(snapshot); } catch { /* 保存済みの結果は購読側の失敗に影響されない */ }
+  }
 }
 
 let saved = documentSaveSnapshot(useStore.getState());
@@ -19,11 +35,11 @@ export function setSavedSnapshot(snapshot: typeof saved): void {
 }
 
 export function markDocumentSaved(rev: number = useStore.getState().rev): void {
-  setSavedSnapshot({ ...documentSaveSnapshot(useStore.getState()), rev });
+  commitDocumentSave({ ...documentSaveSnapshot(useStore.getState()), rev });
 }
 
 export function restoreDocumentDirty(dirty: boolean): void {
-  markDocumentSaved();
+  setSavedSnapshot(documentSaveSnapshot(useStore.getState()));
   restoredDirty = dirty;
 }
 

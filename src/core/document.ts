@@ -2,6 +2,7 @@ import type {
   AdjustmentSpec,
   Layer,
   LayerId,
+  PaintBook,
   PaintDocument,
   RGBA,
 } from '../types';
@@ -99,4 +100,11 @@ export function activeLayer(doc: PaintDocument): Layer | undefined {
 
 export function layerIndex(doc: PaintDocument, id: LayerId): number {
   return doc.layers.findIndex((l) => l.id === id);
+}
+
+// The browser persistence adapter cannot depend directly on the IO layer.
+export let decodeBook: ((json: string) => PaintBook) | undefined;
+
+export function registerBookDecoder(decode: (json: string) => PaintBook): void {
+  decodeBook = decode;
 }

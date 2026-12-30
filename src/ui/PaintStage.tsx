@@ -255,7 +255,10 @@ export default function PaintStage({ state: s, handlers }: {
     <>
       <Canvas />
       {textDraft && (
-        <LazyPart fallback={null}>
+        <LazyPart fallback={
+          <div className="canvas-text-popover" role="status" aria-busy="true"
+            style={{ left: textDraft.left, top: textDraft.top }}>文字入力を準備中</div>
+        }>
           <CanvasTextPopover
             left={textDraft.left}
             top={textDraft.top}

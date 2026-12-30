@@ -6,6 +6,7 @@ import { ModifyDialog, modifiers, runCommand, type Modify } from './selection-mo
 import { lazy, useEffect, useRef, useState, type ButtonHTMLAttributes, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { useStore } from '../state/store';
 import { exportPNG } from '../io/png';
+import { commitDocumentSave, documentSaveSnapshot } from './document-dirty';
 import { downloadBlob, pickFile } from '../io/files';
 import { hexToRgba } from '../color/color';
 import type { PaintDocument } from '../types';
@@ -136,7 +137,9 @@ const saveProjectJson = () => {
 const saveBook = () => {
   const s = useStore.getState();
   try {
+    const snapshot = documentSaveSnapshot(s);
     downloadBlob(new Blob([s.saveBookJson()], { type: 'application/json' }), `${s.project.name}.hitpaint-book.json`);
+    commitDocumentSave(snapshot);
   } catch (error) {
     notifyStudio(`作品を保存できませんでした。\n${String(error)}`, 'error');
   }

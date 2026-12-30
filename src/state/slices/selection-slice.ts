@@ -37,6 +37,24 @@ export { selectionBounds } from '../selectors/overlay';
 // Loaded before publishing quickMaskMode, so pointer samples stay synchronous.
 export let quickMask: typeof import('../quick-mask');
 
+// A second toggle cancels the pending request while the chunk loads.
+let pendingMask: symbol | undefined;
+const maskListeners = new Set<() => void>();
+
+export function isQuickMaskPending() {
+  return !!pendingMask;
+}
+
+export function subscribeQuickMaskPending(listener: () => void) {
+  maskListeners.add(listener);
+  return () => maskListeners.delete(listener);
+}
+
+function setPendingMask(request?: symbol) {
+  pendingMask = request;
+  for (const listener of maskListeners) listener();
+}
+
 type Edits = ReturnType<typeof createOwnedFrameEdits>;
 
 export function createSelectionSlice(
@@ -94,7 +112,17 @@ export function createSelectionSlice(
     quickMaskBuffer: null,
     toggleQuickMaskMode: async () => {
       const { doc } = get();
-      quickMask ??= await import('../quick-mask');
+      if (!quickMask) {
+        if (pendingMask) return setPendingMask();
+        const request = Symbol();
+        setPendingMask(request);
+        try {
+          quickMask = await import('../quick-mask');
+          if (pendingMask !== request) return;
+        } finally {
+          if (pendingMask === request) setPendingMask();
+        }
+      }
       if (doc === get().doc && !get().isStroking) quickMask.toggle(get(), set);
     },
     selectionOptions: {
