@@ -13,6 +13,13 @@ import { closeMenu, isEscapeHandled, isModalOpen, markEscapeHandled, topmostOpen
 import type { PanelId } from './panel-widths';
 import { useStore } from '../state/store';
 
+const AutosaveRecoveryHost = lazy(() => import('./AutosaveRecoveryHost'));
+
+function hasIndexedDB() {
+  try { return typeof indexedDB !== 'undefined'; }
+  catch { return true; } // アクセス拒否はホストで処理
+}
+
 const ExStudioDock = lazy(() =>
   import('./palettes/ExStudioDock').then((m) => ({ default: m.ExStudioDock })),
 );
@@ -299,6 +306,7 @@ export function StudioShell({ children, showExDockByDefault = false }: StudioShe
           ));
       }}>
       <div ref={mainColumn} style={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0 }}>
+        {hasIndexedDB() && <LazyPart><AutosaveRecoveryHost /></LazyPart>}
         <HandedContext.Provider value={{ leftHanded, toggleHanded }}>
           <ExDockContext.Provider value={{ open: exDockOpen, toggle: () => setExDockOpen((v) => !v) }}>
             <FloatingPaletteProvider>{children}</FloatingPaletteProvider>

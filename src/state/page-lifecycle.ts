@@ -104,7 +104,7 @@ export function createPageLifecycle(set: SetAppState, get: GetAppState, deps: Pa
     });
   }
 
-  async function applyLatestLoad<T>(pending: Promise<T | null>, apply: (value: T) => void): Promise<boolean> {
+  async function applyLatestLoad<T>(pending: Promise<T | null>, apply: (value: T) => void, canApply?: () => boolean): Promise<boolean> {
     const request = ++loadRequest;
     const revision = workspaceRevision;
     const isCurrent = () => request === loadRequest && revision === workspaceRevision;
@@ -115,7 +115,7 @@ export function createPageLifecycle(set: SetAppState, get: GetAppState, deps: Pa
       if (!isCurrent()) return false;
       throw error;
     }
-    if (!isCurrent() || result === null) return false;
+    if (!isCurrent() || result === null || (canApply && !canApply())) return false;
     apply(result);
     return true;
   }
@@ -151,7 +151,7 @@ export function createPageLifecycle(set: SetAppState, get: GetAppState, deps: Pa
       const loadRepairs: ShapeSideRepair[] = [];
       loadBook(deserializePaintBook(json, (repair) => loadRepairs.push(repair)), loadRepairs);
     },
-    loadBookJsonAsync: (pending) => applyLatestLoad(pending, get().loadBookJson),
+    loadBookJsonAsync: (pending, canApply) => applyLatestLoad(pending, get().loadBookJson, canApply),
     removePage: (pageId) => {
       const state = get();
       const { project } = state;
