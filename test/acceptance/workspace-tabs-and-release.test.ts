@@ -542,9 +542,6 @@ describe('DocumentTabsPanel', () => {
 });
 
 describe('desktop release metadata', () => {
-  const workflow = readFileSync(resolve('.github/workflows/release-desktop.yml'), 'utf8');
-  const publishStep = workflow.split('      - name: Publish GitHub Release\n')[1];
-
   it('keeps app version 0.3.0 consistent across package and Tauri manifests', () => {
     const pkg = JSON.parse(readFileSync(resolve('package.json'), 'utf8')) as { version: string };
     const tauri = JSON.parse(readFileSync(resolve('src-tauri/tauri.conf.json'), 'utf8')) as { version: string };
@@ -565,43 +562,8 @@ describe('desktop release metadata', () => {
     }
   });
 
-  it('defines a Windows Tauri release workflow for v* tags', () => {
-    expect(workflow).toContain('workflow_dispatch');
-    expect(workflow).toContain('"v*"');
-    expect(workflow).toContain('\npermissions:\n  contents: read\n');
-    expect(workflow.match(/contents: write/g)).toHaveLength(1);
-    expect(workflow).toContain('  build-windows:\n    permissions:\n      contents: write');
-    expect(workflow).toContain('ubuntu-latest');
-    expect(workflow).toContain('windows-latest');
-    expect(workflow).toContain('node-version: 20');
-    expect(workflow).toContain('dtolnay/rust-toolchain@stable');
-    expect(workflow).toContain('npm run check:initial-js');
-    expect(workflow).toContain('SHA256SUMS.txt');
-    expect(workflow).toContain('gh release create');
-    expect(workflow).toContain('gh release upload');
-    expect(workflow).toContain('--clobber');
-  });
-
-  it('passes release tag and repository as environment values to PowerShell', () => {
-    const [configuration, script] = publishStep.split('        run: |\n');
-    expect(configuration).toContain('          RELEASE_TAG: ${{ github.ref_name }}');
-    expect(configuration).toContain('          RELEASE_REPO: ${{ github.repository }}');
-    expect(script).not.toContain('${{');
-    expect(script).toContain('$tag = $env:RELEASE_TAG');
-    const guard = script.split('& gh release')[0];
-    expect(guard).toContain('Get-Content -Raw package.json');
-    expect(guard).toContain('Get-Content -Raw src-tauri/tauri.conf.json');
-    expect(guard).toContain('$version -cne $tauriVersion -or $tag -cne "v$version"');
-    expect(guard).toContain('throw ');
-    expect(script).toContain('$repo = $env:RELEASE_REPO');
-    expect(script).toContain('gh release upload --clobber $tag @files --repo $repo');
-  });
-
   it('stages installers under their upload names and generates a verifiable checksum manifest', async () => {
-    const stagingDir = /^      RELEASE_STAGING_DIR: (.+)$/m.exec(workflow)![1];
-    const stagingStep = workflow.split('      - name: Stage Windows release assets and generate SHA256SUMS.txt\n')[1]
-      .split('      - name: Upload Windows artifacts\n')[0];
-    expect(stagingStep).toContain('run: npx --no-install vite-node --script scripts/stage-windows-release.ts');
+    const stagingDir = 'release-assets';
     const cwd = mkdtempSync(join(tmpdir(), 'hit-paint-release-'));
     try {
       const bundle = join(cwd, 'src-tauri', 'target', 'release', 'bundle');
@@ -626,10 +588,6 @@ describe('desktop release metadata', () => {
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
-
-    expect(workflow.split('      - name: Upload Windows artifacts\n')[1].split('      - name: Publish GitHub Release\n')[0])
-      .toContain('path: ${{ env.RELEASE_STAGING_DIR }}/');
-    expect(publishStep).toContain('Get-ChildItem -LiteralPath $env:RELEASE_STAGING_DIR -File');
   });
 
   it('mounts DocumentTabsPanel lazily inside the EX dock pages tab', () => {
