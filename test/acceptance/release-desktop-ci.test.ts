@@ -619,6 +619,40 @@ describe('desktop release scripts', () => {
     }
   });
 
+  it('excludes Tauri AppImage helper binaries from staged Linux bundles', async () => {
+    const { stageReleaseAssets } = await loadReleaseModule('stage-release-assets');
+    const helpers = {
+      'linuxdeploy-07333c6-x86_64.AppImage': 'linuxdeploy helper',
+      'linuxdeploy-plugin-appimage.AppImage': 'appimage plugin helper',
+      'linuxdeploy.x86_64.AppImage': 'linuxdeploy helper',
+      'linuxdeploy_x86_64.AppImage': 'linuxdeploy helper',
+      'linuxdeploy.AppImage': 'linuxdeploy helper',
+      'appimagetool-x86_64.AppImage': 'appimagetool helper',
+      'appimagetool.x86_64.AppImage': 'appimagetool helper',
+      'appimagetool_x86_64.AppImage': 'appimagetool helper',
+      'appimagetool.AppImage': 'appimagetool helper',
+    };
+    const bundleRoot = join(root, 'linux-bundle');
+    putFiles(join(bundleRoot, 'appimage'), { ...payload.linux, ...helpers });
+    const stagingDir = join(root, 'linux-staged');
+    await stageReleaseAssets('linux', bundleRoot, stagingDir);
+    expectFiles(stagingDir, Object.fromEntries(
+      Object.entries(payload.linux).map(([name, contents]) => [normalize(name), contents]),
+    ));
+
+    const output = join(root, 'helpers-only-output');
+    const helpersOnly = putFiles(join(root, 'helpers-only'), helpers);
+    await expect(stageReleaseAssets('linux', helpersOnly, output)).rejects.toThrow(/Missing installers.*\.appimage/);
+    expectAbsent(output);
+
+    const missingAppImage = putFiles(join(root, 'missing-appimage'), {
+      'hit.deb': 'deb installer',
+      'linuxdeploy_x86_64.AppImage': helpers['linuxdeploy_x86_64.AppImage'],
+    });
+    await expect(stageReleaseAssets('linux', missingAppImage, output)).rejects.toThrow(/Missing installers.*\.appimage/);
+    expectAbsent(output);
+  });
+
   it('rejects missing installers and invalid artifact contents', async () => {
     const { stageReleaseAssets, collectReleaseAssets } = await loadReleaseModule('stage-release-assets');
     const output = join(root, 'output');

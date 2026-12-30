@@ -30,6 +30,8 @@ async function scan(root: string, extensions: string[], mode: 'bundle' | 'artifa
       const source = join(directory, entry.name);
       const extension = extname(entry.name).toLowerCase();
       if (mode === 'release' && entry.name === sums && entry.isFile()) continue;
+      if (mode === 'bundle' && entry.isFile() &&
+          /^(?:linuxdeploy|appimagetool)(?:[-._].*)?\.appimage$/i.test(entry.name)) continue;
       if (!extensions.includes(extension)) {
         if (mode !== 'bundle') throw new Error(`Unexpected release entry: ${source}`);
         if (entry.isDirectory()) await visit(source);
