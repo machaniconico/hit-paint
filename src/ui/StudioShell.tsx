@@ -4,8 +4,8 @@
  */
 import { createContext, lazy, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { LazyPart } from './LazyPart';
-import { StudioToasts } from './StudioToasts';
-import { notifyStudio } from './studio-notify';
+import type { ToastChannel, ToastDetail } from './StudioToasts';
+import { notifyFallback, notifyStudio } from './studio-notify';
 import { hasUnsavedWorkspaceChanges } from './document-dirty';
 import { useMediaQuery } from './use-ui-state';
 import { FloatingPaletteProvider } from './floating-palettes';
@@ -17,13 +17,38 @@ const ExStudioDock = lazy(() =>
   import('./palettes/ExStudioDock').then((m) => ({ default: m.ExStudioDock })),
 );
 
-// Once the splitter is visible, resets update its stored width and DOM in the same event.
-export let resetLoadedPanelWidths: (() => void) | undefined;
-const Splitter = lazy(async () => {
-  const module = await import('./WorkspaceSplitter');
-  resetLoadedPanelWidths = module.resetAllPanelWidths;
-  return module;
-});
+function ToastHost() {
+  const [StudioToasts, setStudioToasts] = useState<typeof import('./StudioToasts').default>();
+  const channel = useRef<ToastChannel>({ pending: [] });
+  useLayoutEffect(() => {
+    let loading: Promise<void> | undefined;
+    const onToast = (event: Event) => {
+      const detail = (event as CustomEvent<ToastDetail>).detail;
+      event.preventDefault();
+      if (channel.current.receive) channel.current.receive(detail);
+      else {
+        // Only StudioToasts limits visible messages. The alert fallback needs them all.
+        channel.current.pending.push(detail);
+        loading ??= import('./StudioToasts').then(
+          (module) => setStudioToasts(() => module.default),
+          () => {
+            loading = undefined;
+            for (const toast of channel.current.pending.splice(0)) notifyFallback(toast.message);
+          },
+        );
+      }
+    };
+    window.addEventListener('hit:toast', onToast);
+    return () => window.removeEventListener('hit:toast', onToast);
+  }, []);
+  return (
+    <div className="studio-toasts" aria-live="polite">
+      {StudioToasts && <StudioToasts channel={channel.current} />}
+    </div>
+  );
+}
+
+const Splitter = lazy(() => import('./WorkspaceSplitter'));
 const HandedContext = createContext({ leftHanded: false, toggleHanded: () => {} });
 const HANDED_STORAGE_KEY = 'hitpaint.handed.v1';
 
@@ -287,7 +312,7 @@ export function StudioShell({ children, showExDockByDefault = false }: StudioShe
           <ExStudioDock onClose={closeDock} />
         </LazyPart>
       ) : null}
-      <StudioToasts />
+      <ToastHost />
     </div>
   );
 }

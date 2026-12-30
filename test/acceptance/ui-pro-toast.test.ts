@@ -1,7 +1,7 @@
 // UI-02 Toast(AC-03, AC-04)の受け入れテスト。
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { act, createElement, Fragment, type ReactNode } from 'react';
+import { act, createElement, Fragment, StrictMode, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import ts from 'typescript';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -353,14 +353,41 @@ describe('AC-03 notifyStudio contract and alert removal', () => {
 
 describe('AC-04 toast host', () => {
   async function mountShell(child: ReactNode = createElement('main')) {
-    render(createElement(StudioShell, { children: child }));
+    render(createElement(StrictMode, null, createElement(StudioShell, { children: child })));
     await until(() => expect($('.studio-toasts')).not.toBeNull(), 2000);
     await flush(30);
   }
   const toasts = () => $$('.studio-toasts div.studio-toast');
-  const emit = (notify: Notify, message: string, tone?: Tone) => act(() => notify(message, tone));
+  async function emit(notify: Notify, message: string, tone?: Tone) {
+    act(() => notify(message, tone));
+    await act(() => vi.dynamicImportSettled());
+  }
   const advance = (ms: number) => act(() => { vi.advanceTimersByTime(ms); });
   const closeButton = (toast: Element) => toast.querySelector<HTMLButtonElement>('button[aria-label="通知を閉じる"]')!;
+
+  it('AC-04: alerts buffered messages on import failure and retries on the next notification', async () => {
+    await mountShell();
+    const notify = await loadNotify();
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    vi.doMock('../../src/ui/StudioToasts', () => { throw new Error('404'); });
+    try {
+      act(() => {
+        notify('first', 'error');
+        notify('second', 'warn');
+        notify('third', 'info');
+        notify('fourth', 'error');
+      });
+      expect(alertSpy).not.toHaveBeenCalled();
+      await act(() => vi.dynamicImportSettled());
+      expect(alertSpy.mock.calls).toEqual([['first'], ['second'], ['third'], ['fourth']]);
+    } finally {
+      vi.doUnmock('../../src/ui/StudioToasts');
+    }
+
+    await emit(notify, 'retry', 'error');
+    expect(toasts().map((toast) => toast.querySelector('.studio-toast-text')?.textContent)).toEqual(['retry']);
+    expect(alertSpy).toHaveBeenCalledTimes(4);
+  });
 
   it('AC-04: shows an info toast in the polite region and removes it after 4000ms', async () => {
     await mountShell(createElement('button', { type: 'button' }, '作業'));
@@ -372,7 +399,7 @@ describe('AC-04 toast host', () => {
     const focused = $<HTMLButtonElement>('button')!;
     focused.focus();
     vi.useFakeTimers();
-    emit(notify, '保存しました');
+    await emit(notify, '保存しました');
     expect(toasts()).toHaveLength(1);
     expect(toasts()[0].getAttribute('data-tone')).toBe('info');
     expect(toasts()[0].textContent).toContain('保存しました');
@@ -395,8 +422,8 @@ describe('AC-04 toast host', () => {
     await mountShell();
     const notify = await loadNotify();
     vi.useFakeTimers();
-    emit(notify, '注意です', 'warn');
-    emit(notify, '失敗です', 'error');
+    await emit(notify, '注意です', 'warn');
+    await emit(notify, '失敗です', 'error');
     advance(4000);
     advance(60_000);
     expect(toasts().map((t) => t.getAttribute('data-tone'))).toEqual(expect.arrayContaining(['warn', 'error']));
@@ -416,12 +443,12 @@ describe('AC-04 toast host', () => {
     expect($('.studio-toasts')).not.toBeNull();
     expect(alerts()).toHaveLength(0);
 
-    emit(notify, 'i', 'info');
-    emit(notify, 'w', 'warn');
+    await emit(notify, 'i', 'info');
+    await emit(notify, 'w', 'warn');
     expect(toasts()).toHaveLength(2);
     expect(alerts()).toHaveLength(0);
 
-    emit(notify, 'e', 'error');
+    await emit(notify, 'e', 'error');
     expect(alerts()).toHaveLength(1);
     expect(alerts()[0].matches('.studio-toast[data-tone="error"]')).toBe(true);
     expect($('.studio-toasts')!.hasAttribute('role')).toBe(false);
@@ -430,21 +457,29 @@ describe('AC-04 toast host', () => {
     expect(alerts()).toHaveLength(0);
   });
 
-  it('AC-04: stacks at most three toasts and drops the oldest first', async () => {
+  it.each(['while loading', 'after loading'])('AC-04: displays the three newest toasts in order for a burst %s', async (phase) => {
     await mountShell();
     const notify = await loadNotify();
-    for (const message of ['通知その1', '通知その2', '通知その3', '通知その4']) emit(notify, message, 'error');
-    expect(toasts()).toHaveLength(3);
-    const text = toasts().map((t) => t.textContent).join('|');
-    expect(text).not.toContain('通知その1');
-    for (const message of ['通知その2', '通知その3', '通知その4']) expect(text).toContain(message);
+    if (phase === 'after loading') {
+      await emit(notify, 'warmup', 'warn');
+      expect(toasts()).toHaveLength(1);
+      click(closeButton(toasts()[0]));
+    }
+    const messages = ['通知その1', '通知その2', '通知その3', '通知その4'];
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    act(() => {
+      for (const message of messages) notify(message, 'error');
+    });
+    await act(() => vi.dynamicImportSettled());
+    expect(toasts().map((toast) => toast.querySelector('.studio-toast-text')?.textContent)).toEqual(messages.slice(1));
+    expect(alertSpy).not.toHaveBeenCalled();
   });
 
   it('AC-04: preserves the line breaks of multi-line messages', async () => {
     await mountShell();
     const notify = await loadNotify();
     const message = '読み込み時の注意:\n一行目\n二行目';
-    emit(notify, message, 'warn');
+    await emit(notify, message, 'warn');
     const toast = toasts()[0];
     const holder = [toast, ...Array.from(toast.querySelectorAll('*'))].reverse()
       .find((el) => el.textContent!.includes(message))!;
@@ -477,7 +512,7 @@ describe('AC-04 toast host', () => {
     await mountShell();
     const notify = await loadNotify();
     vi.useFakeTimers();
-    emit(notify, '残るタイマー', 'info');
+    await emit(notify, '残るタイマー', 'info');
     expect(toasts()).toHaveLength(1);
     expect(vi.getTimerCount()).toBeGreaterThan(0);
 

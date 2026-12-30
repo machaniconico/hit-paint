@@ -6,14 +6,13 @@ import './styles/responsive.css';
 import './styles/stage-tools.css';
 import './styles/splitter.css';
 import './styles/floating-palettes.css';
-import { lazy, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, useEffect, useRef, useState } from 'react';
 import { useStore } from './state/store';
-import { ExStudioToggle, PanelSplitter, resetLoadedPanelWidths, StudioShell, useExDockOpen, useHandedLayout } from './ui/StudioShell';
+import { ExStudioToggle, PanelSplitter, StudioShell, useExDockOpen } from './ui/StudioShell';
 import { useMediaQuery, useUiState } from './ui/use-ui-state';
 import { LazyPart } from './ui/LazyPart';
 import type { StageToolHandlers } from './ui/PaintStage';
 import { useFloatingPalettes } from './ui/floating-palettes';
-import { toHex } from './color/swatches';
 
 export { normalizeDeg } from './ui/brush-angle';
 
@@ -24,6 +23,7 @@ const Toolbar = lazy(() => import('./ui/Toolbar').then((m) => ({ default: m.Tool
 const StatusBar = lazy(() => import('./ui/StatusBar').then((m) => ({ default: m.StatusBar })));
 const HistoryButtons = lazy(() => import('./ui/HistoryButtons'));
 const FileMenus = lazy(() => import('./ui/FileMenus').then((m) => ({ default: m.FileMenus })));
+const WorkspaceViewToggles = lazy(() => import('./ui/FileMenus').then((m) => ({ default: m.WorkspaceViewToggles })));
 const InspectorSections = lazy(() =>
   import('./ui/palettes/InspectorSections').then((m) => ({ default: m.InspectorSections })),
 );
@@ -39,7 +39,6 @@ function Workspace() {
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const exDockOpen = useExDockOpen();
   const { palettes, floatingCount, redockAll, dockOrder } = useFloatingPalettes();
-  const { leftHanded, toggleHanded } = useHandedLayout();
   const narrow = useMediaQuery('(max-width: 1100px)');
   const medium = useMediaQuery('(max-width: 1360px)');
   const leftOverlay = narrow || (medium && exDockOpen);
@@ -57,12 +56,6 @@ function Workspace() {
   // この幅で EX ドックを開くとインスペクタの列は無い(responsive.css)ので、メニューからも切り替えない。
   const inspectorReplaced = useMediaQuery('(min-width: 761px) and (max-width: 1100px)') && exDockOpen;
   const activeLayer = s.doc.layers.find((l) => l.id === s.doc.activeLayerId);
-
-  // active layer ref: layer selection/content, doc id/size and rev: in-place edits + undo/redo.
-  const layerSwatches = useMemo(
-    () => s.activeLayerSwatches(),
-    [activeLayer, s.doc.id, s.doc.width, s.doc.height, s.rev, s.activeLayerSwatches],
-  );
 
   // 左の列のパレットがすべて浮動か右へ移り、ツール / レイヤー固有の設定も無ければ列は空なので畳む。
   // 中身はパレットの描画元なので unmount せず hidden にする。
@@ -82,13 +75,6 @@ function Workspace() {
             onToggleToolProps={toggleToolProps}
             inspectorOpen={inspectorOpen && !inspectorReplaced}
             onToggleInspector={inspectorReplaced ? undefined : () => setInspectorOpen((v) => !v)}
-            onResetPanelWidths={() => {
-              if (resetLoadedPanelWidths) {
-                resetLoadedPanelWidths();
-                return;
-              }
-              return import('./ui/panel-widths').then(({ resetAllPanelWidths }) => resetAllPanelWidths());
-            }}
             onRedockAll={redockAll}
             floatingCount={floatingCount}
           />
@@ -97,18 +83,11 @@ function Workspace() {
         <LazyPart fallback={null}><HistoryButtons /></LazyPart>
         <span className="spacer" />
         <span className="docinfo">{s.doc.name}・{s.doc.width}×{s.doc.height}</span>
-        <button type="button" className="icon-button handed-toggle" aria-label="左利きレイアウト切替"
-          title="左利きレイアウト（左右反転）" aria-pressed={leftHanded} onClick={toggleHanded}>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M9 8H3l2-2M3 8l2 2m10 6h6l-2-2m2 2-2 2" /></svg>
-        </button>
-        <button type="button" className="icon-button tool-props-toggle" aria-label="ツール設定切替" title="ツール設定切替"
-          ref={toolPropsToggle} aria-expanded={toolPropsOpen} aria-controls="tool-props-panel" onClick={toggleToolProps}>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /></svg>
-        </button>
-        <button type="button" className="icon-button inspector-toggle" aria-label="インスペクタ切替" title="インスペクタ切替"
-          aria-expanded={inspectorOpen} aria-controls="inspector-panel" onClick={() => setInspectorOpen((v) => !v)}>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M15 4v16" /></svg>
-        </button>
+        <LazyPart>
+          <WorkspaceViewToggles toolPropsOpen={toolPropsOpen} onToggleToolProps={toggleToolProps}
+            toolPropsToggle={toolPropsToggle} inspectorOpen={inspectorOpen}
+            onToggleInspector={() => setInspectorOpen((v) => !v)} />
+        </LazyPart>
         <ExStudioToggle />
       </header>
       <LazyPart fallback={<div className="page-bar-loading" aria-hidden="true" />}><PageBar /></LazyPart>
@@ -149,31 +128,8 @@ function Workspace() {
         <PanelSplitter panel="right" />
         <aside id="inspector-panel" className="rightpanel" hidden={!inspectorOpen}>
           <div className="inspector-scroll">
-            <section className="panel palette-panel">
-              <details className="fold">
-                <summary>レイヤーパレット</summary>
-                <div className="swatches saved-swatches">
-                  {layerSwatches.map((swatch, index) => {
-                    const hex = toHex(swatch.color);
-                    return (
-                      <button
-                        key={`${hex}-${index}`}
-                        className="mini"
-                        title={`${hex} ${Math.round(swatch.weight * 100)}%`}
-                        style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                        onClick={() => s.setPrimary({ ...swatch.color })}
-                      >
-                        <span className="swatch" style={{ background: hex }} />
-                        <span>{hex}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </details>
-            </section>
-
             <LazyPart fallback={null}>
-              <InspectorSections />
+              <InspectorSections showLayerPalette />
             </LazyPart>
           </div>
 
