@@ -85,6 +85,9 @@ describe('bench-4k', () => {
       report.sparse.endStroke,
       report.sparse.undo,
       report.sparse.redo,
+      report.prewarmedSparse.endStroke,
+      report.prewarmedSparse.undo,
+      report.prewarmedSparse.redo,
       report.dense.beginStroke,
       report.dense.extendStrokePerSample,
       report.dense.endStroke,
@@ -127,5 +130,8 @@ describe('bench-4k', () => {
     expect(report.height).toBe(128);
     expect(report.layers).toBe(3);
     expect(report.presenter.readPixelsCalls).toBe(0);
+    for (const operation of ['endStroke', 'undo', 'redo'] as const) {
+      expectStats(report.prewarmedSparse[operation]);
+    }
   }, 60_000);
 });

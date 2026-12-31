@@ -176,7 +176,7 @@ export function createStrokeLifecycle(
       const command = pixelDiffCommand(label, () => replayPixels, before, after, release, range, borrowed);
       const replay = (apply: () => unknown) => replaceOwnedLayer(get, set, owner, layerId, (target) => {
         if (target.pixels?.length !== pixelLength) return undefined;
-        replayPixels = target.pixels.slice();
+        replayPixels = tryCopyStrokeDestination(target.pixels) ?? target.pixels.slice();
         try {
           apply();
           return { ...target, pixels: replayPixels };
