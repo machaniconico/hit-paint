@@ -252,8 +252,8 @@ describe('stroke input batch', () => {
     const revisions: number[] = [];
     const unsubscribe = useStore.subscribe(state => revisions.push(state.previewRev));
     try {
-      expect(store.extendStrokeBatch([])).toBeUndefined();
-      store.extendStrokeBatch(batch);
+      expect(store.extendStroke([])).toBeUndefined();
+      store.extendStroke(batch);
       expect(revisions).toEqual([before + 1]);
     } finally {
       unsubscribe();
@@ -274,7 +274,7 @@ describe('stroke input batch', () => {
     await store.toggleQuickMaskMode();
     try {
       store.beginStroke({ x: NaN, y: 16, pressure: 1, t: 0 });
-      store.extendStrokeBatch([{ x: 8, y: 16, pressure: 1, t: 10 }]);
+      store.extendStroke([{ x: 8, y: 16, pressure: 1, t: 10 }]);
       store.endStroke();
       expect(useStore.getState().quickMaskBuffer![16 * 64 + 8]).toBeGreaterThan(0);
     } finally {
@@ -288,7 +288,7 @@ describe('stroke input batch', () => {
       await store.toggleQuickMaskMode();
       try {
         store.beginStroke({ x: startX, y: MAX_STROKE_COORD, pressure: 1, t: 0 });
-        store.extendStrokeBatch([{ x: 8, y: 16, pressure: 1, t: 10 }, { x: 40, y: 16, pressure: 1, t: 20 }]);
+        store.extendStroke([{ x: 8, y: 16, pressure: 1, t: 10 }, { x: 40, y: 16, pressure: 1, t: 20 }]);
         store.endStroke();
         const mask = useStore.getState().quickMaskBuffer!;
         // Only the incoming diagonal passes through (24, 32).
@@ -305,7 +305,7 @@ describe('stroke input batch', () => {
     await store.toggleQuickMaskMode();
     try {
       store.beginStroke({ x: Number.MAX_VALUE, y: 16, pressure: 1, t: 0 });
-      store.extendStrokeBatch([{ x: 8, y: 16, pressure: 1, t: 10 }, { x: 40, y: 16, pressure: 1, t: 20 }]);
+      store.extendStroke([{ x: 8, y: 16, pressure: 1, t: 10 }, { x: 40, y: 16, pressure: 1, t: 20 }]);
       store.endStroke();
       const mask = useStore.getState().quickMaskBuffer!;
       for (const x of [8, 24, 40]) expect(mask[16 * 64 + x]).toBeGreaterThan(0);
@@ -324,10 +324,10 @@ describe('stroke input batch', () => {
       throw Error('Unexpected Quick Mask dab for extreme distance');
     });
     try {
-      store.extendStrokeBatch([{ ...first, x: Number.MAX_VALUE, t: 10 }]);
+      store.extendStroke([{ ...first, x: Number.MAX_VALUE, t: 10 }]);
       expect(dab).not.toHaveBeenCalled();
       dab.mockRestore();
-      store.extendStrokeBatch([{ ...first, x: 32, t: 20 }]);
+      store.extendStroke([{ ...first, x: 32, t: 20 }]);
       expect(useStore.getState().quickMaskBuffer![16 * 64 + 20]).toBeGreaterThan(0);
     } finally {
       dab.mockRestore();
@@ -348,8 +348,8 @@ describe('stroke input batch', () => {
       revision: state.previewRev, mask: state.quickMaskBuffer!.slice(),
     }));
     try {
-      store.extendStrokeBatch([]);
-      store.extendStrokeBatch(batch);
+      store.extendStroke([]);
+      store.extendStroke(batch);
     } finally {
       unsubscribe();
       store.endStroke();
@@ -514,8 +514,8 @@ it('only forwards finite Canvas samples and skips batches with no valid points',
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(ctx as CanvasRenderingContext2D);
   const store = startDocument();
   store.setViewport({ zoom: 0.5 });
-  const extendStrokeBatch = vi.fn();
-  useStore.setState({ extendStrokeBatch });
+  const extendStroke = vi.fn();
+  useStore.setState({ extendStroke });
   const host = document.body.appendChild(document.createElement('div'));
   const root = createRoot(host);
 
@@ -538,18 +538,18 @@ it('only forwards finite Canvas samples and skips batches with no valid points',
     move([
       invalid[0], { ...event, clientX: 6, clientY: 5 }, ...invalid.slice(1), { ...event, clientX: 7, clientY: 5 },
     ]);
-    expect(extendStrokeBatch).toHaveBeenCalledTimes(1);
-    expect(extendStrokeBatch).toHaveBeenCalledWith([
+    expect(extendStroke).toHaveBeenCalledTimes(1);
+    expect(extendStroke).toHaveBeenCalledWith([
       expect.objectContaining({ x: 12, y: 10 }), expect.objectContaining({ x: 14, y: 10 }),
     ]);
-    extendStrokeBatch.mockClear();
+    extendStroke.mockClear();
     move(invalid.slice(0, 2));
     move(invalid.slice(2));
-    expect(extendStrokeBatch).not.toHaveBeenCalled();
+    expect(extendStroke).not.toHaveBeenCalled();
   } finally {
     act(() => root.unmount());
     store.endStroke();
-    useStore.setState({ extendStrokeBatch: store.extendStrokeBatch });
+    useStore.setState({ extendStroke: store.extendStroke });
     host.remove();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();

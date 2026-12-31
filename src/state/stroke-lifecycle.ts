@@ -1,5 +1,5 @@
 import { quickMask } from './slices/selection-slice';
-import type { LayerId, RGBA } from '../types';
+import type { LayerId, PointerSample, RGBA } from '../types';
 import { activeLayer, findLayer } from '../core/document';
 import { pixelDiffCommand } from '../core/history';
 import { watchPixelWrites } from '../core/pixel-write-guard';
@@ -158,7 +158,7 @@ export function createStrokeLifecycle(
     prepareHistoryPublication: ReturnType<typeof createOwnedFrameEdits>['prepareHistoryPublication'],
     recordLayerEdit: ReturnType<typeof createOwnedFrameEdits>['recordLayerEdit'],
     replaceOwnedLayer: ReturnType<typeof createOwnedFrameEdits>['replaceOwnedLayer'],
-  ): Pick<AppState, 'beginStroke' | 'extendStroke' | 'extendStrokeBatch' | 'endStroke'> {
+  ): Pick<AppState, 'beginStroke' | 'extendStroke' | 'endStroke'> {
     // Build replay separately from publication so bounded diffs retain only their changed bytes.
     function rasterStrokeCommand(
       owner: FrameOwner,
@@ -191,7 +191,8 @@ export function createStrokeLifecycle(
         redo: () => replay(command.redo),
       };
     }
-    const extendStroke: AppState['extendStroke'] = (s) => {
+    const isBatch = (s: PointerSample | readonly PointerSample[]): s is readonly PointerSample[] => Array.isArray(s);
+    const extendSample = (s: PointerSample): void | 'ignored:staleGesture' => {
       if (get().quickMaskMode && get().isStroking && !activeLiquifyStroke) return quickMask.paint(get(), set, s);
       if (getActiveMaskStroke() === false) return 'ignored:staleGesture';
       if (!activeStrokeMatches(get())) return;
@@ -263,8 +264,8 @@ export function createStrokeLifecycle(
         guardWrites();
         set({ isStroking: true, previewRev: get().previewRev + 1 }, undefined, { mask: null });
       },
-      extendStroke,
-      extendStrokeBatch: (samples) => {
+      extendStroke: (samples) => {
+        if (!isBatch(samples)) return extendSample(samples);
         if (samples.length === 0) return;
         const state = get();
         if (state.quickMaskMode && state.isStroking && !activeLiquifyStroke) {
@@ -273,7 +274,7 @@ export function createStrokeLifecycle(
         if (!activeStrokeMatches(state)) return 'ignored:staleGesture';
         if (getActiveMaskStroke() !== null || activeLiquifyStroke) {
           for (const sample of samples) {
-            if (extendStroke(sample) === 'ignored:staleGesture') return 'ignored:staleGesture';
+            if (extendSample(sample) === 'ignored:staleGesture') return 'ignored:staleGesture';
           }
           return;
         }

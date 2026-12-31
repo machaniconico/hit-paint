@@ -90,7 +90,7 @@ export function Canvas() {
   const isStroking = useStore((s) => s.isStroking);
 
   const beginStroke = useStore((s) => s.beginStroke);
-  const extendStrokeBatch = useStore((s) => s.extendStrokeBatch);
+  const extendStroke = useStore((s) => s.extendStroke);
   const endStroke = useStore((s) => s.endStroke);
   const pickColorAt = useStore((s) => s.pickColorAt);
   const floodFillAt = useStore((s) => s.floodFillAt);
@@ -475,7 +475,7 @@ export function Canvas() {
         e.nativeEvent, rect, viewport, bridge?.snapPoint?.bind(bridge), anchor,
       );
     }
-    extendStrokeBatch(batch);
+    extendStroke(batch);
   };
 
   const finishGesture = () => {
