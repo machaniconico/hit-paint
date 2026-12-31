@@ -5,7 +5,7 @@ import { pixelDiffCommand } from '../core/history';
 import { watchPixelWrites } from '../core/pixel-write-guard';
 import type { StoreStrokeEngine as StoreStrokeEngineBase, StrokePreview } from '../engine/store-stroke-engine';
 import type { AppState } from './app-state';
-import type { DirtyRect } from './dirty-rect-hint';
+import { setDirtyRectHint, type DirtyRect } from './dirty-rect-hint';
 import { pixelsEqual, withLayerPatch } from './layer-snapshots';
 import type { createMaskDab } from './mask-dab';
 import type { createOwnedFrameEdits } from './owned-frame-edits';
@@ -73,9 +73,9 @@ export function createStrokeLifecycle(
   }
 
   /** 描画プレビュー専用(読み取りのみ)。before は再利用専用で非公開のため含めない。 */
-  const getActiveStrokeForPreview = (): { engine: StrokePreview; color: RGBA; coverageExposed: boolean } | null => {
-    if (!activeStroke) return null;
-    return { engine: activeStroke.engine.preview, color: activeStroke.color, coverageExposed: activeStroke.coverageExposed };
+  const getActiveStrokeForPreview = (): { layerId: LayerId; engine: StrokePreview; color: RGBA; coverageExposed: boolean } | null => {
+    if (!activeStroke || (activeStroke.engine.preview.previewPatch && !activeStrokeMatches(getRawState()))) return null;
+    return { layerId: activeStroke.layerId, engine: activeStroke.engine.preview, color: activeStroke.color, coverageExposed: activeStroke.coverageExposed };
   };
 
   /**
@@ -170,10 +170,16 @@ export function createStrokeLifecycle(
       borrowed: boolean,
       rect: DirtyRect,
       range?: { start: number; end: number },
+      runs?: StoreStrokeEngineBase['changedRuns'],
     ) {
       const pixelLength = after.length;
       let replayPixels: Uint8ClampedArray | undefined;
-      const command = pixelDiffCommand(label, () => replayPixels, before, after, release, range, borrowed);
+      // Separate islands (e.g. mirrored dabs) must not retain the untouched
+      // space between them. Replay all runs in one owned-layer publication.
+      const commands = runs
+        ? runs.map(run => pixelDiffCommand(label, () => replayPixels, before, after, undefined, run, true))
+        : [pixelDiffCommand(label, () => replayPixels, before, after, release, range, borrowed)];
+      if (runs) release?.(before);
       const replay = (apply: () => unknown) => replaceOwnedLayer(get, set, owner, layerId, (target) => {
         if (target.pixels?.length !== pixelLength) return undefined;
         replayPixels = tryCopyStrokeDestination(target.pixels) ?? target.pixels.slice();
@@ -187,8 +193,8 @@ export function createStrokeLifecycle(
       return {
         label,
         ownerFrame: owner.frameId,
-        undo: () => replay(command.undo),
-        redo: () => replay(command.redo),
+        undo: () => replay(() => commands.forEach(command => command.undo())),
+        redo: () => replay(() => commands.forEach(command => command.redo())),
       };
     }
     const isBatch = (s: PointerSample | readonly PointerSample[]): s is readonly PointerSample[] => Array.isArray(s);
@@ -303,19 +309,36 @@ export function createStrokeLifecycle(
         if (layer?.pixels) {
           // A bounded commit is safe while the coverage buffer stays private.
           const { before, engine, coverageExposed } = st;
-          const source = before && layer.pixels !== st.pixelsAtStart ? layer.pixels.slice() : before;
+          const replacement = engine.preview.previewPatch && !coverageExposed;
+          const source = replacement ? null : before && layer.pixels !== st.pixelsAtStart ? layer.pixels.slice() : before;
           const pixels = (!coverageExposed ? tryCopyStrokeDestination(layer.pixels) : undefined) ?? layer.pixels.slice();
           engine.finishStroke();
-          engine.commit(pixels, st.color, doc.selection?.mask ?? null, !coverageExposed);
-          const b = !before && engine.width === doc.width && engine.getBounds();
+          const changed = engine.commit(pixels, st.color, doc.selection?.mask ?? null, !coverageExposed);
+          if (changed === false) {
+            setDirtyRectHint(null);
+            return closeStroke();
+          }
+          const b = (!before || replacement) && engine.width === doc.width && engine.getBounds();
           const stride = doc.width * 4;
-          const rect = b ? { x: b.x, y: b.y, width: b.w, height: b.h }
+          const rect: DirtyRect = b ? { x: b.x, y: b.y, width: b.w, height: b.h }
             : { x: 0, y: 0, width: doc.width, height: doc.height };
+          if (b && replacement) {
+            const tiles: DirtyRect[] = [];
+            engine.preview.forEachCoverageBlock?.((_, x, y, width, height) => {
+              const left = Math.max(x, b.x);
+              const top = Math.max(y, b.y);
+              const w = Math.min(x + width, b.x + b.w) - left;
+              const h = Math.min(y + height, b.y + b.h) - top;
+              if (w > 0 && h > 0) tiles.push({ x: left, y: top, width: w, height: h });
+            });
+            if (tiles.length) rect.tiles = tiles;
+          }
           const command = rasterStrokeCommand(
             owner, layerId, engine.isErase() ? '消しゴム' : 'ブラシ',
             source ?? layer.pixels, pixels, source && !coverageExposed ? parkSnapshot : undefined, !source,
             rect,
             b ? { start: Math.max(0, b.y) * stride, end: Math.min(doc.height, b.y + b.h) * stride } : undefined,
+            replacement ? engine.changedRuns : undefined,
           );
           const publication = prepareHistoryPublication(set, pageHistory, {
             doc: withLayerPatch(doc, layer, { pixels }),

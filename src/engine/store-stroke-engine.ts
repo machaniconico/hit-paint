@@ -13,6 +13,10 @@ import { applyDualBrush } from './dual-brush';
 import { buildupAlpha } from './airbrush';
 import { stampScatteredTip } from './tip-scatter';
 import { tipStampAngle } from './stroke-stamp';
+import { normalizeWatercolor } from './watercolor';
+import { mixPigmentRgb, pigmentWeight } from './pigment-mix';
+import type { StrokePatch } from '../types/watercolor';
+import { Contributions, WatercolorTiles, type Deposit } from './watercolor-tiles';
 import { TiledCoverageBuffer } from './tiled-coverage';
 import { createStrokeStabilizer, type StrokeStabilizer } from '../domain/stroke-stabilizer';
 import { correctStrokeSamples, normalizePostCorrection, MAX_POST_CORRECTION_SAMPLES } from '../domain/stroke-post-correction';
@@ -118,6 +122,10 @@ export function accumulateCoverage(
 export type StrokePreview = Pick<StoreStrokeEngine, 'width' | 'height' | 'getBounds' | 'isErase' | 'commit'>
   & {
     coverage: ArrayLike<number>;
+    previewPatch?: (target: Uint8ClampedArray, color: RGBA, selection?: Uint8ClampedArray | null) => StrokePatch;
+    eachReplacement?: (target: Uint8ClampedArray, color: RGBA, selection: Uint8ClampedArray | undefined,
+      emit: (patch: StrokePatch) => void) => void;
+    gpuTiles?: WatercolorTiles['gpuTiles'];
     forEachCoverageBlock?: TiledCoverageBuffer['forEachCoverageBlock'];
     tintWetPreview?: (
       data: Uint8ClampedArray, stride: number, docWidth: number,
@@ -132,7 +140,7 @@ interface TaperBounds {
   maxY: number;
 }
 
-type DepositColor = Pick<RGBA, 'r' | 'g' | 'b'>;
+type DepositColor = Deposit;
 
 interface WetPigment extends DepositColor {
   mass: number;
@@ -152,6 +160,7 @@ interface TaperDab {
 
 // Taper candidates are private and coverage only grows while stamping.
 class TaperCoverageBuffer extends TiledCoverageBuffer {
+  contributions?: Contributions;
   hasInk = false;
 
   constructor(width: number, height: number, private readonly opacity: number, planes: 5 | typeof WET_COVERAGE | typeof POST_REPLAY_COVERAGE) {
@@ -265,12 +274,15 @@ export class StoreStrokeEngine {
   private bgColor: RGBA | null = null;
   /** カラーダイナミクスのジッタ基準となる前景色(設定時のみ。既定は黒)。 */
   private commitColor?: RGBA;
+  private readonly tiles?: WatercolorTiles;
+  private readonly subtractive: boolean;
   private readonly wetSource?: Uint8ClampedArray;
   private readonly wetPigments?: WetPigment[];
   private readonly wetColorOffset?: RGBA;
   /** ストローク補正(設定時のみ1エンジンにつき1つ構築)。無効時は null。 */
   private readonly stabilizer: StrokeStabilizer | null = null;
   private readonly postStrength: number;
+  private finishingTail?: PointerSample[];
   private postSamples?: PointerSample[];
   private sparseReplay = false;
 
@@ -295,11 +307,16 @@ export class StoreStrokeEngine {
       : 0;
     this.taperActive = this.taperIn > 0 || this.taperOut > 0;
     // 平面0=被覆, 1..4=R,G,B,coverage加重。短いストロークは 64px タイルのまま疎に保つ。
-    if (brush.waterColor === true && !erase && wetSource && baseColor) {
+    const { waterColorMixMode, watercolorEdge } = normalizeWatercolor(brush);
+    this.subtractive = !erase && waterColorMixMode === 'subtractive';
+    const edge = !erase && watercolorEdge && (watercolorEdge.darkness || watercolorEdge.opacityBoost)
+      ? watercolorEdge : undefined;
+    if (brush.waterColor === true && !erase && wetSource && baseColor && (!this.subtractive ||
+      (wetSource.length === width * height * 4 && [baseColor.r, baseColor.g, baseColor.b].every(Number.isFinite)))) {
       this.wetSource = wetSource;
       this.wetPigments = [];
     }
-    this.buf = new TiledCoverageBuffer(width, height, this.wetSource ? WET_COVERAGE : 5);
+    this.buf = new TiledCoverageBuffer(width, height, edge || this.subtractive ? POST_REPLAY_COVERAGE : this.wetSource ? WET_COVERAGE : 5);
     const buf = this.buf;
     const sparseCoverage = new Proxy({ length: buf.length } as ArrayLike<number>, {
       get(target, key) {
@@ -358,12 +375,21 @@ export class StoreStrokeEngine {
       this.commitColor = baseColor ? { ...baseColor } : BLACK;
       this.bgColor = bg ? { ...bg } : null;
     }
-    if (this.wetSource && (!brush.colorDynamics || brush.tip)) {
+    if (this.wetSource && (!brush.colorDynamics || (brush.tip && !this.subtractive))) {
       // Accumulate differences from a fixed primary to preserve dry bytes on transparent paper.
       this.wetColorOffset = this.commitColor;
     }
 
-    if (this.wetSource) {
+    if (edge || this.subtractive) {
+      const tiles = this.tiles = new WatercolorTiles(buf, brush.opacity, this.wetColorOffset ?? BLACK, edge);
+      this.preview.previewPatch = (target, color, selection) => tiles.replacement(target, color, selection,
+        this.stampRect() ?? { x: 0, y: 0, width: 0, height: 0 });
+      this.preview.eachReplacement = (target, color, selection, emit) => {
+        const rect = this.stampRect();
+        if (rect) tiles.evaluate(target, color, selection, emit, rect, rect);
+      };
+      this.preview.gpuTiles = (target, color, selection) => tiles.gpuTiles(target, color, selection, this.stampRect());
+    } else if (this.wetSource) {
       this.preview.tintWetPreview = (data, stride, docWidth, rect) => {
         const offset = this.wetColorOffset ?? BLACK;
         for (let y = 0; y < rect.h; y += 1) {
@@ -385,7 +411,10 @@ export class StoreStrokeEngine {
     if ((brush.stabilizer ?? 0) > 0) {
       this.stabilizer = createStrokeStabilizer({
         strength: brush.stabilizer!,
-        onSample: (sample) => this.addRawSample(sample),
+        onSample: sample => {
+          if (this.finishingTail) this.finishingTail.push(sample);
+          else this.addRawSample(sample);
+        },
       });
     }
   }
@@ -402,7 +431,36 @@ export class StoreStrokeEngine {
     const pigment = pigments[replica] ??= { r: 0, g: 0, b: 0, mass: 0 };
     const px = Math.floor(x);
     const py = Math.floor(y);
-    if (px >= 0 && px < this.width && py >= 0 && py < this.height) {
+    const inside = px >= 0 && px < this.width && py >= 0 && py < this.height;
+    if (this.subtractive) {
+      const source = this.wetSource!;
+      const stretch = Number.isFinite(this.brush.waterColorStretch) ? wetScale(this.brush.waterColorStretch) : 0;
+      if (inside) {
+        const i = (py * this.width + px) * 4;
+        const p = source[i + 3] / 510;
+        const q = pigment.mass * (1 - p) * stretch;
+        pigment.mass = p + q;
+        if (p > 0) {
+          const ground = { r: source[i], g: source[i + 1], b: source[i + 2], a: 255 };
+          const picked = q ? mixPigmentRgb(ground, { ...pigment, a: 255 }, p / pigment.mass) : ground;
+          pigment.r = picked.r;
+          pigment.g = picked.g;
+          pigment.b = picked.b;
+        }
+      }
+      const fg = dynamicColor ?? this.commitColor!;
+      const bg = { r: pigment.r, g: pigment.g, b: pigment.b, a: 255 };
+      const options = { amountOfPaint: wetScale(this.brush.waterColorAmount),
+        densityOfPaint: wetScale(this.brush.waterColorDensity), colorStretch: stretch };
+      const t = 1 - pigment.mass;
+      const weight = pigment.mass ? pigmentWeight(t, options) : 1;
+      const rgb = pigment.mass ? mixPigmentRgb(fg, bg, t, options) : fg;
+      const offset = this.wetColorOffset ?? BLACK;
+      const result = { r: rgb.r - offset.r, g: rgb.g - offset.g, b: rgb.b - offset.b, mix: { fg, bg, weight } };
+      if (dab) (dab.wetColors ??= [])[replica] = result;
+      return result;
+    }
+    if (inside) {
       const source = this.wetSource!;
       const index = (py * this.width + px) * 4;
       const pickup = source[index + 3] / 510 * wetScale(this.brush.waterColorAmount);
@@ -428,10 +486,11 @@ export class StoreStrokeEngine {
 
   private accumulateDabColor(index: number, alpha: number, color: DepositColor): void {
     const buf = this.buf;
-    buf.set(index, buf.get(index, 1) + color.r * alpha, 1);
-    buf.set(index, buf.get(index, 2) + color.g * alpha, 2);
-    buf.set(index, buf.get(index, 3) + color.b * alpha, 3);
-    buf.set(index, buf.get(index, 4) + alpha, 4);
+    if (color.mix && this.tiles && !this.sparseReplay && !this.taperFinalized) {
+      const list = buf instanceof TaperCoverageBuffer ? (buf.contributions ??= new Contributions()) : this.tiles.contributions;
+      if (!list.overflow && list.add(index, color, alpha, buf)) return;
+    }
+    buf.addColor(index, color.r * alpha, color.g * alpha, color.b * alpha, alpha);
   }
 
   private stampCoverage(x: number, y: number, size: number, flow: number, dabColor?: DepositColor): void {
@@ -537,7 +596,7 @@ export class StoreStrokeEngine {
       const metaPoints = mirrorPointsWithMeta(dab.x, dab.y, this.symmetry);
       for (let replica = 0; replica < metaPoints.length; replica += 1) {
         const point = metaPoints[replica];
-        const color = this.wetSource ? this.wetDabColor(colorStep, replica, point.x, point.y) : dabColor;
+        const color = this.wetSource ? this.wetDabColor(colorStep, replica, point.x, point.y, this.subtractive ? dabColor : undefined) : dabColor;
         // 鏡映コピー(flip)は tip 空間でも横方向反転(flipX)し、回転済みスタンプ
         // 全体の「真の鏡像」を作る(US-4104)。
         //
@@ -653,7 +712,7 @@ export class StoreStrokeEngine {
     // Meaningful coverage changes at least one 8-bit alpha value on an empty layer.
     return new TaperCoverageBuffer(
       this.width, this.height, this.brush.opacity,
-      this.sparseReplay ? POST_REPLAY_COVERAGE : this.wetSource ? WET_COVERAGE : 5,
+      this.sparseReplay || this.tiles ? POST_REPLAY_COVERAGE : this.wetSource ? WET_COVERAGE : 5,
     );
   }
 
@@ -668,8 +727,17 @@ export class StoreStrokeEngine {
 
   /** 有効なストローク補正の遅延分をコミット前に吐き切る。無効時は no-op。 */
   finishStroke(): void {
+    // A corrected replay will replace the spring tail. Collect its positions
+    // without first sampling pigment along the uncorrected tail.
+    if (this.tiles && this.stabilizer && this.postSamples) this.finishingTail = [];
     this.stabilizer?.finish();
-    if (!this.finishPostCorrection()) this.finalizeTaper();
+    const tail = this.finishingTail;
+    this.finishingTail = undefined;
+    if (tail) for (const sample of tail) this.recordPostSample(sample);
+    if (!this.finishPostCorrection()) {
+      if (tail) for (const sample of tail) this.addRawSample(sample);
+      this.finalizeTaper();
+    }
   }
 
   private finishPostCorrection(): boolean {
@@ -694,6 +762,10 @@ export class StoreStrokeEngine {
     if (previous) this.buf.applyReplayedCoverage(previous.buf, replay.buf);
     else this.buf.adoptPlane(replay.buf, 0);
     for (let plane = 1; plane < 5; plane += 1) this.buf.adoptPlane(replay.buf, plane);
+    if (this.tiles) {
+      this.tiles.contributions = new Contributions();
+      this.tiles.contributions.overflow = true;
+    }
     this.boundMinX = replay.boundMinX;
     this.boundMinY = replay.boundMinY;
     this.boundMaxX = replay.boundMaxX;
@@ -846,6 +918,10 @@ export class StoreStrokeEngine {
       this.buf.adoptPlane(rebuilt, plane);
     }
 
+    if (this.tiles && rebuilt instanceof TaperCoverageBuffer && rebuilt.contributions) {
+      this.tiles.contributions = rebuilt.contributions;
+    }
+
     if (preserved && preserved.size > 0) {
       if (this.buf.isDense(0)) {
         const dense = this.buf.materialize(0);
@@ -979,7 +1055,11 @@ export class StoreStrokeEngine {
     this.pendingInTaper = null;
     if (this.taperOut <= 0 || !this.taperDabs || this.taperDabs.length <= 1) return;
 
-    if (this.finalizeTaperLocally(this.taperDabs)) return;
+    if (!this.tiles && this.finalizeTaperLocally(this.taperDabs)) return;
+    if (this.tiles) {
+      this.tiles.contributions.accumulate(this.buf);
+      this.tiles.contributions.overflow = true;
+    }
 
     const rebuilt = this.createTaperCandidate();
     this.replayDabs(rebuilt, true);
@@ -1006,12 +1086,26 @@ export class StoreStrokeEngine {
     return this.erase;
   }
 
+  get changedRuns() {
+    return this.tiles?.changes;
+  }
+
+  private stampRect() {
+    const b = this.getBounds();
+    return b ? { x: b.x, y: b.y, width: b.w, height: b.h } : undefined;
+  }
+
   commit(
     target: Uint8ClampedArray,
     color: RGBA,
     selection?: Uint8ClampedArray | null,
     stampBounds = false,
-  ): void {
+  ): void | boolean {
+    if (this.tiles) {
+      const rect = this.stampRect();
+      if (stampBounds && !rect) return false;
+      return this.tiles.evaluate(target, color, selection, undefined, stampBounds ? rect : undefined, rect);
+    }
     const opacity = this.brush.opacity;
     const width = this.width;
     let bounds = { x: 0, y: 0, w: width, h: this.height };

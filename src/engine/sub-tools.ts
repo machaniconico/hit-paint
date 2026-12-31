@@ -2,6 +2,7 @@
  * Phase B: CSP-class Sub-Tool Hierarchy & Preset Catalog.
  * Pure headless data & helpers (zero DOM dependencies).
  */
+import { normalizeWatercolor } from './watercolor';
 import { DEFAULT_BRUSH, type BrushSettings, type ToolId } from '../types';
 import { makeTexturedTip } from './brush-texture';
 
@@ -39,7 +40,7 @@ function tipGrain(index: number): number {
   return ((hash ^ (hash >>> 16)) & 255) / 255;
 }
 
-export const BUILTIN_SUB_TOOLS: readonly SubToolPreset[] = [
+const standardTools: readonly SubToolPreset[] = [
   // Pen
   {
     id: 'csp-gpen',
@@ -500,6 +501,24 @@ export const BUILTIN_SUB_TOOLS: readonly SubToolPreset[] = [
   },
 ];
 
+function pigmentTool(base: string, name: string, rim: boolean): SubToolPreset {
+  const preset = standardTools.find(tool => tool.id === base)!;
+  return {
+    ...preset, id: base + '-pigment', name,
+    settings: {
+      ...preset.settings, waterColor: true, waterColorMixMode: 'subtractive',
+      waterColorStretch: rim ? 40 : 20,
+      watercolorEdge: rim ? normalizeWatercolor({ watercolorEdge: {} }).watercolorEdge : undefined,
+    },
+  };
+}
+
+export const BUILTIN_SUB_TOOLS: readonly SubToolPreset[] = [
+  ...standardTools,
+  pigmentTool('csp-transparent-wc', '透明水彩（減法・境界）', true),
+  pigmentTool('csp-impasto-round', '厚塗り丸筆（減法）', false),
+];
+
 export function filterSubToolsByCategory(
   all: readonly SubToolPreset[],
   category: SubToolCategory,
@@ -511,7 +530,7 @@ export function filterSubToolsByCategory(
 const PRESET_SPECIFIC_KEYS: readonly (keyof BrushSettings)[] = [
   'tip', 'pressureSizeCurve', 'pressureFlowCurve', 'tipAngle', 'tipFollowStroke',
   'tipAngleJitter', 'tipScatter', 'tipScatterDensity', 'colorDynamics', 'waterColor',
-  'waterColorAmount', 'waterColorDensity', 'waterColorStretch',
+  'waterColorMixMode', 'watercolorEdge', 'waterColorAmount', 'waterColorDensity', 'waterColorStretch',
   'dualBrush', 'airbrushFlow', 'airbrushCeiling', 'stabilizer', 'postCorrection', 'taper',
 ];
 
@@ -626,6 +645,9 @@ function sanitizeSettings(raw: unknown): Partial<BrushSettings> {
     const value = raw[key];
     if (typeof value === 'boolean') out[key] = value;
   }
+  const { waterColorMixMode, watercolorEdge } = normalizeWatercolor(raw);
+  if (waterColorMixMode) out.waterColorMixMode = waterColorMixMode;
+  if (watercolorEdge !== undefined) out.watercolorEdge = watercolorEdge;
   if (raw.waterColor === true) {
     out.waterColor = true;
     for (const key of ['waterColorAmount', 'waterColorDensity', 'waterColorStretch'] as const) {

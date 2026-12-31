@@ -19,6 +19,7 @@ import ToolPropertyPanel from '../src/ui/palettes/ToolPropertyPanel';
 const EXISTING_IDS = [
   'csp-gpen', 'csp-marupen', 'csp-turnip', 'csp-millipen',
   'csp-dark-pencil', 'csp-mech-pencil',
+  'csp-transparent-wc-pigment', 'csp-impasto-round-pigment',
   'csp-opaque-wc', 'csp-transparent-wc', 'csp-oil-flat',
   'csp-soft-airbrush', 'csp-spray', 'csp-eraser-hard', 'csp-eraser-soft',
 ];
@@ -31,14 +32,14 @@ function expectFiniteNumbers(value: unknown, path: string): void {
 }
 
 describe('内蔵ブラシ', () => {
-  it('既存 ID を含む 28 種を正しいカテゴリに登録する', () => {
+  it('既存 ID を含む 30 種を正しいカテゴリに登録する', () => {
     const ids = BUILTIN_SUB_TOOLS.map(({ id }) => id);
-    expect(ids).toHaveLength(28);
-    expect(new Set(ids).size).toBe(28);
+    expect(ids).toHaveLength(30);
+    expect(new Set(ids).size).toBe(30);
     expect(ids).toEqual(expect.arrayContaining(EXISTING_IDS));
     expect(['pen', 'pencil', 'brush', 'airbrush', 'eraser'].map((category) =>
       BUILTIN_SUB_TOOLS.filter((preset) => preset.category === category).length,
-    )).toEqual([7, 5, 8, 5, 3]);
+    )).toEqual([7, 5, 10, 5, 3]);
   });
 
   it('全種類を有限で有効なブラシ設定に解決する', () => {

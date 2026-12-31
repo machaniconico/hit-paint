@@ -1,3 +1,4 @@
+import { normalizeWatercolor } from '../../engine/watercolor';
 import { useMemo, useRef, useState } from 'react';
 import {
   BUILTIN_ASSETS,
@@ -51,7 +52,7 @@ function asRgba(value: unknown): RGBA | null {
 }
 
 function brushPatchFromPayload(payload: Record<string, unknown>): Partial<BrushSettings> {
-  const patch: Partial<BrushSettings> = { waterColor: Boolean(payload.waterColor) };
+  const patch: Partial<BrushSettings> = { waterColor: Boolean(payload.waterColor), ...normalizeWatercolor(payload) };
   for (const key of ['waterColorAmount', 'waterColorDensity', 'waterColorStretch'] as const) {
     const value = payload[key];
     patch[key] = typeof value === 'number' && Number.isFinite(value) ? value : undefined;

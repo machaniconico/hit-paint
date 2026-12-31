@@ -1,6 +1,7 @@
 import type { LayerId, PaintDocument } from '../types';
+import type { PaintRect } from '../types/watercolor';
 
-export type DirtyRect = { x: number; y: number; width: number; height: number };
+export type DirtyRect = PaintRect & { tiles?: PaintRect[] };
 type DirtyRectHint = { rev: number; docId: string; layerId: LayerId; rect: DirtyRect };
 
 let hint: DirtyRectHint | null = null;

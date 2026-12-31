@@ -391,3 +391,8 @@
   .ex-mix-grid { grid-template-columns: repeat(auto-fill, minmax(44px, 1fr)); }
   .ex-color-cell { min-width: 44px; min-height: 44px; }
 }
+
+.ex-card :is(input, select):focus-visible {
+  outline: 2px solid var(--studio-accent);
+  outline-offset: 2px;
+}
