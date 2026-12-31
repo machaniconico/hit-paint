@@ -10,6 +10,7 @@
  * - Animation EX Timeline, 2D Camera, Rational FPS & PNG-ZIP64 Export
  * - Color History & Intermediate Color Mixer, Auto Action Recorder/Player, Auto Timelapse + ZIP64 Export
  */
+import { WatercolorControls } from './WatercolorControls';
 import { isTauriDesktop } from '../../platform/browser/tauri-bridge';
 import { lazy, useCallback, useEffect, useId, useMemo, useRef, useState, type SetStateAction } from 'react';
 import { useStore } from '../../state/store';
@@ -1981,6 +1982,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
                   onChange={(e) => setBrush({ waterColor: e.target.checked ? true : undefined })}
                 />
               </label>
+              <WatercolorControls />
             </div>
 
             <div className="ex-card">

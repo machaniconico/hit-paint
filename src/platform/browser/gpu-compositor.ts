@@ -405,7 +405,7 @@ function createGpuResources(gl: WebGL2RenderingContext): GpuResources {
   }
 }
 
-function compileShader(gl: WebGL2RenderingContext, type: number, source: string): WebGLShader {
+export function compileShader(gl: WebGL2RenderingContext, type: number, source: string): WebGLShader {
   const shader = required(gl.createShader(type));
   gl.shaderSource(shader, source);
   gl.compileShader(shader);
@@ -417,7 +417,7 @@ function compileShader(gl: WebGL2RenderingContext, type: number, source: string)
   return shader;
 }
 
-function linkProgram(
+export function linkProgram(
   gl: WebGL2RenderingContext,
   vertexShader: WebGLShader,
   fragmentShader: WebGLShader,

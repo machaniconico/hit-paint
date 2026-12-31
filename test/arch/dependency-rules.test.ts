@@ -321,6 +321,16 @@ describe('architecture dependency rules', () => {
     expect(browserFiles.map(relative)).toEqual([]);
   });
 
+  it('borrows the presenter context and loads watercolor only from browser code', () => {
+    const gpu = path.join(SRC, 'platform/browser/gpu-watercolor.ts');
+    expect(readFileSync(gpu, 'utf8')).not.toMatch(/\bgetContext\b/);
+    for (const [file, edges] of graph) {
+      if (!edges.has(gpu)) continue;
+      expect(relative(file)).toMatch(/^(ui|platform\/browser)\//);
+      expect(readFileSync(file, 'utf8')).not.toMatch(/\bfrom\s*['"][^'"]*gpu-watercolor['"]/);
+    }
+  });
+
   it('has zero import/re-export cycles', () => {
     expect(findCycle(graph)?.map(relative).join(' -> ') ?? null).toBeNull();
   });

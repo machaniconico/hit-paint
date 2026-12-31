@@ -125,6 +125,33 @@ export class TiledCoverageBuffer {
     }
   }
 
+  /** The four color planes share one tile address. Accumulate in Float32
+   * order, using set for allocation and for planes eligible for densification. */
+  addColor(index: number, r: number, g: number, b: number, weight: number): void {
+    this.checkIndex(index);
+    this.checkPlane(4);
+    const row = (index / this.width) | 0;
+    const col = index - row * this.width;
+    const tileCol = col >> 6;
+    const key = (row >> 6) * this.tileCols + tileCol;
+    const local = (row & 63) * this.tileWidth(tileCol) + (col & 63);
+    for (let plane = 1; plane <= 4; plane++) {
+      const delta = plane === 1 ? r : plane === 2 ? g : plane === 3 ? b : weight;
+      if (delta === 0) continue;
+      const state = this.planes[plane];
+      if (state instanceof Float32Array) state[index] += delta;
+      else {
+        const tile = state?.tiles[key];
+        if (tile && state && plane >= this.densePlaneLimit) {
+          const previous = tile[local];
+          tile[local] += delta;
+          if (previous === 0) state.nonZero++;
+          if (tile[local] === 0) state.nonZero--;
+        } else this.set(index, (tile?.[local] ?? 0) + delta, plane);
+      }
+    }
+  }
+
   /** Expose the writable plane through the same storage used by get and set. */
   materialize(plane = 0): Float32Array {
     this.checkPlane(plane);

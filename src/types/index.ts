@@ -476,6 +476,8 @@ export interface BrushSettings {
   colorDynamics?: ColorDynamicsConfig | null;
   /** Pick up pigment from the raster layer while making a stroke. */
   waterColor?: boolean;
+  waterColorMixMode?: 'linear' | 'subtractive';
+  watercolorEdge?: { rangePx: number; darkness: number; opacityBoost: number } | null;
   /** CSP SUT pigment pickup amount (0..100). Undefined keeps the legacy formula. */
   waterColorAmount?: number;
   /** CSP SUT pigment density / carry weight (0..100). Undefined keeps the legacy formula. */

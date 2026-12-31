@@ -3,6 +3,7 @@
  * Caches BelowCache / ActivePreview / AboveChain on the GPU and presents
  * directly to the display canvas with gl.scissor — zero readPixels calls.
  */
+import type { PaintRect } from '../../types/watercolor';
 import type { Layer, PaintDocument } from '../../types';
 import { markPixelsChanged, pixelRevision } from '../../core/pixel-revisions';
 import {
@@ -12,9 +13,11 @@ import {
   canUseGpuPath,
 } from './gpu-compositor';
 
-type DirtyRect = { x: number; y: number; width: number; height: number };
+type DirtyRect = PaintRect & { tiles?: PaintRect[] };
 
 export interface ZeroReadbackViewportPresenter {
+  readonly gl?: WebGL2RenderingContext;
+  updateActiveTextures?(tiles: (DirtyRect & { texture: WebGLTexture })[]): boolean;
   readonly readbackCount: number;
   readonly canvas: HTMLCanvasElement;
   /**
@@ -512,13 +515,16 @@ export function createZeroReadbackPresenter(
     if (contextLost || gl.isContextLost() || !program || !activeTex || !cachedDoc) return false;
     try {
       const active = cachedDoc.layers[cachedActiveIndex];
-      if (active?.pixels) {
+      // A full buffer still needs cache invalidation, even with an explicit full rect.
+      const local = dirty && pixels.length !== width * height * 4
+        && pixels.length === dirty.width * dirty.height * 4;
+      if (active?.pixels && !local) {
         markPixelsChanged(active.pixels);
         deleteLayerTexture(active.id);
       }
       hasActivePixels = true;
       gl.bindTexture(gl.TEXTURE_2D, activeTex);
-      if (dirty) {
+      if (dirty && !local) {
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
         gl.pixelStorei(gl.UNPACK_ROW_LENGTH, width);
         gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, dirty.x);
@@ -550,6 +556,25 @@ export function createZeroReadbackPresenter(
       return 0;
     },
     canvas: displayCanvas,
+    gl,
+    updateActiveTextures(tiles) {
+      if (!activeTex || !fbo || gl.isContextLost()) return false;
+      try {
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbo);
+        gl.bindTexture(gl.TEXTURE_2D, activeTex);
+        for (const tile of tiles) {
+          gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tile.texture, 0);
+          gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, tile.x, tile.y, 0, 0, tile.width, tile.height);
+        }
+        gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
+        if (drainGlError()) return false;
+        for (const tile of tiles) presentChain(tile);
+        return !drainGlError() && !gl.isContextLost();
+      } catch {
+        gl.disable(gl.SCISSOR_TEST);
+        return false;
+      }
+    },
     setDocument(doc, activeLayerId, dirtyRect) {
       if (contextLost || gl.isContextLost()) {
         resetHandles();
@@ -582,6 +607,9 @@ export function createZeroReadbackPresenter(
           if (pixels !== presentedLayers[index].pixels) pruneTextures(doc, active);
           cachedDoc = doc;
           presentedLayers[index] = { ...active, revision: pixelRevision(pixels) };
+          if (dirtyRect?.tiles?.length) {
+            return dirtyRect.tiles.every(tile => updateActive(pixels, tile));
+          }
           return updateActive(pixels, dirty);
         }
 

@@ -1,3 +1,4 @@
+import { WatercolorPreview, drawReplacement } from './watercolor-preview';
 import { selectionBounds } from '../state/selectors/overlay';
 import { useSelectionSession } from './use-selection-session';
 import { useEffect, useRef, useCallback, useReducer, useState } from 'react';
@@ -61,6 +62,7 @@ function writeCoverageRgba(
 }
 
 export function Canvas() {
+  const [watercolor] = useState(() => new WatercolorPreview());
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
   const strokeOverlayRef = useRef<{ canvas: HTMLCanvasElement; image: ImageData; w: number; h: number } | null>(null);
@@ -82,6 +84,7 @@ export function Canvas() {
   const antsPhaseRef = useRef(0);
   const doc = useStore((s) => s.doc);
   const pageSession = useStore(s => s.pageSession);
+  const frameId = useStore(s => s.timeline.frames[s.timeline.currentIndex]?.id);
   const showOverlay = useStore(s => s.showSelectionOverlay);
   const viewport = useStore((s) => s.viewport);
   const rev = useStore((s) => s.rev);
@@ -142,10 +145,12 @@ export function Canvas() {
       const gpu = mod.createBrowserZeroReadbackPresenter();
       if (gpu) {
         const unsubscribe = mod.watchPresenterContext(gpu.canvas, () => {
+          watercolor.reset();
           gpuReadyRef.current = false;
           bumpGpuCtx();
         });
         cleanup = () => {
+          watercolor.reset();
           unsubscribe();
           mod.unmountPresenter(gpu);
         };
@@ -172,10 +177,15 @@ export function Canvas() {
       && previous.docId === doc.id && previous.pageSession === pageSession
       && previous.presenter === presenter && previous.gpuCtxRev === gpuCtxRev;
     const dirtyHint = getDirtyRectHint(rev, doc);
-    const dirtyRect = canReuse ? (pending?.rev === rev ? pending.rect : dirtyHint) : null;
+    const dirtyRect = canReuse ? (dirtyHint?.tiles || pending?.rev !== rev ? dirtyHint : pending.rect) : null;
     lastPresentation.current = { presenter, docId: doc.id, pageSession, gpuCtxRev, rev };
-    gpuReadyRef.current = presenter?.setDocument(doc, doc.activeLayerId, dirtyRect) ?? false;
-    if (gpuReadyRef.current) return;
+    const stroke = getActiveStrokeForPreview();
+    const target = stroke?.engine.previewPatch ? stroke.layerId : doc.activeLayerId;
+    gpuReadyRef.current = presenter?.setDocument(doc, target, dirtyRect) ?? false;
+    if (gpuReadyRef.current) {
+      watercolor.committed(dirtyRect?.tiles ?? (dirtyRect ? [dirtyRect] : undefined));
+      return;
+    }
     if (!offscreenRef.current) offscreenRef.current = document.createElement('canvas');
     const off = offscreenRef.current;
     off.width = doc.width;
@@ -186,13 +196,24 @@ export function Canvas() {
       rev, pageSession, dirtyLayerId: dirtyHint ? doc.activeLayerId : null,
     }) : createCanvasImageData(composite(doc)), 0, 0);
     // The display effect runs after recomposition.
-  }, [doc.id, doc.width, doc.height, doc.layers, doc.activeLayerId, rev, presenter, gpuCtxRev, pageSession]);
+  }, [doc.id, doc.width, doc.height, doc.layers, doc.activeLayerId, rev, presenter, gpuCtxRev, pageSession, frameId]);
 
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
     const off = offscreenRef.current;
     if (!canvas) return;
-    const ready = gpuReadyRef.current;
+    const st = getActiveStrokeForPreview();
+    const bounds = st?.engine.getBounds() ?? null;
+    const replacement = st?.engine.eachReplacement;
+    let ready = gpuReadyRef.current;
+    if (ready && presenter) {
+      ready = replacement && bounds ? watercolor.present(st, presenter, doc) : watercolor.restore(presenter, doc);
+      if (!ready) {
+        gpuReadyRef.current = false;
+        bumpGpuCtx();
+      }
+    }
+    if (!ready && replacement) watercolor.useCpu(st.engine);
     if (presenter) mod?.syncPresenterMount(presenter.canvas, canvas, doc, viewport, ready);
     const ctx = canvas.getContext('2d')!;
     ctx.save();
@@ -212,9 +233,11 @@ export function Canvas() {
     }
 
     // live stroke overlay (reuses cached canvas to avoid per-frame DOM allocations)
-    const st = getActiveStrokeForPreview();
-    const bounds = st?.engine.getBounds() ?? null;
-    if (st && bounds) {
+    if (st && bounds && replacement) {
+      const pixels = doc.layers.find(layer => layer.id === st.layerId)?.pixels;
+      if (!ready && pixels) replacement(pixels, st.color, doc.selection?.mask,
+        patch => drawReplacement(ctx, doc, st.layerId, patch));
+    } else if (st && bounds) {
       const erase = st.engine.isErase();
       // Mid-stroke resize retains the legacy flat coverage indexing.
       const sizeMismatch = st.engine.width !== doc.width || st.engine.height !== doc.height;
@@ -261,7 +284,7 @@ export function Canvas() {
 
     const predicted = predictedPointsRef.current;
     const lastCommitted = lastCommittedPtRef.current;
-    if (st && !quickMask && predicted.length > 0 && lastCommitted && useStore.getState().isStroking) {
+    if (st && !replacement && !quickMask && predicted.length > 0 && lastCommitted && useStore.getState().isStroking) {
       const { brush } = useStore.getState();
       const { r, g, b } = st.color;
       ctx.save();
@@ -335,7 +358,7 @@ export function Canvas() {
     }
 
     ctx.restore();
-  }, [doc, viewport, tool, showOverlay, quickMask, mod, presenter]);
+  }, [doc, viewport, tool, showOverlay, quickMask, mod, presenter, frameId, watercolor]);
 
   // Live coverage updates bump previewRev only; redraw the overlay without
   // re-compositing the committed document (that effect depends on doc/rev).

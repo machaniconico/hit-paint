@@ -203,7 +203,7 @@ export function setActiveDocument(
     // Complete the Zustand merge before changing any sidecars. The underlying
     // setter receives a full replacement, then assigns it and notifies.
     // Derive from the actual public states, including any rendered mask preview.
-    const assigned = deriveRevisions(Object.assign({}, replace ? null : raw, next) as AppState);
+    const assigned = deriveRevisions(replace ? { ...next } as AppState : { ...raw, ...next });
     if (!stamped && (doc !== state.doc || project !== state.project
       || WORKSPACE_REVISION_KEYS.some((key) => next[key] !== undefined && next[key] !== state[key]))) {
       sidecars.incrementWorkspaceRevision();
