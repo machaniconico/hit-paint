@@ -69,6 +69,7 @@ async function mount(width = 1440) {
     expect($('button[data-tool]')).not.toBeNull();
     expect($('.ws-splitter[data-panel="toolbar"]:not([hidden])')).not.toBeNull();
     expect($('.ws-splitter[data-panel="right"]:not([hidden])')).not.toBeNull();
+    expect($('.menubar .handed-toggle')).not.toBeNull();
   });
 }
 async function openDock() {

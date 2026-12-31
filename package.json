@@ -16,6 +16,7 @@
     "check:initial-js": "node scripts/check-initial-js.mjs",
     "test:opfs-schedules": "vite-node scripts/check-opfs-schedules.ts",
     "test:arch": "vitest run test/arch/dependency-rules.test.ts",
+    "bench:4k": "vite-node --script scripts/bench-4k.ts",
     "tauri:dev": "cargo tauri dev",
     "tauri:build": "cargo tauri build",
     "tauri:test": "cargo test --manifest-path src-tauri/Cargo.toml"
