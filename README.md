@@ -11,11 +11,12 @@ npm install
 npm run dev              # 開発サーバ (http://localhost:5173)
 npm run build            # 本番ビルド -> dist/
 npm run preview          # ビルド結果のプレビュー
-npm test                 # vitest (3,450+ tests)
+npm test                 # vitest (3,500+ tests)
 npm run typecheck        # tsc --noEmit
 npm run check:headless   # headless 構成の型チェック (tsconfig.headless.json)
 npm run test:arch        # アーキテクチャ依存ルール検査
 npm run check:initial-js # 初期 JS バンドル予算 (<= 125 KB gzip) 検査
+npm run bench:4k         # 4K 20層ストローク性能ベンチマーク
 ```
 
 ### デスクトップ (Tauri v2)
@@ -45,7 +46,8 @@ start.cmd build    :: build / preview も同様
 
 ## 機能
 
-- **描画エンジン** - スタンプ補間ブラシ。筆圧→サイズ/不透明度（Pointer Events）、傾き取得、
+- **描画エンジン** - スタンプ補間ブラシ。ペン全属性（筆圧・傾き `tiltX/Y`・W3C `altitude/azimuth`・バレル回転 `twist`・`pointerType`）、
+  高リフレッシュレート `getCoalescedEvents()` バッチ入力、`getPredictedEvents()` 予測プレビュー、
   スペーシング、ソフト/ハード/ピクセル形状。ストロークバッファ方式でダブの重なりムラを防止。
 - **レイヤー** - 追加 / 削除 / 並べ替え / 結合(下と結合) / 表示切替 / 不透明度 /
   14種ブレンドモード(normal〜add/subtract) / クリッピングマスク / レイヤーマスク(8bit被覆) /
@@ -185,7 +187,9 @@ start.cmd build    :: build / preview も同様
 
 - **Zero-Readback GPU コンポジター** - ビューポート提示を GPU 内で完結させ、スクラッチテクスチャを
   再利用。レイヤーテクスチャキャッシュを統一し **512 MiB LRU** で上限管理。
-- **初期 JS 予算** - 初期バンドルは **<= 125 KB gzip**（`npm run check:initial-js` で検査）。
+- **4K 20層ストローク最適化** - 事前ウォームアップ済みストローク確定先プール（`stroke-destination`）を
+  確定・Undo/Redo で再利用し、4K 20層ハーネス（`npm run bench:4k`）で回帰計測。
+- **初期 JS 予算** - `App`・ブラウザ初期化の遅延ロードにより初期バンドルを **約 46 KB / 125 KB gzip** に抑制（`npm run check:initial-js`）。
 
 ## デスクトップ (Tauri v2)
 
@@ -262,15 +266,11 @@ src-tauri/    Tauri v2 デスクトップシェル(Rust / ネイティブメニ�
 
 ## 既知の制約 / 今後
 
-- WebGL2 合成パス(`gpu-compositor`)は normal/multiply/screen のみ対応。それ以外のブレンド・
-  クリッピング・マスク付きレイヤーを含む文書は CPU 合成にフォールバックする。GPU パスの実機
-  ビジュアル一致は要実機検証(headless テストは CPU フォールバックの parity のみ検証)。
 - グループ(フォルダ)は合成・モデル・CLIP 往復・編成ロジック(`group-ops` の reorder/reparent)に
   対応済みだが、UI 上のドラッグ&ドロップでの組み替えは未配線(操作はボタン/アクション経由)。
 - テキストは組み込みビットマップフォントと、日本語など未収録文字のローカルフォント描画に対応。
-  `TextLayerData` で文字・色・サイズを再編集できる。フォントファイルの読み込みとフォント指定は未対応。
+  `TextLayerData` で文字・色・サイズを再編集できる。カスタムフォントファイルのアプリ内登録は未対応。
 - 調整レイヤー(非破壊フィルター)・手描きマスク・変換・レイヤー効果・各種フィルターは
   モデル/ロジック/UI/(該当するものは)CLIP・PSD 往復まで配線済み。`.clip` の CSP 互換書き出しは対象外。
 - レイヤー効果(影/縁取り/光彩)は選択範囲ではなくレイヤーのアルファ形状を基準に適用する仕様。
-- WebGL2 合成パスは一部ブレンドのみで、それ以外は CPU 合成へフォールバックする(前述)。
-- ブラウザ操作レベルのビジュアル QA は実機ブラウザで要確認（型・単体テスト・本番ビルドは緑）。
+- macOS 署名・Notarization CI は証明書シークレット設定と合わせて後日導入予定。
