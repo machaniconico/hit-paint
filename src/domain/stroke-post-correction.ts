@@ -3,6 +3,7 @@ import type { PointerSample } from '../types';
 export const MAX_POST_CORRECTION_SAMPLES = 65_536;
 
 const penAxes = ['tiltX', 'tiltY', 'altitude', 'azimuth', 'twist'] as const;
+const anglePeriods = { azimuth: 2 * Math.PI, twist: 360 };
 
 export function normalizePostCorrection(strength?: number): number {
   return typeof strength === 'number' && Number.isFinite(strength)
@@ -20,6 +21,25 @@ function roundCorner(a: number, b: number, c: number, trim: number, t: number): 
   const exit = lerp(b, c, trim);
   if (t === 1) return exit;
   return lerp(lerp(enter, b, t), lerp(b, exit, t), t);
+}
+
+function normalizeAngle(angle: number, period: number): number {
+  const remainder = angle % period;
+  return remainder < 0 ? (remainder + period) % period : (remainder || 0);
+}
+
+function shortestAngleDelta(angle: number, reference: number, period: number): number {
+  const delta = angle - reference;
+  if (delta > period / 2) return delta - period;
+  if (delta < -period / 2) return delta + period;
+  return delta;
+}
+
+function roundAngle(a: number, b: number, c: number, trim: number, t: number, period: number): number {
+  const middle = normalizeAngle(b, period);
+  const start = middle + shortestAngleDelta(normalizeAngle(a, period), middle, period);
+  const end = middle + shortestAngleDelta(normalizeAngle(c, period), middle, period);
+  return normalizeAngle(roundCorner(start, middle, end, trim, t), period);
 }
 
 /** Round each eligible corner with a quadratic through its trimmed approach and departure. */
@@ -69,7 +89,9 @@ export function correctStrokeSamples(samples: readonly PointerSample[], strength
       for (const axis of penAxes) {
         const start = a[axis], middle = b[axis], end = c[axis];
         if (Number.isFinite(start) && Number.isFinite(middle) && Number.isFinite(end)) {
-          sample[axis] = roundCorner(start!, middle!, end!, trim, t);
+          sample[axis] = axis === 'twist' || axis === 'azimuth'
+            ? roundAngle(start!, middle!, end!, trim, t, anglePeriods[axis])
+            : roundCorner(start!, middle!, end!, trim, t);
         }
       }
       corrected.push(sample);

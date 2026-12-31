@@ -158,7 +158,7 @@ export function createStrokeLifecycle(
     prepareHistoryPublication: ReturnType<typeof createOwnedFrameEdits>['prepareHistoryPublication'],
     recordLayerEdit: ReturnType<typeof createOwnedFrameEdits>['recordLayerEdit'],
     replaceOwnedLayer: ReturnType<typeof createOwnedFrameEdits>['replaceOwnedLayer'],
-  ): Pick<AppState, 'beginStroke' | 'extendStroke' | 'endStroke'> {
+  ): Pick<AppState, 'beginStroke' | 'extendStroke' | 'extendStrokeBatch' | 'endStroke'> {
     // Build replay separately from publication so bounded diffs retain only their changed bytes.
     function rasterStrokeCommand(
       owner: FrameOwner,
@@ -191,6 +191,26 @@ export function createStrokeLifecycle(
         redo: () => replay(command.redo),
       };
     }
+    const extendStroke: AppState['extendStroke'] = (s) => {
+      if (get().quickMaskMode && get().isStroking && !activeLiquifyStroke) return quickMask.paint(get(), set, s);
+      if (getActiveMaskStroke() === false) return 'ignored:staleGesture';
+      if (!activeStrokeMatches(get())) return;
+      if (getActiveMaskStroke()) {
+        if (!get().isStroking) return 'ignored:staleGesture';
+        return paintLayerMaskDab(get, set, s.x, s.y, false);
+      }
+      if (activeLiquifyStroke) {
+        const dx = s.x - activeLiquifyStroke.lastX;
+        const dy = s.y - activeLiquifyStroke.lastY;
+        activeLiquifyStroke.lastX = s.x;
+        activeLiquifyStroke.lastY = s.y;
+        get().liquifyDab(s.x, s.y, dx, dy);
+        return;
+      }
+      if (!activeStroke) return;
+      activeStroke.engine.addSample(s);
+      set({ previewRev: get().previewRev + 1 });
+    };
     return {
       beginStroke: (s) => {
         const state = get();
@@ -243,24 +263,22 @@ export function createStrokeLifecycle(
         guardWrites();
         set({ isStroking: true, previewRev: get().previewRev + 1 }, undefined, { mask: null });
       },
-      extendStroke: (s) => {
-        if (get().quickMaskMode && get().isStroking && !activeLiquifyStroke) return quickMask.paint(get(), set, s);
-        if (getActiveMaskStroke() === false) return 'ignored:staleGesture';
-        if (!activeStrokeMatches(get())) return;
-        if (getActiveMaskStroke()) {
-          if (!get().isStroking) return 'ignored:staleGesture';
-          return paintLayerMaskDab(get, set, s.x, s.y, false);
+      extendStroke,
+      extendStrokeBatch: (samples) => {
+        if (samples.length === 0) return;
+        const state = get();
+        if (state.quickMaskMode && state.isStroking && !activeLiquifyStroke) {
+          return quickMask.paintBatch(state, set, samples);
         }
-        if (activeLiquifyStroke) {
-          const dx = s.x - activeLiquifyStroke.lastX;
-          const dy = s.y - activeLiquifyStroke.lastY;
-          activeLiquifyStroke.lastX = s.x;
-          activeLiquifyStroke.lastY = s.y;
-          get().liquifyDab(s.x, s.y, dx, dy);
+        if (!activeStrokeMatches(state)) return 'ignored:staleGesture';
+        if (getActiveMaskStroke() !== null || activeLiquifyStroke) {
+          for (const sample of samples) {
+            if (extendStroke(sample) === 'ignored:staleGesture') return 'ignored:staleGesture';
+          }
           return;
         }
         if (!activeStroke) return;
-        activeStroke.engine.addSample(s);
+        for (const sample of samples) activeStroke.engine.addSample(sample);
         set({ previewRev: get().previewRev + 1 });
       },
       endStroke: () => {

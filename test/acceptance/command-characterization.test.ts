@@ -56,6 +56,7 @@ const classification: Record<keyof Callable<AppState>, Classification> = {
   exportGif: 'export',
   exportSvg: 'read',
   extendStroke: 'mutating-sync',
+  extendStrokeBatch: 'mutating-sync',
   featherSelectionBy: 'mutating-sync',
   fillSelectionWithPrimary: 'mutating-sync',
   fillWithCellular: 'mutating-sync',
