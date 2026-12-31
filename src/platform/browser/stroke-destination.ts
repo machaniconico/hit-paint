@@ -56,19 +56,22 @@ export function createScratchPrimer({
   workerFactory,
   minBytes = 1,
   maxBytes = 64 * 1024 * 1024,
+  poolSize = 1,
   onReady,
 }: {
   workerFactory: () => WorkerPort;
   minBytes?: number;
   maxBytes?: number;
+  poolSize?: number;
   onReady?: () => void;
 }) {
+  const maxPool = Number.isInteger(poolSize) && poolSize >= 1 ? Math.min(poolSize, 4) : 1;
   let worker: WorkerPort | undefined;
   let disposed = false;
   let generation = 0;
   let desiredBytes = 0;
   let pending: { gen: number; byteLength: number } | undefined;
-  let ready: Uint8ClampedArray | undefined;
+  const readyQueue: Uint8ClampedArray[] = [];
   let copiedSource: Uint8ClampedArray | undefined;
   let copiedBytes = 0;
   let writeGuard: ReturnType<typeof watchPixelWrites> | undefined;
@@ -83,7 +86,7 @@ export function createScratchPrimer({
   function dispose(): void {
     disposed = true;
     pending = undefined;
-    ready = undefined;
+    readyQueue.length = 0;
     invalidateCopy();
     worker?.terminate();
     worker = undefined;
@@ -101,12 +104,13 @@ export function createScratchPrimer({
       dispose();
       return;
     }
-    ready = new Uint8ClampedArray(data.buffer);
+    readyQueue.push(new Uint8ClampedArray(data.buffer));
     onReady?.();
+    if (readyQueue.length < maxPool) request();
   }
 
   function request(): void {
-    if (disposed || !desiredBytes || pending || ready) return;
+    if (disposed || !desiredBytes || pending || readyQueue.length >= maxPool) return;
     try {
       if (!worker) {
         worker = workerFactory();
@@ -124,7 +128,7 @@ export function createScratchPrimer({
   function invalidate(): void {
     generation++;
     desiredBytes = 0;
-    ready = undefined;
+    readyQueue.length = 0;
     invalidateCopy();
     // Keep the request until its reply arrives, even when its result is obsolete.
   }
@@ -149,6 +153,7 @@ export function createScratchPrimer({
     // Returns whether there is more work for another idle slice.
     precopy(source: Uint8ClampedArray): boolean {
       if (source !== copiedSource) invalidateCopy();
+      const ready = readyQueue[0];
       if (!ready || !usesNativeSlice(source) || ready.length !== byteLengthOf.call(source)
         || isResizable?.call(bufferOf.call(source))) {
         invalidateCopy();
@@ -167,16 +172,17 @@ export function createScratchPrimer({
       return end < ready.length;
     },
     takeIfReady(source: Uint8ClampedArray): Uint8ClampedArray | undefined {
-      if (source !== copiedSource || !writeGuard?.intact()) invalidateCopy();
-      if (!ready || !usesNativeSlice(source) || ready.length !== byteLengthOf.call(source)) {
+      const head = readyQueue[0];
+      if (!head || !usesNativeSlice(source) || head.length !== byteLengthOf.call(source)) {
         invalidateCopy();
         return undefined;
       }
-      const pixels = ready;
+      if (source !== copiedSource || !writeGuard?.intact()) invalidateCopy();
+      const pixels = readyQueue.shift()!;
       if (!copiedBytes) nativeSet.call(pixels, source);
       else if (copiedBytes < pixels.length) copyRange(pixels, source, copiedBytes, pixels.length);
-      ready = undefined;
       invalidateCopy();
+      request();
       return pixels;
     },
     invalidateCopy,
@@ -200,6 +206,7 @@ export function connectStrokeDestination(
   const primer = createScratchPrimer({
     workerFactory: () => new Worker(new URL('./stroke-destination-worker.ts', import.meta.url), { type: 'module' }),
     minBytes: 16 * 1024 * 1024,
+    poolSize: 2,
     onReady: schedulePrime,
   });
   let preparedDoc: PaintDocument | undefined;

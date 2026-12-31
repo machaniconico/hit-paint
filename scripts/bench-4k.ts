@@ -1,8 +1,11 @@
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { activeLayer } from '../src/core/document';
+import { createScratchPrimer } from '../src/platform/browser/stroke-destination';
 import { createZeroReadbackPresenter } from '../src/platform/browser/viewport-presenter';
 import { getDirtyRectHint } from '../src/state/dirty-rect-hint';
+import { registerStrokeDestination } from '../src/state/snapshot-timer';
 import { useStore } from '../src/state/store';
 import type { PointerSample } from '../src/types';
 
@@ -59,6 +62,7 @@ export interface Bench4kReport {
   warmup: number;
   samplesPerStroke: number;
   sparse: SparseWorkload;
+  prewarmedSparse: { endStroke: TimingStats; undo: TimingStats; redo: TimingStats };
   dense: DenseWorkload;
   presenter: PresenterMetrics;
   memoryMiB: MemoryMetrics;
@@ -408,6 +412,57 @@ export function runBench4k(options: Partial<Bench4kOptions> = {}): Bench4kReport
   const usage = process.memoryUsage();
   const toMiB = (bytes: number) => bytes / (1024 * 1024);
 
+  const prewarmedTimings: StrokeRecord[] = [];
+  const maxBytes = 128 * 1024 * 1024;
+  const poolSize = 2;
+  const buffers: ArrayBuffer[] = [];
+  const primer = createScratchPrimer({
+    minBytes: 1,
+    maxBytes,
+    poolSize,
+    workerFactory: () => ({
+      onmessage: null,
+      onerror: null,
+      onmessageerror: null,
+      postMessage(this: Worker, { gen, byteLength }: { gen: number; byteLength: number }) {
+        const buffer = buffers.shift();
+        if (buffer?.byteLength !== byteLength) throw new Error('Missing page-touched scratch buffer');
+        this.onmessage?.(new MessageEvent('message', { data: { gen, buffer } }));
+      },
+      terminate() {},
+    }),
+  });
+  try {
+    registerStrokeDestination(primer.takeIfReady, primer.invalidateCopy);
+    for (let i = 0; i < warmup + iterations; i += 1) {
+      const source = activeLayer(useStore.getState().doc)!.pixels!;
+      const byteLength = source.byteLength;
+      if (byteLength <= maxBytes) {
+        // Stage the initial pool and one refill per operation outside the timed calls.
+        const allocations = (i === 0 ? poolSize : 0) + 3;
+        for (let slot = 0; slot < allocations; slot += 1) {
+          const buffer = new ArrayBuffer(byteLength);
+          const bytes = new Uint8Array(buffer);
+          for (let offset = 0; offset < byteLength; offset += 4096) bytes[offset] = 1;
+          buffers.push(buffer);
+        }
+        primer.prime(byteLength);
+        while (primer.precopy(source)) { /* Complete the idle copy before timing. */ }
+      }
+      const record = runSparse();
+      if (buffers.length) throw new Error('Prewarmed sparse workload did not consume all expected destinations');
+      if (i >= warmup) prewarmedTimings.push(record);
+    }
+  } finally {
+    registerStrokeDestination(undefined, undefined);
+    primer.dispose();
+  }
+  const prewarmedSparse: Bench4kReport['prewarmedSparse'] = {
+    endStroke: stats(prewarmedTimings.map((entry) => entry.end)),
+    undo: stats(prewarmedTimings.map((entry) => entry.undo ?? 0)),
+    redo: stats(prewarmedTimings.map((entry) => entry.redo ?? 0)),
+  };
+
   return {
     width,
     height,
@@ -416,6 +471,7 @@ export function runBench4k(options: Partial<Bench4kOptions> = {}): Bench4kReport
     warmup,
     samplesPerStroke,
     sparse,
+    prewarmedSparse,
     dense,
     presenter: presenterMetrics,
     memoryMiB: {
@@ -442,6 +498,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       console.log(`sparse beginStroke p50/p95/max: ${report.sparse.beginStroke.p50.toFixed(3)} / ${report.sparse.beginStroke.p95.toFixed(3)} / ${report.sparse.beginStroke.max.toFixed(3)} ms`);
       console.log(`sparse extendStrokePerSample p50/p95/max: ${report.sparse.extendStrokePerSample.p50.toFixed(3)} / ${report.sparse.extendStrokePerSample.p95.toFixed(3)} / ${report.sparse.extendStrokePerSample.max.toFixed(3)} ms`);
       console.log(`sparse endStroke p50/p95/max: ${report.sparse.endStroke.p50.toFixed(3)} / ${report.sparse.endStroke.p95.toFixed(3)} / ${report.sparse.endStroke.max.toFixed(3)} ms`);
+      for (const [operation, timing] of Object.entries(report.prewarmedSparse)) {
+        console.log(`prewarmed sparse ${operation} p50/p95/max: ${timing.p50.toFixed(3)} / ${timing.p95.toFixed(3)} / ${timing.max.toFixed(3)} ms`);
+      }
       console.log(`presenter: initialTexImage2D=${report.presenter.initialTexImage2D}, commitTexImage2D=${report.presenter.commitTexImage2D}, commitTexSubImage2D=${report.presenter.commitTexSubImage2D}, readPixelsCalls=${report.presenter.readPixelsCalls}, commitSetDocumentMs=${report.presenter.commitSetDocumentMs.toFixed(3)}`);
       console.log(`memory MiB: rss=${report.memoryMiB.rss.toFixed(1)}, heapUsed=${report.memoryMiB.heapUsed.toFixed(1)}, arrayBuffers=${report.memoryMiB.arrayBuffers.toFixed(1)}`);
     }

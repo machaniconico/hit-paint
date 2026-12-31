@@ -58,7 +58,13 @@ function makeWorkerFactory() {
   return { factory, workers };
 }
 
-function createScratchPrimer(opts: { workerFactory: () => FakeWorker; minBytes?: number; maxBytes?: number }): ScratchPrimer {
+function createScratchPrimer(opts: {
+  workerFactory: () => FakeWorker;
+  minBytes?: number;
+  maxBytes?: number;
+  poolSize?: number;
+  onReady?: () => void;
+}): ScratchPrimer {
   const create = candidateModule && Reflect.get(candidateModule, 'createScratchPrimer');
   if (typeof create !== 'function') {
     throw new Error('src/platform/browser/stroke-destination.ts: createScratchPrimer is not implemented yet');
@@ -162,6 +168,77 @@ describe('createScratchPrimer (forthcoming src/platform/browser/stroke-destinati
     }
   });
 
+  it('fills and replenishes a two-slot FIFO, with idle precopy only for its head', () => {
+    const { factory, workers } = makeWorkerFactory();
+    const onReady = vi.fn();
+    const primer = createScratchPrimer({ workerFactory: factory, poolSize: 2, onReady });
+    const source = new Uint8ClampedArray([1, 2, 3, 4]);
+    const next = new Uint8ClampedArray([5, 6, 7, 8]);
+    const copy = spyOnNativeCopy();
+    try {
+      primer.prime(source.length);
+      const { sent, worker } = workers[0];
+      const slots = [new ArrayBuffer(4), new ArrayBuffer(4)];
+      expect(sent).toHaveLength(1);
+      worker.onmessage?.({ data: { gen: sent[0].gen, buffer: slots[0] } });
+      expect(onReady).toHaveBeenCalledTimes(1);
+      expect(sent).toHaveLength(2);
+      worker.onmessage?.({ data: { gen: sent[1].gen, buffer: slots[1] } });
+      primer.prime(source.length);
+      expect(sent).toHaveLength(2);
+      expect(onReady).toHaveBeenCalledTimes(2);
+
+      expect(primer.precopy(source)).toBe(false);
+      copy.mockClear();
+      const first = primer.takeIfReady(source)!;
+      expect(first.buffer).toBe(slots[0]);
+      expect(first).toEqual(source);
+      expect(copy).not.toHaveBeenCalled();
+      expect(sent).toHaveLength(3);
+
+      const second = primer.takeIfReady(next)!;
+      expect(second.buffer).toBe(slots[1]);
+      expect(second).toEqual(next);
+      expect(copy).toHaveBeenCalledOnce();
+      expect(copy).toHaveBeenCalledWith(second, next);
+      expect(primer.takeIfReady(source)).toBeUndefined();
+      expect(sent).toHaveLength(3);
+
+      reply(workers[0], sent[2].gen, source.length);
+      expect(sent).toHaveLength(4);
+      reply(workers[0], sent[3].gen, source.length);
+      expect(sent).toHaveLength(4);
+      expect(onReady).toHaveBeenCalledTimes(4);
+    } finally {
+      copy.mockRestore();
+      primer.dispose();
+    }
+  });
+
+  it.each(['invalidate', 'dispose'] as const)('%s drops both ready slots and the precopy guard', (clear) => {
+    const { factory, workers } = makeWorkerFactory();
+    const primer = createScratchPrimer({ workerFactory: factory, poolSize: 2 });
+    const source = new Uint8ClampedArray([1, 2, 3, 4]);
+    try {
+      primer.prime(source.length);
+      const record = workers[0];
+      reply(record, record.sent[0].gen, source.length);
+      reply(record, record.sent[1].gen, source.length);
+      primer.precopy(source);
+      expect(Object.getOwnPropertyDescriptor(source, 'fill')).toBeDefined();
+
+      primer[clear]();
+      expect(Object.getOwnPropertyDescriptor(source, 'fill')).toBeUndefined();
+      primer.prime(source.length);
+      expect(primer.takeIfReady(source)).toBeUndefined();
+      expect(record.sent).toHaveLength(clear === 'invalidate' ? 3 : 2);
+      expect(record.terminated).toBe(clear === 'dispose');
+      expect(workers).toHaveLength(1);
+    } finally {
+      if (!workers[0]?.terminated) primer.dispose();
+    }
+  });
+
   it('reuses the ready allocation but discards prepared bytes for a different source or explicit invalidation', () => {
     const { factory, workers } = makeWorkerFactory();
     const primer = createScratchPrimer({ workerFactory: factory });
@@ -174,6 +251,7 @@ describe('createScratchPrimer (forthcoming src/platform/browser/stroke-destinati
 
     primer.prime(source.length);
     const requests = workers[0].sent;
+    expect(requests).toHaveLength(2);
     const request = requests[requests.length - 1];
     const buffer = new ArrayBuffer(source.length);
     workers[0].worker.onmessage?.({ data: { gen: request.gen, buffer } });
@@ -183,7 +261,7 @@ describe('createScratchPrimer (forthcoming src/platform/browser/stroke-destinati
     const pixels = primer.takeIfReady(source)!;
     expect(pixels.buffer).toBe(buffer);
     expect(pixels).toEqual(source);
-    expect(workers[0].sent).toHaveLength(2);
+    expect(workers[0].sent).toHaveLength(3);
   });
 
   it('size mismatch: a ready buffer whose length disagrees with the live source falls back without throwing or consuming it', () => {
@@ -606,6 +684,60 @@ describe('registerStrokeDestination headless port on endStroke publication', () 
 
     st().undo();
     expect(st().doc.layers.find((l) => l.id === layerId)!.pixels).toEqual(before);
+  });
+
+  it('publishes independent pooled pixels through endStroke, undo and redo', () => {
+    const st = useStore.getState;
+    st().newDocument(8, 8, 'prewarm-replay');
+    st().setTool('brush');
+    st().setBrush({ size: 2, tip: undefined, pressureSize: false, pressureOpacity: false });
+    st().setPrimary({ r: 255, g: 0, b: 0, a: 255 });
+    const pixels = () => activeLayer(st().doc)!.pixels!;
+    const original = pixels();
+    original.set([11, 22, 33, 255], original.length - 4);
+    const before = original.slice();
+    const { factory, workers } = makeWorkerFactory();
+    const primer = createScratchPrimer({ workerFactory: factory, poolSize: 2 });
+    const copy = vi.fn(primer.takeIfReady);
+
+    try {
+      registerStrokeDestination(copy, primer.invalidateCopy);
+      primer.prime(original.length);
+      const { sent, worker } = workers[0];
+      const slots = Array.from({ length: 3 }, () => new ArrayBuffer(original.length));
+      const ready = (index: number) => worker.onmessage?.({ data: { gen: sent[index].gen, buffer: slots[index] } });
+      ready(0);
+      ready(1);
+      expect(primer.precopy(original)).toBe(false);
+
+      st().beginStroke({ x: 2, y: 2, pressure: 1, t: 0 });
+      st().endStroke();
+      const committed = pixels();
+      expect(committed.buffer).toBe(slots[0]);
+      expect(committed).not.toEqual(before);
+      expect(committed.slice(-4)).toEqual(before.slice(-4));
+      const painted = committed.slice();
+
+      st().undo();
+      const undone = pixels();
+      expect(undone.buffer).toBe(slots[1]);
+      expect(undone).toEqual(before);
+
+      ready(2);
+      st().redo();
+      expect(pixels().buffer).toBe(slots[2]);
+      expect(pixels()).toEqual(painted);
+      expect(copy).toHaveBeenCalledTimes(3);
+      expect(copy.mock.calls[0][0]).toBe(original);
+      expect(copy.mock.calls[1][0]).toBe(committed);
+      expect(copy.mock.calls[2][0]).toBe(undone);
+      expect(original).toEqual(before);
+      expect(committed).toEqual(painted);
+      expect(undone).toEqual(before);
+    } finally {
+      registerStrokeDestination(undefined, undefined);
+      primer.dispose();
+    }
   });
 
   it('a raw pixel write outside the brush stroke lifecycle never invokes the registered stroke-destination copy', () => {
