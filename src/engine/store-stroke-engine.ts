@@ -1,3 +1,4 @@
+import { isValidStrokeCoord } from '../domain/stroke-coord';
 import type {
   BrushSettings, ColorDynamicsConfig, DualBlendMode, PointerSample, RGBA, TipAlpha,
 } from '../types';
@@ -143,6 +144,7 @@ interface TaperDab {
   pressure: number;
   distance: number;
   direction: number | null;
+  twist: number;
   /** Live stamp support (clipped inclusive). Null when the live dab had no scan. */
   bounds: TaperBounds | null;
   wetColors?: DepositColor[];
@@ -471,7 +473,7 @@ export class StoreStrokeEngine {
     return curve ? samplePressureCurve(curve, pressure) : pressure;
   }
 
-  private stamp(x: number, y: number, rawPressure: number, taperFactor = 1): void {
+  private stamp(x: number, y: number, rawPressure: number, taperFactor = 1, twist = 0): void {
     const pressure = this.mapPressure(rawPressure);
     const pressureScale = Math.max(0.05, pressure);
     const sizePressure = this.brush.pressureSize ? pressureScale : 1;
@@ -514,7 +516,7 @@ export class StoreStrokeEngine {
       const tipFlow = flow * flowScale;
       // 回転 = 方向追従(lastDirAngle) + 基準角 + 角度ジッタ(US-3904 ライブ配線)。
       // 新フィールド未設定なら tipStampAngle は 0 を返し、従来(rotation:0)と同一。
-      const rotation = tipStampAngle({
+      let rotation = tipStampAngle({
         segmentAngle: this.lastDirAngle ?? undefined,
         followStroke: this.brush.tipFollowStroke,
         baseAngle: this.brush.tipAngle,
@@ -522,6 +524,7 @@ export class StoreStrokeEngine {
         seed: 1,
         step: this.dabStep,
       });
+      if (twist !== 0 && Number.isFinite(twist)) rotation += (twist * Math.PI) / 180;
       const rawScatter = this.brush.tipScatter;
       const scatter = typeof rawScatter === 'number' && Number.isFinite(rawScatter)
         ? Math.max(0, rawScatter)
@@ -615,16 +618,17 @@ export class StoreStrokeEngine {
     pressure: number,
     distance: number,
     direction: number | null,
+    twist: number,
   ): void {
     let dab: TaperDab | null = null;
     if (this.taperActive) {
-      dab = { x, y, pressure, distance, direction, bounds: null };
+      dab = { x, y, pressure, distance, direction, twist, bounds: null };
       (this.taperDabs ??= []).push(dab);
     }
     if (this.taperIn > 0) {
       const factor = this.taperFactorAt(distance, this.strokeDistance, false);
       if (this.liveInTaper) {
-        this.stampLive(dab, () => this.stamp(x, y, pressure, factor));
+        this.stampLive(dab, () => this.stamp(x, y, pressure, factor, twist));
         return;
       }
       if (factor > 0) {
@@ -635,14 +639,14 @@ export class StoreStrokeEngine {
         const savedStep = this.dabStep;
         try {
           this.buf = pending;
-          this.stamp(x, y, pressure, factor);
+          this.stamp(x, y, pressure, factor, twist);
         } finally {
           this.buf = savedBuf;
           this.dabStep = savedStep;
         }
       }
     }
-    this.stampLive(dab, () => this.stamp(x, y, pressure));
+    this.stampLive(dab, () => this.stamp(x, y, pressure, 1, twist));
   }
 
   private createTaperCandidate(): TaperCoverageBuffer {
@@ -654,6 +658,7 @@ export class StoreStrokeEngine {
   }
 
   addSample(s: PointerSample): void {
+    if (!isValidStrokeCoord(s.x, s.y) || !Number.isFinite(s.pressure)) return;
     if (this.stabilizer) {
       this.stabilizer.addSample(s);
       return;
@@ -720,13 +725,18 @@ export class StoreStrokeEngine {
     return replay;
   }
 
-  private addRawSample(s: PointerSample): void {
+  private recordPostSample(s: PointerSample): void {
     if (this.postSamples) {
       if (this.postSamples.length >= MAX_POST_CORRECTION_SAMPLES) this.postSamples = undefined;
       else this.postSamples.push({ ...s });
     }
+  }
+
+  private addRawSample(s: PointerSample): void {
+    if (!isValidStrokeCoord(s.x, s.y) || !Number.isFinite(s.pressure)) return;
     if (!this.last) {
-      this.emitDab(s.x, s.y, s.pressure, 0, this.lastDirAngle);
+      this.recordPostSample(s);
+      this.emitDab(s.x, s.y, s.pressure, 0, this.lastDirAngle, s.twist ?? 0);
       this.last = s;
       return;
     }
@@ -734,7 +744,10 @@ export class StoreStrokeEngine {
     const prev = this.last;
     const dx = s.x - prev.x;
     const dy = s.y - prev.y;
-    const dist = Math.sqrt(dx * dx + dy * dy);
+    // 通常の打点位置は従来の丸めを保ち、二乗がオーバーフローした場合のみ hypot を使う。
+    const squared = dx * dx + dy * dy;
+    const dist = Number.isFinite(squared) ? Math.sqrt(squared) : Math.hypot(dx, dy);
+    if (!Number.isFinite(dist) || !Number.isFinite(this.strokeDistance + dist)) return;
     const avgPressure = this.mapPressure((prev.pressure + s.pressure) / 2);
     const size = (this.brush.pressureSize ? Math.max(0.05, avgPressure) : 1) * this.brush.size;
     // tip + 筆圧サイズカーブがある場合のみ、stampStroke と同様に step へ筆圧倍率を
@@ -742,22 +755,31 @@ export class StoreStrokeEngine {
     const sizeCurve = this.brush.tip ? this.brush.pressureSizeCurve : undefined;
     const stepSize = sizeCurve ? size * samplePressureCurve(sizeCurve, avgPressure) : size;
     const step = Math.max(0.5, this.brush.spacing * stepSize);
+    if (!Number.isFinite(step) || dist / step > 1e6) return;
+    this.recordPostSample(s);
     // セグメントの進行方向を更新(方向追従回転に使う。dist=0 なら向き不定で据え置き)。
     if (dist > 0) {
       this.lastDirAngle = Math.atan2(dy, dx);
+      const segmentStartDistance = this.strokeDistance;
+      const fromTwist = prev.twist && Number.isFinite(prev.twist) ? ((prev.twist % 360) + 360) % 360 : 0;
+      const toTwist = s.twist && Number.isFinite(s.twist) ? ((s.twist % 360) + 360) % 360 : 0;
+      // Use the signed shortest arc across the wrap at 360°.
+      const twistDelta = fromTwist === toTwist ? 0 : ((toTwist - fromTwist + 540) % 360) - 180;
+      let traveled = -Math.min(this.residual, step);
+      while (traveled + step <= dist) {
+        traveled += step;
+        const t = clamp01(traveled / dist);
+        const px = prev.x + dx * t;
+        const py = prev.y + dy * t;
+        const pr = prev.pressure + (s.pressure - prev.pressure) * t;
+        let twist = fromTwist + twistDelta * t;
+        if (twist < 0) twist += 360;
+        else if (twist >= 360) twist -= 360;
+        this.emitDab(px, py, pr, segmentStartDistance + traveled, this.lastDirAngle, twist);
+      }
+      this.strokeDistance = segmentStartDistance + dist;
+      this.residual = dist - traveled;
     }
-    const segmentStartDistance = this.strokeDistance;
-    let traveled = -this.residual;
-    while (traveled + step <= dist) {
-      traveled += step;
-      const t = traveled / dist;
-      const px = prev.x + dx * t;
-      const py = prev.y + dy * t;
-      const pr = prev.pressure + (s.pressure - prev.pressure) * t;
-      this.emitDab(px, py, pr, segmentStartDistance + traveled, this.lastDirAngle);
-    }
-    this.strokeDistance = segmentStartDistance + dist;
-    this.residual = dist - traveled;
     this.last = s;
 
     if (this.pendingInTaper?.hasInk) {
@@ -798,7 +820,7 @@ export class StoreStrokeEngine {
         const factor = includeOut || this.liveInTaper
           ? this.taperFactorAt(dab.distance, this.strokeDistance, includeOut)
           : 1;
-        this.stamp(dab.x, dab.y, dab.pressure, factor);
+        this.stamp(dab.x, dab.y, dab.pressure, factor, dab.twist);
       }
     } finally {
       this.buf = savedBuf;

@@ -44,7 +44,7 @@ export interface AppState extends ToolSlice, SelectionSlice, ClipboardSlice, Ani
 
   // painting
   beginStroke: (s: PointerSample) => void;
-  extendStroke: (s: PointerSample) => void | 'ignored:staleGesture';
+  extendStroke: (s: PointerSample | readonly PointerSample[]) => void | 'ignored:staleGesture';
   endStroke: () => void | 'ignored:staleGesture';
   paintActiveLayerMaskDab: (x: number, y: number) => void;
   liquifyDab: (x: number, y: number, dx?: number, dy?: number) => void;

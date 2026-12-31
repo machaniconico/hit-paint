@@ -544,7 +544,7 @@ export interface PointerSample {
   y: number;
   /** 0..1 */
   pressure: number;
-  /** radians, optional pen tilt */
+  /** degrees, optional pen tilt */
   tiltX?: number;
   tiltY?: number;
   /** radians, pen altitude angle (0 = horizontal, PI/2 = perpendicular) */

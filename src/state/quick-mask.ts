@@ -1,3 +1,4 @@
+import { isValidStrokeCoord } from '../domain/stroke-coord';
 import type { AppState } from './app-state';
 import type { SetAppState } from './state-publication';
 import { pixelsEqual } from './layer-snapshots';
@@ -68,28 +69,48 @@ export function combine(state: AppState, set: SetAppState, selection: Selection 
   set({ quickMaskBuffer: next });
 }
 
-let previous: PointerSample;
+let previous: PointerSample | undefined;
 export function paint(state: AppState, set: SetAppState, point: PointerSample, begin = false) {
-  const { doc, brush, tool, primary, quickMaskBuffer, previewRev } = state;
-  if (begin) strokeBefore = quickMaskBuffer!.slice();
+  if (begin) {
+    previous = undefined;
+    strokeBefore = state.quickMaskBuffer!.slice();
+  }
+  paintPoints(state, [point]);
+  set({ isStroking: true, previewRev: state.previewRev + 1 });
+}
+
+export function paintBatch(state: AppState, set: SetAppState, points: readonly PointerSample[]) {
+  paintPoints(state, points);
+  set({ previewRev: state.previewRev + 1 });
+}
+
+function paintPoints(state: AppState, points: readonly PointerSample[]) {
+  const { doc, brush, tool, primary, quickMaskBuffer } = state;
   const dab = {
     radius: Math.max(.5, brush.size / 2), hardness: brush.hardness,
     flow: brush.flow * brush.opacity, value: tool === 'eraser' ? 0 : luminance(primary),
   };
+  const spacing = Math.max(1, dab.radius / 4);
   // Start after the last emitted dab so a move never re-applies its opacity.
-  const start = begin ? point : previous;
-  const dx = point.x - start.x, dy = point.y - start.y;
-  const steps = begin ? 1 : Math.ceil(Math.hypot(dx, dy) / Math.max(1, dab.radius / 4));
-  for (let i = 1; i <= steps; i++) {
-    paintMaskDab(quickMaskBuffer!, doc.width, doc.height, {
-      ...dab, x: start.x + dx * i / steps, y: start.y + dy * i / steps,
-    });
+  for (const point of points) {
+    if (!isValidStrokeCoord(point.x, point.y)) continue;
+    const isFirst = !previous;
+    const start = isFirst ? point : previous!;
+    const dx = point.x - start.x, dy = point.y - start.y;
+    const dist = Math.hypot(dx, dy);
+    const steps = isFirst ? 1 : Math.ceil(dist / spacing);
+    if (!Number.isFinite(dist) || !Number.isFinite(steps) || steps > 1e6) continue;
+    for (let i = 1; i <= steps; i++) {
+      paintMaskDab(quickMaskBuffer!, doc.width, doc.height, {
+        ...dab, x: start.x + dx * i / steps, y: start.y + dy * i / steps,
+      });
+    }
+    previous = point;
   }
-  previous = point;
-  set({ isStroking: true, previewRev: previewRev + 1 });
 }
 
 export function finish(state: AppState, set: SetAppState) {
+  previous = undefined;
   if (strokeBefore) record(strokeBefore, state.quickMaskBuffer!);
   strokeBefore = undefined;
   set({ isStroking: false });
