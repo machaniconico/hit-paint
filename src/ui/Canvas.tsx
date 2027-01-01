@@ -10,7 +10,9 @@ import { createCanvasImageData } from '../platform/browser/image-data';
 import { featherSelection, lassoSelection, translateSelection, type SelectionCombineMode } from '../tools/selection-core';
 import { polygonMask } from '../tools/marquee';
 import { gestureMode, marqueeDrag, movesBoundary, useDragSpace } from './selection-gesture-helpers';
-import type { PointerSample, RGBA } from '../types';
+import { isValidStrokeCoord } from '../domain/stroke-coord';
+import type { RulerPoint } from '../domain/rulers/special-rulers';
+import type { PointerSample, RGBA, ToolId } from '../types';
 import { extractCoalescedEvents, extractPointerSample, extractPredictedPoints } from './pointer-sample';
 import { screenToDoc } from './screen-to-doc';
 import { MAX_ZOOM, MIN_ZOOM } from './viewport-zoom';
@@ -21,12 +23,22 @@ type Gesture =
   | { type: 'shape'; startX: number; startY: number; lastX: number; lastY: number }
   | { type: 'lasso'; points: { x: number; y: number }[]; mode: SelectionCombineMode };
 
+type Project = (point: RulerPoint) => RulerPoint | null;
+export interface CanvasRulerStroke {
+  start: RulerPoint;
+  snap: Project;
+  forkPreview(): Project;
+  drawGuide?(ctx: CanvasRenderingContext2D, docWidth: number, docHeight: number, zoom: number): void;
+}
+
 export interface CanvasRulerBridge {
+  // null means unsnapped. An active ruler returns undefined to reject the down.
+  beginStroke?(rawStart: RulerPoint, tool: ToolId): CanvasRulerStroke | null | undefined;
   snapPoint?(anchor: { x: number; y: number } | null, pt: { x: number; y: number }): { x: number; y: number };
   drawOverlay?(ctx: CanvasRenderingContext2D, docWidth: number, docHeight: number, zoom: number): void;
   onFillAt?(x: number, y: number): boolean;
   onVectorEraser?(x: number, y: number): boolean;
-  onHandle?(phase: 'down' | 'move' | 'up', x: number, y: number): boolean;
+  onHandle?(phase: 'down' | 'move' | 'up' | 'cancel', x: number, y: number): boolean;
   hoverHandle?(point: { x: number; y: number } | null): boolean;
 }
 
@@ -103,8 +115,11 @@ export function Canvas() {
   const setViewport = useStore((s) => s.setViewport);
   const addShapeLayer = useStore((s) => s.addShapeLayer);
 
-  const panState = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
-  const strokeAnchor = useRef<{ x: number; y: number } | null>(null);
+  const panState = useRef<{ id: number; x: number; y: number; panX: number; panY: number } | null>(null);
+  const owner = useRef<{
+    id: number; canvas: HTMLCanvasElement; handle?: CanvasRulerBridge;
+    stroke?: CanvasRulerStroke | null;
+  } | null>(null);
   const predictedPointsRef = useRef<Array<{ x: number; y: number }>>([]);
   const lastCommittedPtRef = useRef<{ x: number; y: number } | null>(null);
   const gesture = useRef<Gesture | null>(null);
@@ -116,7 +131,20 @@ export function Canvas() {
   const quickMask = useStore(s => s.quickMaskBuffer);
   const selectionTool = tool.startsWith('select-') || tool === 'magic-wand' || tool === 'quick-select';
 
+  const releaseOwner = () => {
+    const active = owner.current;
+    owner.current = null;
+    predictedPointsRef.current = [];
+    lastCommittedPtRef.current = null;
+    if (!active) return;
+    try { active.canvas.releasePointerCapture(active.id); } catch { /* already lost */ }
+  };
+
   useEffect(() => {
+    const invalidate = () => {
+      owner.current?.handle?.onHandle?.('cancel', 0, 0);
+      releaseOwner();
+    };
     const releaseStrokeOverlay = () => {
       const scratch = strokeOverlayRef.current;
       if (!scratch) return;
@@ -125,15 +153,20 @@ export function Canvas() {
     };
     // Observe the store transition even when React batches the next stroke into the same render.
     const unsubscribe = useStore.subscribe((state, previous) => {
+      if (state.specialRuler !== previous.specialRuler || state.perspSnapOn !== previous.perspSnapOn) forceDraw();
+      if (state.pageSession !== previous.pageSession ||
+          state.timeline.frames[state.timeline.currentIndex]?.id !== previous.timeline.frames[previous.timeline.currentIndex]?.id) invalidate();
       if (state.isStroking || !previous.isStroking) return;
-      predictedPointsRef.current = [];
-      lastCommittedPtRef.current = null;
+      if (!owner.current?.handle) releaseOwner();
       const image = strokeOverlayRef.current?.image;
       if (image && image.width * image.height > 256 * 256) releaseStrokeOverlay();
     });
     return () => {
       unsubscribe();
+      invalidate();
       releaseStrokeOverlay();
+      const state = useStore.getState();
+      if (state.isStroking) state.endStroke();
     };
   }, []);
 
@@ -349,6 +382,7 @@ export function Canvas() {
       ctx.setLineDash([]);
     }
     activeRulerBridge?.drawOverlay?.(ctx, doc.width, doc.height, viewport.zoom);
+    owner.current?.stroke?.drawGuide?.(ctx, doc.width, doc.height, viewport.zoom);
 
     if (hoverPtRef.current && mod) {
       const b = useStore.getState().brush;
@@ -392,31 +426,35 @@ export function Canvas() {
     return screenToDoc(e.clientX - rect.left, e.clientY - rect.top, viewport);
   };
 
-  const sampleFrom = (e: React.PointerEvent, isStart = false): PointerSample => {
-    let pt = docPoint(e);
-    if (isStart) {
-      strokeAnchor.current = pt;
-    } else if (activeRulerBridge?.snapPoint) {
-      pt = activeRulerBridge.snapPoint(strokeAnchor.current, pt);
-    }
-    return extractPointerSample(e.nativeEvent, pt);
-  };
-
   const onPointerDown = (e: React.PointerEvent) => {
     const hadPrediction = predictedPointsRef.current.length > 0;
     predictedPointsRef.current = [];
     lastCommittedPtRef.current = null;
+    if (owner.current || panState.current) {
+      if (hadPrediction) forceDraw();
+      return;
+    }
     try { canvasRef.current!.setPointerCapture(e.pointerId); } catch { /* NotFoundError: 描画は継続 */ }
     const middle = e.button === 1;
 
     if (tool === 'pan' || middle || (e.shiftKey && !selectionTool)) {
-      panState.current = { x: e.clientX, y: e.clientY, panX: viewport.panX, panY: viewport.panY };
+      panState.current = { id: e.pointerId, x: e.clientX, y: e.clientY, panX: viewport.panX, panY: viewport.panY };
       if (hadPrediction) forceDraw();
       return;
     }
-    const s = sampleFrom(e, true);
-    lastCommittedPtRef.current = { x: s.x, y: s.y };
-    if (activeRulerBridge?.onHandle?.('down', s.x, s.y)) { forceDraw(); return; }
+    const raw = docPoint(e);
+    if (!isValidStrokeCoord(raw.x, raw.y)) {
+      try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* not captured */ }
+      return;
+    }
+    const s = extractPointerSample(e.nativeEvent, raw);
+    const bridge = activeRulerBridge;
+    const pointer = { id: e.pointerId, canvas: e.currentTarget as HTMLCanvasElement };
+    if (bridge?.onHandle?.('down', s.x, s.y)) {
+      owner.current = { ...pointer, handle: bridge };
+      forceDraw();
+      return;
+    }
     if (selectionTool && e.button !== 0) return;
     const options = useStore.getState().selectionOptions;
     const mode = gestureMode(e, options);
@@ -432,9 +470,22 @@ export function Canvas() {
     switch (tool) {
       case 'eyedropper': pickColorAt(s.x, s.y); break;
       case 'fill': if (quickMask || !activeRulerBridge?.onFillAt?.(s.x, s.y)) floodFillAt(s.x, s.y); break;
-      case 'eraser': if (!quickMask && activeRulerBridge?.onVectorEraser?.(s.x, s.y)) break; beginStroke(s); break;
+      case 'eraser':
       case 'brush':
-      case 'liquify': beginStroke(s); break;
+      case 'liquify': {
+        if (tool === 'eraser' && !quickMask && !useStore.getState().maskEditMode && bridge?.onVectorEraser?.(s.x, s.y)) break;
+        const legacy = bridge?.snapPoint;
+        const project = (pt: RulerPoint) => legacy!(raw, pt);
+        const stroke = bridge?.beginStroke ? bridge.beginStroke(raw, tool)
+          : legacy ? { start: raw, snap: project, forkPreview: () => project } : null;
+        owner.current = { ...pointer, stroke };
+        const start = stroke === null ? raw : stroke?.start;
+        if (!start || !isValidStrokeCoord(start.x, start.y)) return releaseOwner();
+        lastCommittedPtRef.current = start;
+        beginStroke({ ...s, x: start.x, y: start.y });
+        if (!useStore.getState().isStroking) releaseOwner();
+        break;
+      }
       case 'move':
       case 'transform': gesture.current = { type: 'move', startX: s.x, startY: s.y, lastX: s.x, lastY: s.y }; break;
       case 'select-rect':
@@ -448,7 +499,14 @@ export function Canvas() {
   };
 
   const onPointerMove = (e: React.PointerEvent) => {
+    const active = owner.current;
+    const pointerId = active?.id ?? panState.current?.id;
+    if (pointerId !== undefined && pointerId !== e.pointerId) return;
     const hoverPt = docPoint(e);
+    if (active?.handle) {
+      if (isValidStrokeCoord(hoverPt.x, hoverPt.y)) active.handle.onHandle?.('move', hoverPt.x, hoverPt.y);
+      return;
+    }
     hoverPtRef.current = hoverPt;
     if (panState.current) {
       const dx = e.clientX - panState.current.x;
@@ -457,13 +515,11 @@ export function Canvas() {
       return;
     }
     if (!isStroking && !gesture.current && activeRulerBridge?.hoverHandle?.(hoverPt)) forceDraw();
-    if (advanced.enabled) {
+    if (!active && advanced.enabled) {
       if (tool !== 'select-row' && tool !== 'select-col') advanced.send(s => s.move(hoverPt, e.pointerId, e.shiftKey));
       return;
     }
-    if (activeRulerBridge?.onHandle) {
-      if (activeRulerBridge.onHandle('move', hoverPt.x, hoverPt.y)) return;
-    }
+
     const g = gesture.current;
     if (g) {
       if (g.type === 'lasso') g.points.push(hoverPt);
@@ -472,30 +528,34 @@ export function Canvas() {
       forceDraw();
       return;
     }
-    if (!isStroking) {
+    if (!active || !useStore.getState().isStroking) {
       if (tool === 'brush' || tool === 'eraser' || tool === 'liquify') forceDraw();
       return;
     }
     const evts = extractCoalescedEvents(e.nativeEvent);
     const rect = canvasRef.current!.getBoundingClientRect();
-    const bridge = activeRulerBridge;
-    const anchor = strokeAnchor.current;
+    const stroke = active.stroke;
     const batch: PointerSample[] = [];
     for (const ne of evts) {
-      let pt = screenToDoc(ne.clientX - rect.left, ne.clientY - rect.top, viewport);
-      if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
-      if (bridge?.snapPoint) {
-        pt = bridge.snapPoint(anchor, pt);
-        if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
-      }
+      const raw = screenToDoc(ne.clientX - rect.left, ne.clientY - rect.top, viewport);
+      if (!isValidStrokeCoord(raw.x, raw.y)) continue;
+      const pt = stroke ? stroke.snap(raw) : raw;
+      if (!pt || !isValidStrokeCoord(pt.x, pt.y)) continue;
       batch.push(extractPointerSample(ne, pt));
     }
-    if (batch.length === 0) return;
+    if (batch.length === 0) {
+      if (predictedPointsRef.current.length) {
+        predictedPointsRef.current = [];
+        forceDraw();
+      }
+      return;
+    }
     if (!quickMask && (tool === 'brush' || tool === 'eraser') && getActiveStrokeForPreview()) {
       const { x, y } = batch[batch.length - 1];
       lastCommittedPtRef.current = { x, y };
+      const preview = stroke?.forkPreview();
       predictedPointsRef.current = extractPredictedPoints(
-        e.nativeEvent, rect, viewport, bridge?.snapPoint?.bind(bridge), anchor,
+        e.nativeEvent, rect, viewport, preview ? (_, pt) => preview(pt) ?? { x: NaN, y: NaN } : undefined, stroke?.start,
       );
     }
     extendStroke(batch);
@@ -540,22 +600,22 @@ export function Canvas() {
     forceDraw();
   };
 
-  const clearPrediction = () => {
-    const hadPrediction = predictedPointsRef.current.length > 0;
-    predictedPointsRef.current = [];
-    lastCommittedPtRef.current = null;
-    if (hadPrediction) forceDraw();
-  };
-
   const onPointerUp = (e: React.PointerEvent) => {
-    clearPrediction();
-    if (activeRulerBridge?.onHandle?.('up', 0, 0)) {
-      activeRulerBridge.hoverHandle?.(docPoint(e));
+    const active = owner.current;
+    const pointerId = active?.id ?? panState.current?.id;
+    if (pointerId !== undefined && pointerId !== e.pointerId) return;
+    releaseOwner();
+    if (active?.handle) {
+      active.handle.onHandle?.('up', 0, 0);
+      active.handle.hoverHandle?.(docPoint(e));
       forceDraw();
       return;
     }
-    if (panState.current) { panState.current = null; return; }
-    if (advanced.enabled) {
+    if (panState.current) {
+      panState.current = null;
+      if (!active) return;
+    }
+    if (!active && advanced.enabled) {
       const point = docPoint(e);
       advanced.send(s => s.up(point, e.pointerId));
       return;
@@ -564,7 +624,7 @@ export function Canvas() {
     if (g?.type === 'rect') Object.assign(g, g.marquee(docPoint(e), e, space.current));
     if (g?.type === 'boundary') { const p = docPoint(e); g.lastX = p.x; g.lastY = p.y; }
     if (g) { finishGesture(); }
-    else if (isStroking) {
+    else if (active && useStore.getState().isStroking) {
       const stroke = getActiveStrokeForPreview();
       // Stabilization and post-correction can change the bounds during finishStroke.
       const capture = () => {
@@ -581,16 +641,18 @@ export function Canvas() {
         throw error;
       }
     }
-    try { canvasRef.current!.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
   };
 
   const onPointerCancel = (e: React.PointerEvent) => {
-    clearPrediction();
+    const active = owner.current;
+    const pointerId = active?.id ?? panState.current?.id;
+    if (pointerId !== undefined && pointerId !== e.pointerId) return;
     hoverPtRef.current = null;
-    const handled = activeRulerBridge?.onHandle?.('up', 0, 0);
-    const hoverChanged = activeRulerBridge?.hoverHandle?.(null);
-    if (handled || hoverChanged) forceDraw();
-    if (handled) return;
+    if (active && !active.handle) return onPointerUp(e);
+    releaseOwner();
+    active?.handle?.onHandle?.('cancel', 0, 0);
+    if (activeRulerBridge?.hoverHandle?.(null) || active) forceDraw();
+    if (active) return;
     if (advanced.enabled) advanced.send(s => s.cancel());
     if (quickMask && isStroking) endStroke();
     if (!panState.current && !gesture.current) return;
@@ -608,7 +670,7 @@ export function Canvas() {
 
   const onPointerLeave = (e: React.PointerEvent) => {
     hoverPtRef.current = null;
-    onPointerUp(e);
+    if (!owner.current || !canvasRef.current?.hasPointerCapture?.(e.pointerId)) onPointerUp(e);
     activeRulerBridge?.hoverHandle?.(null);
     forceDraw();
   };
@@ -626,6 +688,7 @@ export function Canvas() {
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerCancel}
+        onLostPointerCapture={e => { if (owner.current || panState.current) onPointerCancel(e); }}
         onPointerLeave={onPointerLeave}
         onWheel={onWheel}
       />

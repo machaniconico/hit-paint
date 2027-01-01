@@ -8,8 +8,13 @@
  */
 import { adjustSharedGutter, type RectPanel } from './manga/panel-auto-layout';
 import type { BalloonSpec } from './manga/balloon';
+import type { SpecialRulerSpec } from './rulers/special-rulers';
+import { isValidStrokeCoord, MAX_STROKE_COORD } from './stroke-coord';
 
-export type HandleKind = 'panel-gutter' | 'balloon-center' | 'balloon-tail' | 'perspective-vp' | 'mannequin-pin';
+export type HandleKind =
+  | 'special-origin' | 'special-direction' | 'special-center' | 'special-ellipse-major' | 'special-ellipse-minor'
+  | 'special-focus-inner' | 'special-focus-outer' | 'special-curve-point'
+  | 'panel-gutter' | 'balloon-center' | 'balloon-tail' | 'perspective-vp' | 'mannequin-pin';
 
 export interface CanvasHandle {
   readonly id: string;
@@ -144,4 +149,64 @@ export function dragBalloonHandle(
     };
   }
   return spec;
+}
+
+const focusOffset = 16;
+export function extractSpecialRulerHandles(s: SpecialRulerSpec): CanvasHandle[] {
+  const marker = (kind: HandleKind, x: number, y: number, index?: number): CanvasHandle => ({
+    id: 'special:' + kind.slice(8) + (index === undefined ? '' : ':' + index),
+    kind, x, y, meta: { index },
+  });
+  if (s.kind === 'curve') return s.points.map(({ x, y }, i) => marker('special-curve-point', x, y, i));
+  if (s.kind === 'parallel') {
+    const { x, y } = s.origin;
+    return [marker('special-origin', x, y),
+      marker('special-direction', x + 80 * Math.cos(s.angleRad), y + 80 * Math.sin(s.angleRad))];
+  }
+  const { x, y } = s.center;
+  const handles = [marker('special-center', x, y)];
+  if (s.kind === 'focus') {
+    handles.push(marker('special-focus-inner', x + focusOffset + s.innerRadiusPx, y),
+      marker('special-focus-outer', x, y + focusOffset + s.outerRadiusPx));
+  }
+  if (s.kind === 'concentric') {
+    const dx = Math.cos(s.angleRad) * s.guideRadiusPx, dy = Math.sin(s.angleRad) * s.guideRadiusPx;
+    handles.push(marker('special-ellipse-major', x + dx, y + dy),
+      marker('special-ellipse-minor', x - dy * s.aspect, y + dx * s.aspect));
+  }
+  return handles;
+}
+
+export function dragSpecialRulerHandle(s: SpecialRulerSpec, h: CanvasHandle, x: number, y: number): SpecialRulerSpec {
+  if (!isValidStrokeCoord(x, y)) return s;
+  if (s.kind === 'curve') {
+    const i = h.meta?.index;
+    if (h.kind !== 'special-curve-point' || typeof i !== 'number' || !Number.isInteger(i) || i < 0 || i > 3) return s;
+    const points: [...typeof s.points] = [...s.points];
+    points[i] = { x, y };
+    return { ...s, points };
+  }
+  const pivot = s.kind === 'parallel' ? s.origin : s.center;
+  const dx = x - pivot.x, dy = y - pivot.y, d = Math.hypot(dx, dy);
+  const angle = (Math.atan2(dy, dx) + 2 * Math.PI) % (2 * Math.PI);
+  if (s.kind === 'parallel') {
+    if (h.kind === 'special-origin') return { ...s, origin: { x, y } };
+    return h.kind === 'special-direction' && d > .25 ? { ...s, angleRad: angle } : s;
+  }
+  if (h.kind === 'special-center') return { ...s, center: { x, y } };
+  if (s.kind === 'focus') {
+    const r = Math.max(0, d - focusOffset);
+    if (h.kind === 'special-focus-inner') return { ...s, innerRadiusPx: Math.min(r, s.outerRadiusPx) };
+    if (h.kind === 'special-focus-outer') return { ...s, outerRadiusPx: Math.min(MAX_STROKE_COORD, Math.max(r, s.innerRadiusPx)) };
+  }
+  if (s.kind === 'concentric') {
+    if (h.kind === 'special-ellipse-major') return {
+      ...s, angleRad: d <= .25 ? s.angleRad : angle, guideRadiusPx: Math.min(MAX_STROKE_COORD, Math.max(1, d)),
+    };
+    if (h.kind === 'special-ellipse-minor') {
+      const minor = Math.abs(dy * Math.cos(s.angleRad) - dx * Math.sin(s.angleRad));
+      return { ...s, aspect: Math.min(1, Math.max(.1, minor / s.guideRadiusPx)) };
+    }
+  }
+  return s;
 }
