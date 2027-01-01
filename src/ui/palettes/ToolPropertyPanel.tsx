@@ -9,6 +9,7 @@ import {
   filterSubToolsByCategory,
   resolveSubToolBrushSettings,
 } from '../../engine/sub-tools';
+import { normalizeMultiTip, normalizePaperTexture, normalizeRibbon } from '../../engine/normalize-brush-textures';
 import type { BrushSettings, RGBA, ToolId } from '../../types';
 import { normalizeDeg } from '../brush-angle';
 import { DockablePalette } from '../DockablePalette';
@@ -17,6 +18,51 @@ import { BrushPresetList, ColorRow } from '../ColorRow';
 import { LazyPart } from '../LazyPart';
 import { notifyStudio } from '../studio-notify';
 import { useUiState } from '../use-ui-state';
+import type { DetailCategory } from './sub-tool-detail-settings';
+
+const SubToolDetailDialog = lazy(() => import('./SubToolDetailDialog'));
+
+function BrushDetailEntry() {
+  const { brush: b, tool, specialRuler, perspSnapOn, symmetry } = useUiState();
+  const [request, setRequest] = useState<{
+    initialCategory: DetailCategory; opener: HTMLButtonElement; ready: boolean;
+  }>();
+  const enabled = tool === 'brush' || tool === 'eraser';
+  const guides = specialRuler.enabled || perspSnapOn || symmetry.mode !== 'none';
+  const ribbon = !!normalizeRibbon(b.ribbon);
+  const paper = useMemo(() => !!normalizePaperTexture(b.paperTexture), [b.paperTexture]);
+  const multiTip = useMemo(() => !!normalizeMultiTip(b.multiTip), [b.multiTip]);
+  const summary = [
+    ribbon && 'リボン', !ribbon && tool === 'brush' && (b.waterColor || b.watercolorEdge) && '水彩',
+    paper && '紙質', !ribbon && multiTip && '複数先端',
+    (b.taper?.inLength || b.taper?.outLength || b.stabilizer || (tool === 'brush' && b.postCorrection)) && '補正',
+  ].filter(Boolean).join('・');
+  function trigger(initialCategory: DetailCategory, label: string) {
+    return <button type="button" className="mini" aria-haspopup="dialog" disabled={!enabled}
+      aria-disabled={!!request} onClick={e => {
+        if (request) return;
+        e.currentTarget.focus();
+        setRequest({ initialCategory, opener: e.currentTarget, ready: false });
+      }}>{label}</button>;
+  }
+  return <div style={{ display: 'grid', gap: 8, marginTop: 6, fontSize: 13, color: 'var(--studio-text)' }}>
+    <div style={{ display: 'grid', gap: 2 }}>
+      {trigger('watercolor', 'サブツール詳細')}
+      {enabled && summary && <span style={{ color: 'var(--studio-muted)', textAlign: 'center' }}>{summary}</span>}
+    </div>
+    {trigger('guides', guides ? '定規・対称 使用中' : '定規・対称')}
+    {request && <>
+      <LazyPart fallback={<span role="status">サブツール詳細を読み込み中</span>}>
+        <SubToolDetailDialog initialCategory={request.initialCategory} opener={request.opener}
+          onReady={() => setRequest(current => current && { ...current, ready: true })} onClose={() => setRequest(undefined)} />
+      </LazyPart>
+      {!request.ready && <button type="button" className="mini" style={{ color: 'var(--studio-btn-text)' }} onClick={() => {
+        setRequest(undefined);
+        request.opener.focus();
+      }}>閉じる</button>}
+    </>}
+  </div>;
+}
 
 const ActiveLayerInspectors = lazy(() =>
   import('./ActiveLayerInspectors').then((m) => ({ default: m.ActiveLayerInspectors })),
@@ -317,6 +363,7 @@ export default function ToolPropertyPanel({ dock = 'left' }: { dock?: DockSide }
           .sut ブラシ読込
         </label>
         <BrushPresetList />
+        <BrushDetailEntry key={s.tool} />
         <label>サイズ <b>{s.brush.size}px</b>
           <input type="range" min={1} max={300} value={s.brush.size}
             onChange={(e) => s.setBrush({ size: +e.target.value })} />
