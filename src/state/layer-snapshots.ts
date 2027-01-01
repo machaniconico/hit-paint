@@ -1,3 +1,4 @@
+import { copyTextData } from '../domain/manga/japanese-options';
 import type { Layer, LayerId, PaintDocument } from '../types';
 import type { TextLayerData } from '../text/text-layer';
 import type { ShapeData } from '../vector/shape';
@@ -5,7 +6,7 @@ import { createVectorLayerData, type VectorLayerData } from '../vector/vector-la
 
 export function cloneTextLayerData(data: TextLayerData): TextLayerData {
   return {
-    ...data,
+    ...copyTextData(data),
     color: { ...data.color },
     // US-4604: pathPoints は VectorPath か PathPoint[] のいずれか。参照共有を避け deep clone。
     pathPoints: data.pathPoints === undefined ? undefined : clonePathInput(data.pathPoints),

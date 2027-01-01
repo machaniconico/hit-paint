@@ -1,3 +1,4 @@
+import { japaneseEqual } from '../domain/manga/japanese-options';
 import type { AppState, LayerEditDataSnapshot } from './app-state';
 import type { DirtyRect } from './dirty-rect-hint';
 import { createRasterLayer, findLayer, layerIndex } from '../core/document';
@@ -321,6 +322,7 @@ export function createOwnedFrameEdits(
               const undo = direction === 'undo';
               const expected = undo ? change.after : change.before;
               if (direction && (layer.textData?.text !== expected.textData?.text
+                || !japaneseEqual(layer.textData?.japaneseTypeset, expected.textData?.japaneseTypeset)
                 || layer.balloonData?.text !== expected.balloonData?.text
                 || !pixelsEqual(layer.pixels, expected.pixels))) continue;
               if (next === current) next = current.slice();

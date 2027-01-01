@@ -1,3 +1,4 @@
+import { copyTextData } from './japanese-options';
 /**
  * Wave 2: CLIP STUDIO PAINT EX Story Editor (ストーリーエディター).
  * Extracts text and balloon layers across every page of a PaintBook for unified script editing,
@@ -78,11 +79,10 @@ export function applyStoryEdits(
       if (layer.balloonData) {
         updated.balloonData = { ...layer.balloonData, text: patch.text, vertical: patch.vertical ?? layer.balloonData.vertical };
       } else if (layer.textData) {
-        updated.textData = {
-          ...layer.textData,
+        updated.textData = copyTextData(layer.textData, {
           text: patch.text,
           ...(nextVertical !== undefined && { vertical: nextVertical }),
-        };
+        });
       }
       if (rasterize) updated.pixels = rasterize(updated, page.width, page.height);
       return updated;

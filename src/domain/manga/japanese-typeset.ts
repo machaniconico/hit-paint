@@ -1,3 +1,7 @@
+import { ROTATE_90_CHARS, CORNER_PUNCT_CHARS } from './japanese-punctuation';
+export { parseJapaneseText, type JapaneseTextToken } from './japanese-parser';
+export * from './japanese-cells';
+
 /**
  * Gap 2: Professional Japanese Vertical Typesetting Engine (Headless-Pure).
  * Supports:
@@ -46,9 +50,6 @@ const LINE_START_FORBIDDEN = new Set(
   '。、，．」』】）！？ーぁぃぅぇぉっゃゅょァィゥェォッャュョ…‥・:;'.split(''),
 );
 const LINE_END_FORBIDDEN = new Set('「『【（〔〈《'.split(''));
-const ROTATE_90_CHARS = new Set('ー―～…‥「」『』【】（）〔〕〈〉《》()-='.split(''));
-const CORNER_PUNCT_CHARS = new Set('。、，．'.split(''));
-
 const GLYPH_CLUSTER = /[^\n]\p{M}*|\n/uy;
 const KANJI_START = /^[\p{Unified_Ideograph}々]/u;
 

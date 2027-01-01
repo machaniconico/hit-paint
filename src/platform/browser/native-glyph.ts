@@ -54,9 +54,11 @@ function isRenderableCharacter(char: string): boolean {
   if (cp === undefined) return false;
   // ASCII スペースと C0/C1 制御。
   if (cp <= 0x20 || (cp >= 0x7f && cp <= 0x9f)) return false;
-  // ユニコード上も空白/制御/書式/サロゲート/未割当/私用領域は描かない。
-  if (/[\p{C}\p{Z}]/u.test(char)) return false;
-  return true;
+  const first = String.fromCodePoint(cp);
+  if (/[\p{C}\p{Z}]/u.test(first)) return false;
+  // 絵文字の ZWJ とタグ文字は先頭以外でのみ許可する。
+  const rest = char.slice(first.length);
+  return !/(?![\u200D\u{E0020}-\u{E007F}])[\p{C}\p{Z}]/u.test(rest);
 }
 
 /** 再利用可能なスクラッチ 2D コンテキストを取得する。不可なら null。 */

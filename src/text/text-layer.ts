@@ -1,5 +1,7 @@
+import { layoutJapaneseCells } from '../domain/manga/japanese-cells';
+import { copyTextData, readJapanese, validJapanesePatch } from '../domain/manga/japanese-options';
 import type { RGBA, TextLayerData, TextPathInput } from '../types';
-import { drawGlyphCell, measureText, renderText } from './index';
+import { GLYPH_WIDTH, GLYPH_HEIGHT, drawTypesetGlyphBox, drawGlyphCell, measureText, renderText } from './index';
 import { layoutText, type TextAlign } from './text-layout';
 import { layoutVerticalText } from './text-vertical';
 import { layoutTextOnPath } from './text-on-path';
@@ -29,11 +31,15 @@ const DEFAULT_TEXT_LAYER_DATA: TextLayerData = {
 };
 
 export function createTextLayerData(partial: Partial<TextLayerData> = {}): TextLayerData {
-  return {
-    ...DEFAULT_TEXT_LAYER_DATA,
-    ...partial,
-    color: partial.color ?? { ...DEFAULT_TEXT_LAYER_DATA.color },
-  };
+  // Drop an invalid descriptor without evaluating its getter or losing ordinary edits.
+  const descriptors = Object.getOwnPropertyDescriptors(partial);
+  if (!validJapanesePatch(partial)) delete descriptors.japaneseTypeset;
+  const safe = Object.fromEntries(Object.entries(descriptors)
+    .filter(([, d]) => d.enumerable && 'value' in d)
+    .map(([key, d]) => [key, d.value]));
+  const data = copyTextData(DEFAULT_TEXT_LAYER_DATA, safe);
+  data.color = { ...(data.color ?? DEFAULT_TEXT_LAYER_DATA.color) };
+  return data;
 }
 
 /** 拡張(整列/縦書き/パス追従)が1つでも有効か。false なら従来 renderText 経路。 */
@@ -83,6 +89,22 @@ export function renderPositionedGlyphs(
   }
 }
 
+function japaneseLayout(data: TextLayerData) {
+  const options = readJapanese(data);
+  if (!options || options.enabled === false) return;
+  const scale = Math.min(128, normalizeScale(data.scale));
+  const vertical = data.vertical === true;
+  return layoutJapaneseCells(data.text, {
+    ...options,
+    direction: vertical ? 'vertical' : 'horizontal',
+    cellWidthPx: GLYPH_WIDTH * scale,
+    cellHeightPx: GLYPH_HEIGHT * scale,
+    letterSpacingPx: data.letterSpacing,
+    align: data.align,
+    wrapLimitPx: vertical ? options.maxColumnHeightPx : data.maxWidth,
+  });
+}
+
 export function rasterizeTextLayer(
   data: TextLayerData,
   width: number,
@@ -91,9 +113,37 @@ export function rasterizeTextLayer(
 ): Uint8ClampedArray {
   const pixels = new Uint8ClampedArray(width * height * 4);
 
+  const layout = japaneseLayout(data);
+  if (layout) {
+    const x = Math.trunc(data.x),
+      y = Math.trunc(data.y);
+    const alpha = clampByte(data.color.a);
+    for (const item of layout.items) {
+      drawTypesetGlyphBox(
+        pixels,
+        width,
+        height,
+        { ...item, x: item.x + x, y: item.y + y },
+        item.kind === 'bouten' ? item : { kind: 'glyph', text: item.text, rotateDeg: item.rotateDeg },
+        data.color,
+        alpha,
+        mask ?? null,
+      );
+    }
+    return pixels;
+  }
+
   // 拡張未指定の場合は共通の横書き描画を使う。
   if (!hasLayoutExtension(data)) {
-    renderText(pixels, width, height, { ...data, mask });
+    renderText(pixels, width, height, {
+      text: data.text,
+      x: data.x,
+      y: data.y,
+      color: data.color,
+      scale: data.scale,
+      letterSpacing: data.letterSpacing,
+      mask,
+    });
     return pixels;
   }
 
@@ -131,10 +181,12 @@ export function rasterizeTextLayer(
 }
 
 export function updateTextLayerData(data: TextLayerData, patch: Partial<TextLayerData>): TextLayerData {
-  return { ...data, ...patch };
+  return copyTextData(data, validJapanesePatch(patch) ? patch : {});
 }
 
 export function measureTextLayer(data: TextLayerData): { width: number; height: number } {
+  const layout = japaneseLayout(data);
+  if (layout) return { width: layout.width, height: layout.height };
   if (data.text.length === 0) return { width: 0, height: 0 };
 
   if (data.vertical === true) {

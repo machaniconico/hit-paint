@@ -1,3 +1,4 @@
+import { copyTextData } from './manga/japanese-options';
 import type { Layer, ShapeData, TextLayerData, VectorLayerData } from '../types';
 import { rasterizeTextLayer } from '../text/text-layer';
 import { rasterizeShape } from '../vector/shape';
@@ -20,7 +21,7 @@ export function createTextLayer(
     locked: false,
     clipping: false,
     pixels: rasterizeTextLayer(data, width, height),
-    textData: data,
+    textData: copyTextData(data),
   };
 }
 

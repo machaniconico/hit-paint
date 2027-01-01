@@ -1,4 +1,4 @@
-import type { RGBA } from '../types';
+import type { BoutenStyle, RGBA } from '../types';
 import { glyph, hasGlyph } from './font5x7';
 import { rasterizeNativeGlyph, type NativeGlyphBitmap } from './native-glyph';
 
@@ -22,8 +22,8 @@ export interface TextMetrics {
   height: number;
 }
 
-const GLYPH_WIDTH = 5;
-const GLYPH_HEIGHT = 7;
+export const GLYPH_WIDTH = 5;
+export const GLYPH_HEIGHT = 7;
 const DEFAULT_LETTER_SPACING = 1;
 const LINE_GAP = 2;
 
@@ -215,4 +215,77 @@ function normalizeSpacing(value: number | undefined): number {
 
 function clampByte(value: number): number {
   return Math.max(0, Math.min(255, value));
+}
+
+const missingGlyph = [31, 17, 17, 17, 17, 17, 31];
+const markMasks = {
+  sesame: [1, 3, 6, 12, 16],
+  dot: [0, 0, 4, 0, 0],
+  circle: [14, 17, 17, 17, 14],
+  'filled-circle': [14, 31, 31, 31, 14],
+  triangle: [4, 4, 14, 14, 31],
+  'double-circle': [14, 17, 21, 17, 14],
+};
+
+// Center sampling when enlarged, max coverage over intersecting cells when reduced.
+function sampleRows(rows: number[], x: number, y: number, w: number, h: number) {
+  const left = Math.floor(((x + (w >= 5 ? 0.5 : 0)) * 5) / w);
+  const right = w >= 5 ? left + 1 : Math.ceil(((x + 1) * 5) / w);
+  const top = Math.floor(((y + (h >= rows.length ? 0.5 : 0)) * rows.length) / h);
+  const bottom = h >= rows.length ? top + 1 : Math.ceil(((y + 1) * rows.length) / h);
+  const bits = ((1 << (right - left)) - 1) << (5 - right);
+  for (let i = top; i < bottom; i++) if (rows[i] & bits) return 255;
+  return 0;
+}
+
+/** Convert alphaByte (0..255) to the compositor's normalized alpha at the pixel boundary. */
+export function drawTypesetGlyphBox(
+  pixels: Uint8ClampedArray,
+  canvasWidth: number,
+  canvasHeight: number,
+  box: { x: number; y: number; width: number; height: number },
+  stamp:
+    { kind: 'glyph'; text: string; rotateDeg: 0 | 90 } | { kind: 'bouten'; style: Exclude<BoutenStyle, 'none'> },
+  color: RGBA,
+  alphaByte: number,
+  mask: Uint8ClampedArray | null,
+): void {
+  const { x, y, width, height } = box;
+  const left = Math.max(0, x),
+    right = Math.min(canvasWidth, x + width);
+  const top = Math.max(0, y),
+    bottom = Math.min(canvasHeight, y + height);
+  if (alphaByte <= 0 || left >= right || top >= bottom) return;
+  const rotate = stamp.kind === 'glyph' && stamp.rotateDeg === 90;
+  const w = rotate ? height : width,
+    h = rotate ? width : height;
+  let rows = missingGlyph;
+  let bitmap: NativeGlyphBitmap | null = null;
+  if (stamp.kind === 'bouten') rows = markMasks[stamp.style];
+  else if (stamp.text.length === 1 && hasGlyph(stamp.text)) rows = glyph(stamp.text);
+  else {
+    try {
+      const native = rasterizeNativeGlyph(stamp.text.replace(/[\ud800-\udfff]/gu, '�'), w, h);
+      if (native && native.width === w && native.height === h && typeof native.sampleAlpha === 'function') {
+        bitmap = native;
+      }
+    } catch {
+      /* Keep the missing-glyph box if the provider is unavailable. */
+    }
+  }
+  for (let py = top; py < bottom; py++) {
+    for (let px = left; px < right; px++) {
+      const u = rotate ? py - y : px - x,
+        v = rotate ? width - 1 - (px - x) : py - y;
+      let alpha: number;
+      try {
+        alpha = bitmap ? bitmap.sampleAlpha(u, v) : sampleRows(rows, u, v, w, h);
+      } catch {
+        bitmap = null;
+        alpha = sampleRows(rows, u, v, w, h);
+      }
+      if (Number.isFinite(alpha) && alpha > 0)
+        compositePixel(pixels, canvasWidth, px, py, color, alphaByte / 255, mask, clampByte(alpha));
+    }
+  }
 }

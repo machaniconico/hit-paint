@@ -1,3 +1,4 @@
+import { checkLayerTextOptions } from './text-data';
 /**
  * `.hitbook` ZIP64 container codec (v3) with 256×256 content-addressed SHA-256 tiles,
  * v1/v2 backward-compatible opening, damaged-page isolation, and >4 GiB ZIP64 headers.
@@ -358,6 +359,7 @@ export function serializeHitbook(
   book: PaintBook,
   options: SerializeHitbookOptions = {},
 ): { archive: Uint8Array; manifest: HitbookManifest; uniqueChunkCount: number } {
+  book.pages.forEach(checkLayerTextOptions);
   const codec = options.codec ?? 'raw/STORE';
   if (codec !== 'raw/STORE' && codec !== 'raw/Deflate' && codec !== 'png/STORE') {
     throw new Error(`HITBOOK_UNSUPPORTED_CODEC: ${String(codec)}`);
