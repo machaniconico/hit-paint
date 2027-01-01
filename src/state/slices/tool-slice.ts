@@ -1,3 +1,4 @@
+import { texturePatch } from '../../engine/normalize-brush-textures';
 import { normalizeWatercolor } from '../../engine/watercolor';
 import { normalizePostCorrection } from '../../domain/stroke-post-correction';
 import type { SutBrushReadOptions } from '../../io/sut';
@@ -91,7 +92,7 @@ type ToolSet = (
 type ToolGet = () => ToolState;
 
 function applyPresetSettings(brush: BrushSettings, settings: BrushSettings): BrushSettings {
-  const merged = { ...brush, ...settings, ...normalizeWatercolor(settings) };
+  const merged = { ...brush, ...settings, ...normalizeWatercolor(settings), ...texturePatch(settings, true) };
   if (settings.taper === undefined) delete merged.taper;
   if (settings.waterColor !== true) delete merged.waterColor;
   const wet = merged.waterColor ? settings : undefined;
@@ -115,7 +116,7 @@ export const createToolSlice = (set: ToolSet, get: ToolGet): ToolSlice => ({
 
   setTool: (t) => set({ tool: t }),
   setBrush: (patch) => {
-    const brush = { ...get().brush, ...patch };
+    const brush = { ...get().brush, ...patch, ...texturePatch(patch) };
     if ('postCorrection' in brush) brush.postCorrection = normalizePostCorrection(brush.postCorrection);
     Object.assign(brush, normalizeWatercolor(brush));
     set({ brush });

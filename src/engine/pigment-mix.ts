@@ -5,7 +5,8 @@
  * 3. Continuous Ribbon Brush Renderer (リボンブラシ: arc-length + normal warped pattern strip)
  * Zero DOM dependencies (headless-safe).
  */
-import type { PointerSample, RGBA } from '../types';
+import { clamp01 } from '../core/pixel-utils';
+import type { PointerSample, RGBA, RibbonTexture } from '../types';
 
 export interface PigmentMixOptions {
   /** Paint load 0..1 (higher = stronger foreground color). */
@@ -14,10 +15,6 @@ export interface PigmentMixOptions {
   readonly densityOfPaint?: number;
   /** How much underlying canvas color stretches along stroke 0..1. */
   readonly colorStretch?: number;
-}
-
-function clamp01(v: number): number {
-  return v <= 0 ? 0 : v >= 1 ? 1 : v;
 }
 
 function srgbToLinear(c: number): number {
@@ -194,10 +191,89 @@ export function applyWatercolorEdge(
   return out;
 }
 
-export interface RibbonTexture {
-  readonly width: number;
-  readonly height: number;
-  readonly pixels: Uint8ClampedArray;
+export type { RibbonTexture } from '../types';
+
+type Point = { x: number; y: number };
+interface RibbonSegment {
+  a: Point;
+  b: Point;
+  length: number;
+  arc: number;
+  start: number;
+  end: number;
+  repeat: number;
+  flip?: boolean;
+  legacyWidth?: number;
+  canonical?: { a: Point; b: Point; toCanonical: (px: number, py: number) => Point };
+}
+
+export function ribbonOffset(texture: RibbonTexture, s: number, repeat: number,
+  v: number, half: number, legacyWidth?: number) {
+  if (legacyWidth) {
+    const x = Math.floor((s / repeat) * texture.width) % texture.width;
+    const normal = (v + half) / legacyWidth;
+    return (Math.min(texture.height - 1, Math.floor(normal * texture.height)) * texture.width + x) * 4;
+  }
+  // Rotation can put an exact texel boundary just below its integer index.
+  const x = Math.floor((s / repeat) * texture.width + 1e-9) % texture.width;
+  const normal = clamp01(0.5 + v / (2 * half));
+  return (Math.min(texture.height - 1, Math.floor(normal * texture.height + 1e-9)) * texture.width + x) * 4;
+}
+
+export function visitRibbonSegment(width: number, height: number, segment: RibbonSegment,
+  texture: RibbonTexture, visit: (index: number, s: number, t: number, offset: number) => void, eps = 0) {
+  const { a, b, length, arc, start, end, repeat, flip, legacyWidth } = segment;
+  const canonical = legacyWidth ? undefined : segment.canonical;
+  const tx = (b.x - a.x) / length;
+  const ty = (b.y - a.y) / length;
+  const ctx = canonical ? (canonical.b.x - canonical.a.x) / length : tx;
+  const cty = canonical ? (canonical.b.y - canonical.a.y) / length : ty;
+  const origin = canonical?.a ?? a;
+  const flipNormal = !canonical && flip;
+  const radius = Math.max(start, end);
+  const margin = canonical ? 1 : 0;
+  const left = Math.max(0, Math.floor(Math.min(a.x, b.x) - radius - margin));
+  const right = Math.min(width - 1, Math.ceil(Math.max(a.x, b.x) + radius + margin));
+  const top = Math.max(0, Math.floor(Math.min(a.y, b.y) - radius - margin));
+  const bottom = Math.min(height - 1, Math.ceil(Math.max(a.y, b.y) + radius + margin));
+  const slope = (end - start) / length;
+  // Pad the clip limits before dividing by coefficients that may be close to zero.
+  const clipEps = canonical
+    ? eps + 8 * Number.EPSILON * Math.max(width, height, Math.abs(a.x), Math.abs(a.y), Math.abs(b.x), Math.abs(b.y))
+      * (1 + (length + 2 * radius + 4) / length)
+    : eps;
+  // Clamping the projection at either end can widen the tapered side by |slope| * eps.
+  const sidePad = clipEps * (1 + Math.abs(slope));
+  for (let y = top; y <= bottom; y++) {
+    const ry = y + 0.5 - a.y;
+    let lo = left, hi = right;
+    // Intersect k * rx <= limit for both butt ends and tapered sides.
+    // Round outwards and retain the original center test at the boundary.
+    function clip(k: number, limit: number) {
+      const bound = a.x - 0.5 + limit / k;
+      if (k > 0) hi = Math.min(hi, Math.ceil(bound) + 1);
+      if (k < 0) lo = Math.max(lo, Math.floor(bound) - 1);
+    }
+    if (!legacyWidth) {
+      clip(-tx, ry * ty + clipEps);
+      clip(tx, length - ry * ty + clipEps);
+      clip(-ty - slope * tx, start + ry * (slope * ty - tx) + sidePad);
+      clip(ty - slope * tx, start + ry * (slope * ty + tx) + sidePad);
+    }
+    for (let x = lo; x <= hi; x++) {
+      const point = canonical?.toCanonical(x + 0.5, y + 0.5);
+      const rx = (point?.x ?? x + 0.5) - origin.x;
+      const dy = point ? point.y - origin.y : ry;
+      const projection = rx * ctx + dy * cty;
+      if (projection < -eps || projection > length + eps) continue;
+      const u = eps ? Math.max(0, Math.min(length, projection)) : projection;
+      const v = rx * -cty + dy * ctx;
+      const t = u / length;
+      const half = start + (end - start) * t;
+      if (Math.abs(v) > half + eps) continue;
+      visit(y * width + x, arc + u, t, ribbonOffset(texture, arc + u, repeat, flipNormal ? -v : v, half, legacyWidth));
+    }
+  }
 }
 
 /**
@@ -238,40 +314,23 @@ export function renderRibbonStroke(
     const segLen = Math.hypot(dx, dy);
     if (!Number.isFinite(segLen) || segLen < 1e-4) continue;
 
-    const tx = dx / segLen;
-    const ty = dy / segLen;
-    const x0 = Math.max(0, Math.floor(Math.min(a.x, b.x) - halfW));
-    const x1 = Math.min(canvasWidth - 1, Math.ceil(Math.max(a.x, b.x) + halfW));
-    const y0 = Math.max(0, Math.floor(Math.min(a.y, b.y) - halfW));
-    const y1 = Math.min(canvasHeight - 1, Math.ceil(Math.max(a.y, b.y) + halfW));
+    visitRibbonSegment(canvasWidth, canvasHeight, {
+      a, b, length: segLen, arc: arcLen, start: halfW, end: halfW,
+      repeat: Math.max(1, ribbonWidthPx), legacyWidth: ribbonWidthPx,
+    }, texture, (p, _s, _t, ti) => {
+      if (painted[p]) return;
+      painted[p] = 1;
+      const sa = texture.pixels[ti + 3] / 255;
+      if (sa <= 0) return;
 
-    for (let py = y0; py <= y1; py += 1) {
-      for (let px = x0; px <= x1; px += 1) {
-        const p = py * canvasWidth + px;
-        if (painted[p]) continue;
-        const rx = px + 0.5 - a.x;
-        const ry = py + 0.5 - a.y;
-        const u = rx * tx + ry * ty;
-        const v = rx * -ty + ry * tx;
-        if (u < 0 || u > segLen || Math.abs(v) > halfW) continue;
-        painted[p] = 1;
-
-        const uDist = arcLen + u;
-        const texX = Math.floor((uDist / Math.max(1, ribbonWidthPx)) * tw) % tw;
-        const texY = Math.min(th - 1, Math.floor(((v + halfW) / ribbonWidthPx) * th));
-        const ti = (texY * tw + texX) * 4;
-        const sa = texture.pixels[ti + 3] / 255;
-        if (sa <= 0) continue;
-
-        const di = p * 4;
-        const da = target[di + 3] / 255;
-        const oa = sa + da * (1 - sa);
-        target[di] = Math.round((texture.pixels[ti] * sa + target[di] * da * (1 - sa)) / oa);
-        target[di + 1] = Math.round((texture.pixels[ti + 1] * sa + target[di + 1] * da * (1 - sa)) / oa);
-        target[di + 2] = Math.round((texture.pixels[ti + 2] * sa + target[di + 2] * da * (1 - sa)) / oa);
-        target[di + 3] = Math.round(oa * 255);
-      }
-    }
+      const di = p * 4;
+      const da = target[di + 3] / 255;
+      const oa = sa + da * (1 - sa);
+      target[di] = Math.round((texture.pixels[ti] * sa + target[di] * da * (1 - sa)) / oa);
+      target[di + 1] = Math.round((texture.pixels[ti + 1] * sa + target[di + 1] * da * (1 - sa)) / oa);
+      target[di + 2] = Math.round((texture.pixels[ti + 2] * sa + target[di + 2] * da * (1 - sa)) / oa);
+      target[di + 3] = Math.round(oa * 255);
+    });
 
     arcLen += segLen;
   }

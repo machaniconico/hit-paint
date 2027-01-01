@@ -1128,7 +1128,9 @@ describe('WC2-07 設定の正規化と保存、切替、キーボード', () => 
   it('旧組み込みを固定し、新しい透明水彩と厚塗りの定常前景重みを検査する', () => {
     // R3_BASE で hashPresets() を採取。
     expect(hashPresets()).toBe('930678571be1f30084a26e83d83982f5dc3a75a6c608a66bf749a57400900379');
-    const added = BUILTIN_SUB_TOOLS.filter(preset => !LEGACY_IDS.includes(preset.id));
+    const pigmentIds = ['csp-transparent-wc-pigment', 'csp-impasto-round-pigment'];
+    const added = BUILTIN_SUB_TOOLS.filter(preset => pigmentIds.includes(preset.id));
+    expect(added.map(preset => preset.id)).toEqual(pigmentIds);
     expect(added).toHaveLength(2);
     expect(added.filter(preset => !!(preset.settings as Brush).watercolorEdge)).toHaveLength(1);
     for (const preset of added) {

@@ -78,11 +78,17 @@ export class WatercolorTiles {
   changes?: { start: number; end: number }[];
 
   constructor(private buf: TiledCoverageBuffer, private opacity: number, private offset: RGB,
-    private edge?: Edge) {}
+    private edge?: Edge, private erase = false, private stamped?: () => TiledCoverageBuffer | undefined) {}
+
+  private valid(target: Bytes, selection?: Bytes | null) {
+    return target.length === this.buf.length * 4 && (selection == null || selection.length === this.buf.length);
+  }
 
   private regions(visit: (r: Rect) => void, bounds?: Rect) {
     const { width, height } = this.buf;
-    this.buf.forEachCoverageBlock((_, bx, by, w, h) => {
+    // Use the sparse snapshot only for tile locations. Pixel values always come from live coverage.
+    const blockSource = bounds && this.buf.isDense() ? this.stamped?.() ?? this.buf : this.buf;
+    blockSource.forEachCoverageBlock((_, bx, by, w, h) => {
       const right = Math.min(bx + w, bounds ? bounds.x + bounds.width : width);
       const bottom = Math.min(by + h, bounds ? bounds.y + bounds.height : height);
       for (let y = Math.max(by, bounds?.y ?? 0); y < bottom; y += TILE_SIZE) {
@@ -120,7 +126,7 @@ export class WatercolorTiles {
   }
 
   gpuTiles(target: Bytes, color: RGB, selection?: Bytes | null, bounds?: Rect): PaintTile[] | null {
-    if (!this.contributions.prepare()) return null;
+    if (!this.valid(target, selection) || !this.contributions.prepare()) return null;
     const tiles: PaintTile[] = [];
     this.regions(rect => {
       if (tiles.length > 128) return;
@@ -147,6 +153,7 @@ export class WatercolorTiles {
   // Either composite directly into the destination or emit independent local replacements.
   evaluate(target: Bytes, color: RGB, selection?: Bytes | null, emit?: (patch: StrokePatch) => void,
     bounds?: Rect, stamps?: Rect) {
+    if (!this.valid(target, selection)) return false;
     this.contributions.accumulate(this.buf);
     let changed = false;
     if (!emit) this.changes = [];
@@ -176,9 +183,9 @@ export class WatercolorTiles {
           const kept = da * (1 - sa);
           const alpha = sa + kept;
           let differs = false;
-          for (let c = 0; c < 4; c++) {
+          for (let c = this.erase ? 3 : 0; c < 4; c++) {
             const before = out[o + c];
-            if (c === 3) out[o + c] = alpha * 255;
+            if (c === 3) out[o + c] = this.erase ? before * (1 - sa) : alpha * 255;
             else {
               // With no darkening, preserve the original float contribution
               // and the dry brush's order of operations through source-over.
@@ -204,6 +211,7 @@ export class WatercolorTiles {
   }
 
   replacement(target: Bytes, color: RGB, selection: Bytes | null | undefined, rect: Rect): StrokePatch {
+    if (!this.valid(target, selection)) return { x: 0, y: 0, width: 0, height: 0, data: new Uint8ClampedArray() };
     const data = this.crop(target, rect);
     this.evaluate(target, color, selection, patch => {
       for (let row = 0; row < patch.height; row++) {

@@ -100,6 +100,7 @@ export interface ScatteredTipOptions {
    * 画素ごとではなく散布位置ごとに1回だけ呼ばれる。
    */
   onBounds?: StampBoundsReporter;
+  mapContribution?: import('./paper-texture').ContributionMapper;
   onContribution?: (index: number, alpha: number) => void;
 }
 

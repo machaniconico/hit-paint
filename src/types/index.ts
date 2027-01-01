@@ -431,7 +431,42 @@ export interface Timeline {
 
 export type BrushShape = 'round' | 'soft' | 'pixel';
 
+export interface RibbonTexture {
+  readonly width: number;
+  readonly height: number;
+  readonly pixels: Uint8ClampedArray; // row-major, straight RGBA
+}
+
+export interface RibbonBrushSettings {
+  readonly texture: RibbonTexture;
+  readonly colorMode?: 'rgba' | 'alpha';
+  readonly repeatPx?: number; // document px per repeat
+}
+
+export type PaperTextureMode = 'multiply' | 'height-compare';
+
+export interface PaperTextureSettings {
+  readonly width: number;
+  readonly height: number;
+  readonly data: Float32Array; // row-major grain height in [0, 1]
+  readonly mode: PaperTextureMode;
+  readonly scale?: number; // document px per texel
+  readonly strength?: number;
+  readonly invert?: boolean;
+}
+
+export type MultiTipMode = 'random' | 'cycle' | 'pressure';
+
+export interface MultiTipSettings {
+  readonly tips: readonly TipAlpha[];
+  readonly mode: MultiTipMode;
+  readonly seed?: number; // random selection only
+}
+
 export interface BrushSettings {
+  ribbon?: RibbonBrushSettings | null;
+  paperTexture?: PaperTextureSettings | null;
+  multiTip?: MultiTipSettings | null;
   shape: BrushShape;
   /** diameter in px at full pressure */
   size: number;

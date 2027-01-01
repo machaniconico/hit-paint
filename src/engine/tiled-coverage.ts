@@ -16,7 +16,25 @@ type TileData = Array<Float32Array | undefined>;
 
 interface SparsePlane {
   tiles: TileData;
+  tileNonZero: number[];
   nonZero: number;
+}
+
+// NaN markers for external edits must keep their tile allocated.
+function updateNonZero(state: SparsePlane, tileIndex: number, previous: number, next: number): void {
+  if (previous === 0 && next !== 0) {
+    state.nonZero += 1;
+    state.tileNonZero[tileIndex] = (state.tileNonZero[tileIndex] ?? 0) + 1;
+  } else if (previous !== 0 && next === 0) {
+    state.nonZero -= 1;
+    const remaining = (state.tileNonZero[tileIndex] ?? 1) - 1;
+    if (remaining <= 0) {
+      state.tiles[tileIndex] = undefined;
+      state.tileNonZero[tileIndex] = 0;
+    } else {
+      state.tileNonZero[tileIndex] = remaining;
+    }
+  }
 }
 
 type PlaneState = SparsePlane | Float32Array;
@@ -33,6 +51,8 @@ export class TiledCoverageBuffer {
   private readonly denseThreshold: number;
   private readonly densePlaneLimit: number;
   private readonly planes: Array<PlaneState | null>;
+
+  private exposedExpected?: TiledCoverageBuffer;
 
   constructor(width: number, height: number, planes?: number | TiledCoverageBufferOptions) {
     if (![width, height].every((size) => Number.isInteger(size) && size >= 0)) {
@@ -88,12 +108,23 @@ export class TiledCoverageBuffer {
       if (next === 0) return;
       state = {
         tiles: [],
+        tileNonZero: [],
         nonZero: 0,
       };
       this.planes[plane] = state;
     }
 
     if (state instanceof Float32Array) {
+      if (plane === 0 && this.exposedExpected) {
+        const expected = this.exposedExpected.get(index);
+        if (Number.isNaN(expected)) return;
+        if (!Object.is(state[index], expected)) {
+          // Keep the external override locked across subsequent stamps and replay.
+          this.exposedExpected.set(index, NaN);
+          return;
+        }
+        this.exposedExpected.set(index, next);
+      }
       state[index] = next;
       return;
     }
@@ -114,11 +145,9 @@ export class TiledCoverageBuffer {
     }
 
     const previous = tile[localIndex];
-    if (previous === next) return;
+    if (Object.is(previous, next)) return;
     tile[localIndex] = next;
-
-    if (previous === 0) state.nonZero += 1;
-    if (next === 0) state.nonZero -= 1;
+    updateNonZero(state, tileIndex, previous, next);
 
     if (plane < this.densePlaneLimit && state.nonZero >= this.denseThreshold) {
       this.materialize(plane);
@@ -145,11 +174,27 @@ export class TiledCoverageBuffer {
         if (tile && state && plane >= this.densePlaneLimit) {
           const previous = tile[local];
           tile[local] += delta;
-          if (previous === 0) state.nonZero++;
-          if (tile[local] === 0) state.nonZero--;
+          updateNonZero(state, key, previous, tile[local]);
         } else this.set(index, (tile?.[local] ?? 0) + delta, plane);
       }
     }
+  }
+
+  /** Snapshot engine-written coverage once, before handing out the mutable plane. */
+  exposeExpected(): TiledCoverageBuffer {
+    if (this.exposedExpected) return this.exposedExpected;
+    const expected = new TiledCoverageBuffer(this.width, this.height, { tiled: true });
+    this.forEachCoverageBlock((data, x, y, w, h) => {
+      for (let k = 0; k < w * h; k++) {
+        if (data[k] !== 0) expected.set((y + Math.floor(k / w)) * this.width + x + (k % w), data[k]);
+      }
+    });
+    this.exposedExpected = expected;
+    return expected;
+  }
+
+  getExposedExpected(): TiledCoverageBuffer | undefined {
+    return this.exposedExpected;
   }
 
   /** Expose the writable plane through the same storage used by get and set. */
@@ -250,32 +295,62 @@ export class TiledCoverageBuffer {
     }
   }
 
-  /** Update exposed coverage only in tiles of the two private, sparse replays. */
-  applyReplayedCoverage(previous: TiledCoverageBuffer, corrected: TiledCoverageBuffer): void {
+  /** Merge exposed coverage in replay tiles unless the merge would erase all visible ink. */
+  tryApplyReplayedCoverage(previous: TiledCoverageBuffer, corrected: TiledCoverageBuffer, opacity: number): boolean {
     const before = previous.planes[0];
     const after = corrected.planes[0];
     if (before instanceof Float32Array || after instanceof Float32Array) {
       throw new Error('Stroke replay coverage must remain tiled');
     }
-    const target = this.materialize(0);
+    const target = this.planes[0];
+    if (!(target instanceof Float32Array)) {
+      throw new Error('Stroke replay merge requires exposed coverage');
+    }
     const tileCount = Math.max(before?.tiles.length ?? 0, after?.tiles.length ?? 0);
-    for (let tileIndex = 0; tileIndex < tileCount; tileIndex += 1) {
-      const oldTile = before?.tiles[tileIndex];
-      const newTile = after?.tiles[tileIndex];
-      if (!oldTile && !newTile) continue;
-      const row = (tileIndex / this.tileCols) | 0;
-      const col = tileIndex - row * this.tileCols;
-      const width = this.tileWidth(col);
-      const height = this.tileHeight(row);
-      let offset = TILE_SIZE * (row * this.width + col);
-      for (let y = 0; y < height; y += 1, offset += this.width) {
-        for (let x = 0; x < width; x += 1) {
-          const local = y * width + x;
-          const i = offset + x;
-          if (Object.is(target[i], oldTile?.[local] ?? 0)) target[i] = newTile?.[local] ?? 0;
+    const someMergedPixel = (visit: (index: number, live: number, merged: number, unmodified: boolean) => boolean): boolean => {
+      for (let tileIndex = 0; tileIndex < tileCount; tileIndex += 1) {
+        const oldTile = before?.tiles[tileIndex];
+        const newTile = after?.tiles[tileIndex];
+        if (!oldTile && !newTile) continue;
+        const row = (tileIndex / this.tileCols) | 0;
+        const col = tileIndex - row * this.tileCols;
+        const width = this.tileWidth(col);
+        const height = this.tileHeight(row);
+        let offset = TILE_SIZE * (row * this.width + col);
+        for (let y = 0; y < height; y += 1, offset += this.width) {
+          for (let x = 0; x < width; x += 1) {
+            const local = y * width + x;
+            const index = offset + x;
+            const live = target[index];
+            const old = oldTile?.[local] ?? 0;
+            const unmodified = !Number.isNaN(old) && Object.is(live, old);
+            const merged = unmodified ? newTile?.[local] ?? 0 : live;
+            if (visit(index, live, merged, unmodified)) return true;
+          }
         }
       }
-    }
+      return false;
+    };
+
+    const visible = (value: number) => value * opacity * 255 > 0.5;
+    let removedVisible = 0;
+    const mergedVisible = someMergedPixel((_index, live, merged) => {
+      if (visible(merged)) return true;
+      if (visible(live)) removedVisible += 1;
+      return false;
+    });
+    if (!mergedVisible && removedVisible > 0) return false;
+
+    someMergedPixel((index, live, merged, unmodified) => {
+      if (!unmodified) {
+        previous.set(index, NaN);
+      } else if (!Object.is(live, merged)) {
+        target[index] = merged;
+        previous.set(index, merged);
+      }
+      return false;
+    });
+    return true;
   }
 
   isDense(plane = 0): boolean {

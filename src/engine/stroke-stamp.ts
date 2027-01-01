@@ -16,24 +16,14 @@
  * Canvas/DOM に依存しない。
  */
 
-import type { PointerSample } from '../types';
+import { isValidStrokeCoord } from '../domain/stroke-coord';
+import { normalizeMultiTip, normalizePaperTexture } from './normalize-brush-textures';
+import { preparePaperTexture } from './paper-texture';
+import { prepareTips, selectTipIndex, type Multi } from './multi-tip';
+import type { BrushSettings, PaperTextureSettings, MultiTipSettings, PointerSample, PressureCurve } from '../types';
 import { stampTip, type TipAlpha } from './tip-stamp';
 import { samplePressureCurve } from '../domain/pressure-curve';
-import type { PressureCurve } from '../types';
-
-/**
- * seed と step から決定論的に 0..1 未満の値を返す整数ハッシュ(US-3901)。
- *
- * mulberry32 系の 1 ショット版。同じ (seed, step) は必ず同じ値を返す。
- * Math.random は使わない(テストの決定論性のため)。
- */
-function hash01(seed: number, step: number): number {
-  let h = (seed | 0) ^ Math.imul((step | 0) + 0x6d2b79f5, 0x9e3779b9);
-  h = Math.imul(h ^ (h >>> 16), 0x21f0aaad);
-  h = Math.imul(h ^ (h >>> 15), 0x735a2d97);
-  h ^= h >>> 15;
-  return (h >>> 0) / 4294967296;
-}
+import { hash01 } from './stroke-random';
 
 /**
  * tip スタンプ 1 打点分の回転角を算出する純粋関数(US-3901)。
@@ -99,6 +89,10 @@ export interface StampStrokeParams {
    * 一致する(US-4001)。0 のままなら従来挙動と完全同一。
    */
   stepIndexStart?: number;
+  paperTexture?: PaperTextureSettings | null;
+  multiTip?: MultiTipSettings | null;
+  dualBrush?: BrushSettings['dualBrush'];
+  flipX?: boolean;
 }
 
 /**
@@ -118,7 +112,7 @@ export function stampStroke(
   coverage: Float32Array,
   cw: number,
   ch: number,
-  tip: TipAlpha,
+  tip: TipAlpha | null,
   samples: PointerSample[],
   params: StampStrokeParams,
 ): { residual: number; nextStepIndex: number } {
@@ -139,6 +133,20 @@ export function stampStroke(
     return { residual, nextStepIndex: stepIndex };
   }
 
+  const multi = normalizeMultiTip(params.multiTip);
+  if (!multi && !tip) return { residual, nextStepIndex: stepIndex };
+  const fallback: Multi = multi ?? { mode: 'cycle', tips: [tip!], seed: 1 };
+  const list = prepareTips(fallback, params.dualBrush);
+  const mapContribution = preparePaperTexture(normalizePaperTexture(params.paperTexture));
+  const guarded = !!(multi || mapContribution || params.flipX || list !== fallback);
+  if (guarded) {
+    if (!Number.isFinite(residual) || residual < 0) residual = 0;
+    if (!Number.isSafeInteger(stepIndex) || stepIndex < 0) stepIndex = 0;
+    if (!Number.isSafeInteger(cw) || !Number.isSafeInteger(ch) || cw <= 0 || ch <= 0
+      || coverage.length !== cw * ch || !Number.isFinite(size) || size <= 0
+      || !Number.isFinite(spacing) || spacing <= 0) return { residual, nextStepIndex: stepIndex };
+  }
+
   // 指定筆圧でのスタンプを 1 発打つ。segmentAngle はそのセグメントの進行方向
   // (atan2(dy,dx))。単一サンプル時など方向が無いときは undefined。
   const stampAt = (x: number, y: number, pr: number, segmentAngle?: number): number => {
@@ -156,15 +164,18 @@ export function stampStroke(
         seed: params.seed,
         step: stepIndex,
       });
-    stepIndex += 1;
-    stampTip(coverage, cw, ch, tip, { x, y, size: effSize, rotation: effRotation, flow: effFlow });
+    const selected = list.tips[selectTipIndex(list, stepIndex, pr)];
+    stepIndex = guarded && stepIndex >= Number.MAX_SAFE_INTEGER ? 0 : stepIndex + 1;
+    stampTip(coverage, cw, ch, selected, {
+      x, y, flipX: params.flipX, mapContribution, size: effSize, rotation: effRotation, flow: effFlow,
+    });
     return effSize;
   };
 
   // 単一サンプル(移動なし) → その点に 1 スタンプ(方向なし)。
   if (samples.length === 1) {
     const s = samples[0];
-    stampAt(s.x, s.y, s.pressure ?? 0);
+    if (!guarded || isValidStrokeCoord(s.x, s.y)) stampAt(s.x, s.y, s.pressure ?? 0);
     return { residual, nextStepIndex: stepIndex };
   }
 
@@ -172,11 +183,12 @@ export function stampStroke(
   for (let i = 1; i < samples.length; i += 1) {
     const a = samples[i - 1];
     const b = samples[i];
+    if (guarded && (!isValidStrokeCoord(a.x, a.y) || !isValidStrokeCoord(b.x, b.y))) continue;
     const dx = b.x - a.x;
     const dy = b.y - a.y;
     const segLen = Math.hypot(dx, dy);
 
-    if (segLen <= 0) {
+    if (segLen <= 0 || (guarded && segLen / 0.5 > 1e6)) {
       // 移動なしセグメントはスキップ(residual はそのまま)。
       continue;
     }
