@@ -74,8 +74,8 @@ function validateEditableLayer(layer: Layer, isExtendedAdjustment?: (value: Laye
     throw new Error('Invalid book: malformed balloon layer data');
   }
   if (textData !== undefined && (
-    !isRecord(textData) || typeof textData.text !== 'string' || !finite(textData.x) || !finite(textData.y) || !validColor(textData.color)
-    || !validTextOptions(textData)
+    !isRecord(textData) || !validTextOptions(textData)
+    || typeof textData.text !== 'string' || !finite(textData.x) || !finite(textData.y) || !validColor(textData.color)
     || (textData.pathPoints !== undefined && !validPathPoints(textData.pathPoints) && !validPath(textData.pathPoints))
   )) {
     throw new Error('Invalid book: malformed text layer data');

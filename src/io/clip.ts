@@ -48,7 +48,7 @@ import { readCspLayers } from './csp-layers';
 import { validBalloonData } from './project';
 import { decodePreviewPng } from './hitbook-codecs';
 import { getSQL } from './sqlite';
-import { validTextOptions } from './text-data';
+import { checkLayerTextOptions, validTextOptions } from './text-data';
 
 // ---------------------------------------------------------------------------
 // Export
@@ -63,6 +63,7 @@ import { validTextOptions } from './text-data';
  * of scope; we only guarantee a valid SQLite file that we can read back.
  */
 export async function exportCLIP(doc: PaintDocument): Promise<ArrayBuffer> {
+  checkLayerTextOptions(doc);
   const SQL = await getSQL();
   const db: Database = new SQL.Database();
 
@@ -254,9 +255,10 @@ function parseTextData(value: SqlValue): TextLayerData | undefined {
   try {
     const parsed: unknown = JSON.parse(value);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    if (!validTextOptions(parsed as Record<string, unknown>)) return undefined;
     const { text, x, y, color, pathPoints, ...options } = parsed as Record<string, unknown>;
     const parsedColor = parseRgba(color);
-    if (typeof text !== 'string' || !isFiniteNumber(x) || !isFiniteNumber(y) || !parsedColor || !validTextOptions(options)) {
+    if (typeof text !== 'string' || !isFiniteNumber(x) || !isFiniteNumber(y) || !parsedColor) {
       return undefined;
     }
     const textData: TextLayerData = { ...options, text, x, y, color: parsedColor };

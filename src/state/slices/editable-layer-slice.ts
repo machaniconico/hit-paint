@@ -1,3 +1,4 @@
+import { japaneseEqual, readJapanese, validJapanesePatch } from '../../domain/manga/japanese-options';
 import type { Layer, LayerId, PaintDocument, RGBA, TextLayerData } from '../../types';
 import { activeLayer } from '../../core/document';
 import { createTextLayer, createShapeLayer, createVectorLayer } from '../../domain/layer-factories';
@@ -135,11 +136,19 @@ function shapeOrVectorDataEquals(a: ShapeData | VectorLayerData, b: ShapeData | 
  * - undefined の値は「クリア」として明示反映する(patch にキーが含まれていれば上書き)。
  * - 互いに排他なモードでも値はそのまま保持し、描画優先順位は rasterizeTextLayer 側に委ねる。
  */
+export type TextLayoutPatch = Pick<TextLayerData, 'align' | 'maxWidth' | 'vertical' | 'pathPoints' | 'japaneseTypeset'>;
+
 export function buildTextLayoutData(
   base: TextLayerData,
-  patch: Pick<TextLayerData, 'align' | 'maxWidth' | 'vertical' | 'pathPoints'>,
+  patch: TextLayoutPatch,
 ): TextLayerData {
   const next = cloneTextLayerData(base);
+  if (!validJapanesePatch(patch)) return next;
+  if (Object.prototype.hasOwnProperty.call(patch, 'japaneseTypeset')) {
+    const options = readJapanese(patch);
+    if (options) next.japaneseTypeset = options;
+    else delete next.japaneseTypeset;
+  }
   if ('align' in patch) next.align = patch.align;
   if ('maxWidth' in patch) next.maxWidth = patch.maxWidth;
   if ('vertical' in patch) next.vertical = patch.vertical;
@@ -151,7 +160,8 @@ export function buildTextLayoutData(
 
 function textLayerDataEquals(a: TextLayerData, b: TextLayerData): boolean {
   return (
-    a.text === b.text
+    japaneseEqual(a.japaneseTypeset, b.japaneseTypeset)
+    && a.text === b.text
     && a.x === b.x
     && a.y === b.y
     && a.scale === b.scale
@@ -179,7 +189,7 @@ export interface EditableLayerSlice {
   updateActiveTextLayer: (patch: Partial<TextLayerData>) => void;
   /** US-4604: アクティブテキストの整列/最大幅/縦書き/パス追従を設定し commitEdit する。 */
   setActiveTextLayout: (
-    patch: Pick<TextLayerData, 'align' | 'maxWidth' | 'vertical' | 'pathPoints'>,
+    patch: TextLayoutPatch,
   ) => void;
   addShapeLayer: (data?: Partial<ShapeData>) => void;
   addVectorLayer: (data?: Partial<VectorLayerData>) => void;
@@ -257,7 +267,7 @@ export const createEditableLayerSlice = <State extends EditableLayerState, Owner
   updateActiveTextLayer: (patch) => {
     const { doc } = get();
     const layer = activeLayer(doc);
-    if (!layer?.pixels || !layer.textData) return;
+    if (!layer?.pixels || !layer.textData || !validJapanesePatch(patch)) return;
 
     const textData = updateTextLayerData(layer.textData, patch);
     if ('scale' in patch && textData.scale !== layer.textData.scale) {
@@ -273,7 +283,7 @@ export const createEditableLayerSlice = <State extends EditableLayerState, Owner
   setActiveTextLayout: (patch) => {
     const { doc } = get();
     const layer = activeLayer(doc);
-    if (!layer?.pixels || !layer.textData) return;
+    if (!layer?.pixels || !layer.textData || !validJapanesePatch(patch)) return;
 
     // 純粋部分(TextLayerData 構築)を buildTextLayoutData に分離。
     const textData = buildTextLayoutData(layer.textData, patch);

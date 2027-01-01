@@ -1,3 +1,4 @@
+import { JapaneseTypesetControls } from './JapaneseTypesetControls';
 import { SelectionOptions } from './SelectionOptions';
 import { lazy, useId, useMemo, useState, type ReactNode } from 'react';
 import { hexToRgba, rgbaToHex } from '../../color/color';
@@ -238,6 +239,7 @@ export default function ToolPropertyPanel({ dock = 'left' }: { dock?: DockSide }
   const { dockOrder } = useFloatingPalettes();
   const [penStrokeWidth, setPenStrokeWidth] = useState(2);
   const activeLayer = s.doc.layers.find((layer) => layer.id === s.doc.activeLayerId);
+  const typesetHelp = useId();
   const activeTextData = activeLayer?.textData;
   const activeShapeData = activeLayer?.shapeData;
   const activeVectorData = activeLayer?.vectorData;
@@ -550,6 +552,7 @@ export default function ToolPropertyPanel({ dock = 'left' }: { dock?: DockSide }
               <h3>テキスト編集</h3>
               <label>文字
                 <textarea
+                  aria-describedby={typesetHelp}
                   value={activeTextData.text}
                   onChange={(e) => s.updateActiveTextLayer({ text: e.target.value })}
                 />
@@ -614,6 +617,11 @@ export default function ToolPropertyPanel({ dock = 'left' }: { dock?: DockSide }
                 />
                 縦書き
               </label>
+              <JapaneseTypesetControls key={activeLayer?.id} data={activeTextData}
+                change={japaneseTypeset => s.setActiveTextLayout({ japaneseTypeset })} />
+              <p id={typesetHelp} className="typeset-help">
+                ルビは｜漢字《かんじ》または漢字《かんじ》、縦中横は{'{{12}}'}。記号をそのまま表示するには直前に {'\\'} を入力します。
+              </p>
             </section>
           )}
 

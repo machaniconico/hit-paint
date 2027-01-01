@@ -1,6 +1,6 @@
 import { BLEND_MODES, type PaintDocument, type Layer } from '../types';
 import { fitsShapeVertexBudget, Smax } from '../vector/shape';
-import { validTextOptions } from './text-data';
+import { checkLayerTextOptions, validTextOptions } from './text-data';
 
 export interface ShapeSideRepair {
   pageId: string;
@@ -124,6 +124,7 @@ function toJSONValue(value: unknown): unknown {
 }
 
 export function encodeProjectValue(doc: PaintDocument): ProjectJSON {
+  checkLayerTextOptions(doc);
   const input = doc as unknown as Record<string, unknown>;
   const entries: [string, unknown][] = [['version', PROJECT_VERSION]];
 
@@ -292,6 +293,7 @@ export function serializeProject(doc: PaintDocument): string {
 }
 
 export function decodeProjectValue(value: unknown): PaintDocument {
+  checkLayerTextOptions(value);
   return validateProject(fromJSONValue(value));
 }
 

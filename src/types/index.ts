@@ -50,7 +50,22 @@ export type TextAlign = 'left' | 'center' | 'right' | 'justify';
 
 export type TextPathInput = VectorPath | PathPoint[];
 
+export type BoutenStyle =
+  | 'none' | 'sesame' | 'dot' | 'circle' | 'filled-circle' | 'triangle' | 'double-circle';
+
+export interface JapaneseTypesetOptions {
+  enabled?: boolean;
+  ruby?: boolean;
+  rubyScale?: number;
+  rubyOffsetPx?: number;
+  autoTatechuyoko?: boolean;
+  kinsoku?: boolean;
+  boutenStyle?: BoutenStyle;
+  maxColumnHeightPx?: number;
+}
+
 export interface TextLayerData {
+  japaneseTypeset?: JapaneseTypesetOptions;
   text: string;
   x: number;
   y: number;

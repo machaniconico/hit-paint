@@ -72,3 +72,32 @@ it('uses local font glyphs for Japanese text and preserves the layer color and m
     vi.unstubAllGlobals();
   }
 });
+
+it('allows emoji joiners and tags after a printable base while rejecting controls and spaces', async () => {
+  // Use a fresh scratch canvas independent of earlier text rendering.
+  vi.resetModules();
+  const fillText = vi.fn();
+  vi.stubGlobal('OffscreenCanvas', class {
+    getContext() {
+      return {
+        clearRect: vi.fn(),
+        fillText,
+        getImageData: () => new ImageData(5, 7),
+      };
+    }
+  });
+  try {
+    const { rasterizeNativeGlyph } = await import('../src/platform/browser/native-glyph');
+    const englandFlag = '🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}';
+    for (const char of ['👩🏽‍🚀', englandFlag]) {
+      expect(rasterizeNativeGlyph(char, 5, 7)).not.toBeNull();
+      expect(fillText).toHaveBeenCalledWith(char, 2.5, 3.5);
+    }
+    for (const char of ['\u200D', '\u{E0020}', ' ', 'A\n']) {
+      expect(rasterizeNativeGlyph(char, 5, 7)).toBeNull();
+    }
+  } finally {
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  }
+});

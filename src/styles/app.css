@@ -217,6 +217,7 @@ body {
 .panel label.check { display: flex; align-items: center; gap: 6px; }
 .panel input[type="range"] { width: 100%; }
 .panel input[type="number"], .panel select { width: 100%; }
+.text-edit .typeset-help { color: var(--studio-muted); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .text-edit textarea { width: 100%; min-height: 68px; resize: vertical; }
 .text-edit input[type="number"] { width: 100%; }
 .swatches { display: flex; gap: 4px; margin-top: 6px; flex-wrap: wrap; }
