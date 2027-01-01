@@ -101,6 +101,7 @@ export function stampTip(
     flipX?: boolean;
     /** 実際に走査するクリップ済み矩形をスタンプごとに通知する(任意)。 */
     onBounds?: StampBoundsReporter;
+    mapContribution?: import('./paper-texture').ContributionMapper;
     onContribution?: (index: number, alpha: number) => void;
   },
 ): void {
@@ -169,7 +170,7 @@ export function stampTip(
       const a = sampleAlpha ? sampleAlpha(sx, sy) : sampleTip(tip, sx, sy);
       if (a <= 0) continue;
 
-      const v = a * flow;
+      const v = opts.mapContribution ? opts.mapContribution(px, py, a * flow) : a * flow;
       const idx = py * cw + px;
       if (dense) {
         if (v > dense[idx]) dense[idx] = v;

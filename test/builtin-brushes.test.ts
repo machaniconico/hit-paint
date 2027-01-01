@@ -32,14 +32,19 @@ function expectFiniteNumbers(value: unknown, path: string): void {
 }
 
 describe('内蔵ブラシ', () => {
-  it('既存 ID を含む 30 種を正しいカテゴリに登録する', () => {
+  it('既存 ID を含む 33 種を正しいカテゴリに登録する', () => {
     const ids = BUILTIN_SUB_TOOLS.map(({ id }) => id);
-    expect(ids).toHaveLength(30);
-    expect(new Set(ids).size).toBe(30);
+    expect(ids).toHaveLength(33);
+    expect(new Set(ids).size).toBe(33);
     expect(ids).toEqual(expect.arrayContaining(EXISTING_IDS));
+    expect(ids.slice(-3)).toEqual(['ex-ribbon-stripe', 'ex-paper-dry', 'ex-multi-tip-cycle']);
+    const [stripe, paper, cycle] = BUILTIN_SUB_TOOLS.slice(-3).map(p => resolveSubToolBrushSettings(p.settings));
+    expect(stripe.ribbon?.texture.pixels).toHaveLength(16);
+    expect(paper.paperTexture?.data).toEqual(new Float32Array([1, 0.25, 0.5, 0.75]));
+    expect(cycle.multiTip?.tips.map(t => t.data.length)).toEqual([4, 4]);
     expect(['pen', 'pencil', 'brush', 'airbrush', 'eraser'].map((category) =>
       BUILTIN_SUB_TOOLS.filter((preset) => preset.category === category).length,
-    )).toEqual([7, 5, 10, 5, 3]);
+    )).toEqual([7, 5, 13, 5, 3]);
   });
 
   it('全種類を有限で有効なブラシ設定に解決する', () => {

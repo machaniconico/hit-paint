@@ -2,6 +2,7 @@
  * Phase B: CSP-class Sub-Tool Hierarchy & Preset Catalog.
  * Pure headless data & helpers (zero DOM dependencies).
  */
+import { texturePatch } from './normalize-brush-textures';
 import { normalizeWatercolor } from './watercolor';
 import { DEFAULT_BRUSH, type BrushSettings, type ToolId } from '../types';
 import { makeTexturedTip } from './brush-texture';
@@ -513,10 +514,30 @@ function pigmentTool(base: string, name: string, rim: boolean): SubToolPreset {
   };
 }
 
+const fixed = { ...DEFAULT_BRUSH, pressureSize: false, pressureOpacity: false };
 export const BUILTIN_SUB_TOOLS: readonly SubToolPreset[] = [
   ...standardTools,
   pigmentTool('csp-transparent-wc', '透明水彩（減法・境界）', true),
   pigmentTool('csp-impasto-round', '厚塗り丸筆（減法）', false),
+  {
+    id: 'ex-ribbon-stripe', name: '縞リボン', category: 'brush', tool: 'brush',
+    settings: { ...fixed, size: 14, ribbon: { colorMode: 'rgba', repeatPx: 12,
+      texture: { width: 2, height: 2, pixels: new Uint8ClampedArray([
+        196, 54, 70, 255, 245, 196, 90, 255, 92, 30, 87, 192, 230, 132, 64, 192,
+      ]) } } },
+  },
+  {
+    id: 'ex-paper-dry', name: '紙目のかすれ', category: 'brush', tool: 'brush',
+    settings: { ...fixed, size: 16, flow: 0.8, paperTexture: { width: 2, height: 2,
+      data: new Float32Array([1, 0.25, 0.5, 0.75]), mode: 'multiply', scale: 2, strength: 0.75, invert: false } },
+  },
+  {
+    id: 'ex-multi-tip-cycle', name: '交互スタンプ', category: 'brush', tool: 'brush',
+    settings: { ...fixed, size: 12, spacing: 0.8, multiTip: { mode: 'cycle', seed: 1, tips: [
+      { width: 2, height: 2, data: new Float32Array([1, 0, 1, 1]) },
+      { width: 2, height: 2, data: new Float32Array([0, 1, 1, 0]) },
+    ] } },
+  },
 ];
 
 export function filterSubToolsByCategory(
@@ -528,6 +549,7 @@ export function filterSubToolsByCategory(
 
 /** プリセット固有で、前回の選択から残留しうる項目(DEFAULT_BRUSH に無い任意項目)。 */
 const PRESET_SPECIFIC_KEYS: readonly (keyof BrushSettings)[] = [
+  'ribbon', 'paperTexture', 'multiTip',
   'tip', 'pressureSizeCurve', 'pressureFlowCurve', 'tipAngle', 'tipFollowStroke',
   'tipAngleJitter', 'tipScatter', 'tipScatterDensity', 'colorDynamics', 'waterColor',
   'waterColorMixMode', 'watercolorEdge', 'waterColorAmount', 'waterColorDensity', 'waterColorStretch',
@@ -543,10 +565,16 @@ export function resolveSubToolBrushSettings(settings: Partial<BrushSettings>): P
   return { ...reset, ...DEFAULT_BRUSH, ...sanitizeSettings(settings) };
 }
 
+const host = globalThis as {
+  crypto?: { randomUUID?(): string };
+  localStorage?: { getItem(key: string): string | null; setItem(key: string, value: string): void };
+};
+
 let customIdSeq = 0;
 
 /** 同一ミリ秒でも衝突しない ID。randomUUID が無い環境では時刻 + 連番へフォールバック。 */
 function generateCustomId(): string {
+  const { crypto } = host;
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return `custom_${crypto.randomUUID()}`;
   }
@@ -565,7 +593,7 @@ export function createCustomSubTool(
     category: 'custom',
     name: name.trim() || 'カスタムブラシ',
     tool,
-    settings: { ...settings },
+    settings: { ...settings, ...texturePatch(settings) },
   };
 }
 
@@ -580,11 +608,17 @@ const KNOWN_TOOL_IDS: Record<ToolId, true> = {
 };
 
 /** tip / dualBrush の Float32Array は JSON で壊れるため、タグ付き配列で往復させる。 */
-function f32Replacer(_key: string, value: unknown): unknown {
+function assetReplacer(_key: string, value: unknown): unknown {
+  if (value instanceof Uint8ClampedArray) return { __u8c: Array.from(value) };
   return value instanceof Float32Array ? { [F32_TAG]: Array.from(value) } : value;
 }
 
-function f32Reviver(_key: string, value: unknown): unknown {
+function assetReviver(_key: string, value: unknown): unknown {
+  if (isRecord(value) && '__u8c' in value) {
+    const bytes = value.__u8c;
+    return Object.keys(value).length === 1 && Array.isArray(bytes) && bytes.length <= 4 * 1024 * 1024
+      && bytes.every(b => Number.isInteger(b) && b >= 0 && b <= 255) ? Uint8ClampedArray.from(bytes) : value;
+  }
   const arr = (value as { [F32_TAG]?: unknown } | null)?.[F32_TAG];
   return Array.isArray(arr) && arr.every(isFiniteNumber) ? Float32Array.from(arr) : value;
 }
@@ -633,6 +667,7 @@ function isAlphaMask(data: unknown, width: unknown, height: unknown): data is Fl
 function sanitizeSettings(raw: unknown): Partial<BrushSettings> {
   const out: Partial<BrushSettings> = {};
   if (!isRecord(raw)) return out;
+  Object.assign(out, texturePatch(raw));
 
   for (const key of Object.keys(NUMERIC_BOUNDS) as (keyof typeof NUMERIC_BOUNDS)[]) {
     const value = raw[key];
@@ -689,10 +724,20 @@ function sanitizeSettings(raw: unknown): Partial<BrushSettings> {
 /** localStorage からカスタムサブツールを復元。未定義・破損・不正要素は無視して既定(空)へ回復する。 */
 export function loadCustomSubTools(): SubToolPreset[] {
   try {
-    if (typeof localStorage === 'undefined') return [];
-    const raw = localStorage.getItem(CUSTOM_SUB_TOOLS_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed: unknown = JSON.parse(raw, f32Reviver);
+    const raw = host.localStorage?.getItem(CUSTOM_SUB_TOOLS_STORAGE_KEY);
+    return raw ? decodeCustomSubTools(raw) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function encodeCustomSubTools(tools: readonly SubToolPreset[]): string {
+  return JSON.stringify(tools, assetReplacer);
+}
+
+export function decodeCustomSubTools(raw: string): SubToolPreset[] {
+  try {
+    const parsed: unknown = JSON.parse(raw, assetReviver);
     if (!Array.isArray(parsed)) return [];
     const taken = new Set(BUILTIN_SUB_TOOLS.map((b) => b.id));
     const result: SubToolPreset[] = [];
@@ -722,8 +767,9 @@ export function loadCustomSubTools(): SubToolPreset[] {
 /** カスタムサブツールを保存。保存できた時だけ true(非ブラウザ・容量超過・プライベートモードは false)。 */
 export function saveCustomSubTools(tools: readonly SubToolPreset[]): boolean {
   try {
-    if (typeof localStorage === 'undefined') return false;
-    localStorage.setItem(CUSTOM_SUB_TOOLS_STORAGE_KEY, JSON.stringify(tools, f32Replacer));
+    const { localStorage } = host;
+    if (!localStorage) return false;
+    localStorage.setItem(CUSTOM_SUB_TOOLS_STORAGE_KEY, encodeCustomSubTools(tools));
     return true;
   } catch {
     return false;
