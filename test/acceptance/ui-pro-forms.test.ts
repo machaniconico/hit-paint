@@ -303,7 +303,7 @@ describe('AC-01 Dark Graphite form controls', () => {
     const source = readFileSync('src/ui/palettes/ExStudioDock.tsx', 'utf8');
     const LABELS = [
       'EX Studio Dock', 'EX Studio を閉じる', 'EX Palettes', '手ブレ補正', '後補正', '水彩混色', 'スマート塗り有効',
-      '参照レイヤー', '隙間閉じ', '領域拡縮', 'ベクター消去モード', 'パース定規スナップ', 'ゆがみモード', '網形状',
+      '参照レイヤー', '隙間閉じ', '領域拡縮', 'ベクター消去モード', 'パース定規スナップ', '特殊定規の種類', '特殊定規スナップ', 'ゆがみモード', '網形状',
       '線数', '角度', 'トーン濃度', 'EX Blend Mode', 'サブビュー参照画像', '3D左腕', '3D右腕', '3D頭傾き',
       '3Dカメラ距離', '3D頭身', '3D肩幅', '3D接地影', '3Dオービットプレビュー', 'アニメFPS', 'コマ割りテンプレート',
       'コマ間隔', '枠線幅', '直接ハンドル表示', 'フキダシ形状', 'しっぽ形状', 'フキダシセリフ', 'マンガ書体',
@@ -311,9 +311,10 @@ describe('AC-01 Dark Graphite form controls', () => {
     ];
     for (const label of LABELS) expect(source, label).toContain(`aria-label="${label}"`);
     expect(source).toContain('aria-label={`混色 ${idx + 1}`}');
-    expect(source.match(/aria-label=/g)).toHaveLength(LABELS.length + 1);
-    expect(source.match(/<input\b/g)).toHaveLength(28);
-    expect(source.match(/<select\b/g)).toHaveLength(12);
+    expect(source).toContain('aria-label={label}');
+    expect(source.match(/aria-label=/g)).toHaveLength(LABELS.length + 2);
+    expect(source.match(/<input\b/g)).toHaveLength(30);
+    expect(source.match(/<select\b/g)).toHaveLength(13);
     expect(source).toContain('<StoryEditorPanel storyDrafts={storyDrafts} />');
     const story = readFileSync('src/ui/palettes/StoryEditorPanel.tsx', 'utf8');
     expect(story.match(/<input\b/g)).toHaveLength(2);

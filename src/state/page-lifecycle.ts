@@ -73,6 +73,7 @@ export function createPageLifecycle(set: SetAppState, get: GetAppState, deps: Pa
       doc,
       project,
       pageSession: state.pageSession + 1,
+      specialRuler: { enabled: false, spec: null },
       timeline,
       onionSkinEnabled: pageState?.onionSkinEnabled ?? false,
       symmetry: defaultSymmetry(doc.width, doc.height),

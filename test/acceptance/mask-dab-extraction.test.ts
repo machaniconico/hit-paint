@@ -20,7 +20,9 @@ const EXPECTED_EXPORTS = [
 
 const EXPECTED_STATE_KEYS = [
   'viewport', 'tool', 'brush', 'brushPresets', 'symmetry', 'dynamics', 'primary', 'secondary', 'liquifyMode',
-  'swatches', 'setTool', 'setBrush', 'importSutBrush', 'applyBrushPreset', 'setSymmetry', 'setDynamics',
+  'swatches', 'setTool', 'setBrush', 'importSutBrush', 'applyBrushPreset',
+  'specialRuler', 'perspSnapOn', 'setSpecialRulerSpec', 'setSpecialRulerEnabled', 'setPerspSnapOn',
+  'setSymmetry', 'setDynamics',
   'setPrimary', 'setSecondary', 'setLiquifyMode', 'swapColors', 'addSwatchAction', 'removeSwatchAction',
   'moveSwatchAction', 'selectSwatch', 'generateHarmony', 'activeLayerSwatches', 'setViewport', 'resetViewport',
   'quickMaskMode', 'quickMaskBuffer', 'toggleQuickMaskMode',

@@ -1,6 +1,7 @@
 import { texturePatch } from '../../engine/normalize-brush-textures';
 import { normalizeWatercolor } from '../../engine/watercolor';
 import { normalizePostCorrection } from '../../domain/stroke-post-correction';
+import { isValidStrokeCoord, MAX_STROKE_COORD } from '../../domain/stroke-coord';
 import type { SutBrushReadOptions } from '../../io/sut';
 import type {
   BrushSettings, PaintDocument, RGBA, ToolId, Viewport,
@@ -22,6 +23,7 @@ import {
   type BrushPreset,
   type BrushPresetLibrary,
 } from '../../engine/brush-presets';
+import type { RulerPoint, SpecialRulerSpec } from '../../domain/rulers/special-rulers';
 import type { SymmetryConfig } from '../../engine/symmetry';
 import type { DynamicsConfig } from '../../engine/brush-dynamics';
 
@@ -45,7 +47,37 @@ function defaultDynamics(): DynamicsConfig {
   };
 }
 
+export type SpecialRulerState = { enabled: boolean; spec: SpecialRulerSpec | null };
+
+const validRulerPoint = (p: RulerPoint) => isValidStrokeCoord(p?.x, p?.y);
+const inRange = (n: number, min: number, max: number) => Number.isFinite(n) && n >= min && n <= max;
+
+// Keep these checks aligned with isSpecialRulerSpec without loading the geometry module.
+function validSpecialRulerSpec(spec: SpecialRulerSpec): boolean {
+  switch (spec?.kind) {
+    case 'parallel':
+      return validRulerPoint(spec.origin) && Number.isFinite(spec.angleRad);
+    case 'radial':
+      return validRulerPoint(spec.center);
+    case 'concentric':
+      return validRulerPoint(spec.center) && inRange(spec.aspect, .1, 1)
+        && Number.isFinite(spec.angleRad) && inRange(spec.guideRadiusPx, 1, MAX_STROKE_COORD);
+    case 'focus':
+      return validRulerPoint(spec.center) && inRange(spec.outerRadiusPx, 0, MAX_STROKE_COORD)
+        && inRange(spec.innerRadiusPx, 0, spec.outerRadiusPx);
+    case 'curve':
+      return Array.isArray(spec.points) && spec.points.length === 4 && [...spec.points].every(validRulerPoint);
+    default:
+      return false;
+  }
+}
+
 export interface ToolSlice {
+  specialRuler: SpecialRulerState;
+  perspSnapOn: boolean;
+  setSpecialRulerSpec(spec: SpecialRulerSpec | null): void;
+  setSpecialRulerEnabled(enabled: boolean, spec?: SpecialRulerSpec | null): void;
+  setPerspSnapOn(enabled: boolean): void;
   viewport: Viewport;
   tool: ToolId;
   brush: BrushSettings;
@@ -138,7 +170,34 @@ export const createToolSlice = (set: ToolSet, get: ToolGet): ToolSlice => ({
     if (!preset) return;
     set((state) => ({ brush: applyPresetSettings(state.brush, preset.settings) }));
   },
-  setSymmetry: (patch) => set({ symmetry: { ...get().symmetry, ...patch } }),
+  specialRuler: { enabled: false, spec: null },
+  perspSnapOn: false,
+  setSpecialRulerSpec: spec => {
+    if (spec !== null && !validSpecialRulerSpec(spec)) return;
+    set(s => ({
+      specialRuler: { spec, enabled: !!spec && s.specialRuler.enabled },
+    }));
+  },
+  setSpecialRulerEnabled: (enabled, spec = get().specialRuler.spec) => {
+    if (spec !== null && !validSpecialRulerSpec(spec)) return;
+    set(s => ({
+      specialRuler: { spec, enabled: enabled && !!spec },
+      ...(enabled && spec && { perspSnapOn: false, symmetry: { ...s.symmetry, mode: 'none' as const } }),
+    }));
+  },
+  setPerspSnapOn: perspSnapOn => set(s => ({
+    perspSnapOn,
+    ...(perspSnapOn && {
+      specialRuler: { ...s.specialRuler, enabled: false },
+      symmetry: { ...s.symmetry, mode: 'none' as const },
+    }),
+  })),
+  setSymmetry: patch => set(s => ({
+    symmetry: { ...s.symmetry, ...patch },
+    ...(patch.mode && patch.mode !== 'none' && {
+      specialRuler: { ...s.specialRuler, enabled: false }, perspSnapOn: false,
+    }),
+  })),
   setDynamics: (patch) => set({ dynamics: { ...get().dynamics, ...patch } }),
   setPrimary: (c) => set({ primary: c }),
   setSecondary: (c) => set({ secondary: c }),

@@ -31,7 +31,9 @@ import type { AutoActionSet } from '../../domain/workflow/auto-action';
 import type { AssetItem } from '../../domain/workflow/asset-library';
 import type { VectorEraserMode } from '../../vector/vector-eraser';
 import type { TimelapseRecorder } from '../../domain/workflow/timelapse';
-import { registerCanvasRulerBridge } from '../Canvas';
+import type { RulerPoint, SpecialRulerSpec, SpecialRulerLock, SpecialRulerKind } from '../../domain/rulers/special-rulers';
+import { isValidStrokeCoord } from '../../domain/stroke-coord';
+import { registerCanvasRulerBridge, type CanvasRulerStroke } from '../Canvas';
 import { downloadBlob } from '../../io/files';
 import { isValidPageSize } from '../../io/book';
 import { loadHitbookAtomic, prepareHitbookSave, savePreparedHitbookAtomic } from '../../io/opfs-storage';
@@ -289,6 +291,122 @@ interface SubViewReference {
   readonly canvas: HTMLCanvasElement;
 }
 
+type SpecialModule = typeof import('../../domain/rulers/special-rulers');
+const rulerNames = { parallel: '平行線', radial: '放射線', concentric: '同心円', focus: '集中線', curve: '曲線' };
+const turn = Math.PI * 2;
+const redrawRulers = () => useStore.setState(s => ({ previewRev: s.previewRev + 1 }));
+
+function drawSpecial(ctx: CanvasRenderingContext2D, w: number, h: number, zoom: number,
+  s: SpecialRulerSpec, lock?: SpecialRulerLock) {
+  const c = s.kind === 'parallel' ? s.origin : s.kind === 'curve' ? s.points[0] : s.center;
+  const extent = Math.hypot(w, h) + Math.hypot(c.x, c.y);
+  const line = (p: RulerPoint, u: RulerPoint, from: number, to: number) => {
+    ctx.moveTo(p.x + from * u.x, p.y + from * u.y);
+    ctx.lineTo(p.x + to * u.x, p.y + to * u.y);
+  };
+  ctx.save();
+  ctx.strokeStyle = lock ? '#7c3aed' : 'rgba(124,58,237,.55)';
+  ctx.lineWidth = (lock ? 1.75 : 1) / zoom;
+  ctx.beginPath();
+  if (s.kind === 'parallel') {
+    const p = lock?.kind === 'parallel' ? lock.anchor : c;
+    const span = extent + Math.hypot(p.x, p.y);
+    line(p, { x: Math.cos(s.angleRad), y: Math.sin(s.angleRad) }, -span, span);
+  } else if (s.kind === 'curve') {
+    const [a, b, d, e] = s.points;
+    ctx.moveTo(a.x, a.y);
+    ctx.bezierCurveTo(b.x, b.y, d.x, d.y, e.x, e.y);
+  } else if (s.kind === 'concentric') {
+    const radii = lock?.kind === 'concentric' ? [lock.a] : [1, 2, 3].map(i => i * s.guideRadiusPx);
+    for (const a of radii) {
+      ctx.moveTo(c.x + a * Math.cos(s.angleRad), c.y + a * Math.sin(s.angleRad));
+      ctx.ellipse(c.x, c.y, a, a * s.aspect, s.angleRad, 0, turn);
+    }
+  } else {
+    const [from, to] = s.kind === 'focus' ? [s.innerRadiusPx, s.outerRadiusPx] : [0, extent];
+    if (lock?.kind === 'focus' || lock?.kind === 'radial') {
+      if (lock.ray) line(c, lock.ray, from, to);
+    } else {
+      for (let i = 0; i < 16; i++) {
+        const angle = turn * i / 16;
+        line(c, { x: Math.cos(angle), y: Math.sin(angle) }, from, to);
+      }
+      if (s.kind === 'focus') for (const r of [from, to]) {
+        ctx.moveTo(c.x + r, c.y);
+        ctx.arc(c.x, c.y, r, 0, turn);
+      }
+    }
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+function specialStroke(mod: SpecialModule, spec: SpecialRulerSpec, raw: RulerPoint): CanvasRulerStroke | undefined {
+  const start = mod.beginSpecialRulerStroke(spec, raw);
+  if (!start?.point) return undefined;
+  const project = (state: { lock: SpecialRulerLock }) => (pt: RulerPoint) => {
+    const next = mod.snapSpecialRulerPoint(spec, state.lock, pt);
+    state.lock = next.lock;
+    return next.point;
+  };
+  return {
+    start: start.point, snap: project(start), forkPreview: () => project({ lock: start.lock }),
+    drawGuide: (ctx, w, h, z) => drawSpecial(ctx, w, h, z, spec, start.lock),
+  };
+}
+
+function SpecialCard({ mod, place, placing }: {
+  mod: SpecialModule; place(spec: SpecialRulerSpec): void; placing: boolean;
+}) {
+  const { spec, enabled } = useStore(s => s.specialRuler);
+  const { doc, setSpecialRulerEnabled, setSpecialRulerSpec } = useStore.getState();
+  const defaults = (kind: SpecialRulerKind) => mod.createDefaultSpecialRuler(kind, doc.width, doc.height);
+  const current = spec ?? defaults('parallel');
+  // Keep partial input (such as "0." for aspect) until the user leaves the field.
+  const [draft, setDraft] = useState<{ label: string; text: string }>();
+  const field = (label: string, value: number, patch: (v: number) => SpecialRulerSpec) => (
+    <label className="ex-row ex-row-value">
+      <span style={{ width: '8em' }}>{label}</span>
+      <input type="number" className="tabular-nums" step="any" aria-label={label}
+        value={draft?.label === label ? draft.text : Number(value.toFixed(5))}
+        onBlur={() => setDraft(undefined)} onChange={e => {
+          setDraft({ label, text: e.currentTarget.value });
+          const next = patch(e.currentTarget.valueAsNumber);
+          if (mod.isSpecialRulerSpec(next)) setSpecialRulerSpec(next);
+        }} />
+    </label>
+  );
+  return <div className="ex-card">
+    <h4>特殊定規</h4>
+    <label className="ex-row">
+      <span style={{ flex: '0 0 8em' }}>種類</span>
+      <select aria-label="特殊定規の種類" value={current.kind}
+        onChange={e => setSpecialRulerSpec(defaults(e.target.value as SpecialRulerKind))}>
+        {Object.entries(rulerNames).map(([kind, name]) => <option key={kind} value={kind}>{name}</option>)}
+      </select>
+    </label>
+    <label className="ex-row">
+      <span>特殊定規スナップ</span>
+      <input type="checkbox" aria-label="特殊定規スナップ" checked={enabled} onChange={e => setSpecialRulerEnabled(e.target.checked, current)} />
+    </label>
+    {'angleRad' in current && field('定規の角度 (°)', current.angleRad * 360 / turn,
+      v => ({ ...current, angleRad: ((v % 360 + 360) % 360) * turn / 360 }))}
+    {current.kind === 'concentric' && <>
+      {field('縦横比', current.aspect, aspect => ({ ...current, aspect }))}
+      {field('ガイド半径 (px)', current.guideRadiusPx, guideRadiusPx => ({ ...current, guideRadiusPx }))}
+    </>}
+    {current.kind === 'focus' && <>
+      {field('内半径 (px)', current.innerRadiusPx, innerRadiusPx => ({ ...current, innerRadiusPx }))}
+      {field('外半径 (px)', current.outerRadiusPx, outerRadiusPx => ({ ...current, outerRadiusPx }))}
+    </>}
+    <div className="ex-row" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr' }}>
+      <button type="button" className={placing ? 'ex-btn primary' : 'ex-btn'} aria-pressed={placing}
+        onClick={() => place(current)}>{placing ? '配置を取消' : '配置'}</button>
+      <button type="button" className="ex-btn" onClick={() => setSpecialRulerSpec(defaults(current.kind))}>リセット</button>
+    </div>
+  </div>;
+}
+
 export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   // 保存済みレイアウトから初期プリセット/タブを復元(不正値は loadWorkspaceLayout が既定へ回復)
   const [workspacePreset, setWorkspacePreset] = useState<WorkspacePresetId>(() => loadWorkspaceLayout().presetId);
@@ -346,7 +464,51 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   const panelsRef = useRef<RectPanel[]>([]);
 
   // Perspective Ruler Snap & 3D Mannequin / OBJ Mesh
-  const [perspSnapOn, setPerspSnapOn] = useState(false);
+  const perspSnapOn = useStore(s => s.perspSnapOn);
+  const setPerspSnapOn = useStore(s => s.setPerspSnapOn);
+  const special = useStore(s => s.specialRuler);
+  const specialMod = useRef<SpecialModule>();
+  const bridgeModules = useRef<{
+    smartFill?: typeof import('../../tools/smart-fill');
+    vectorEraser?: typeof import('../../vector/vector-eraser');
+    pressureVector?: typeof import('../../vector/pressure-vector');
+    canvasHandles?: typeof import('../../domain/canvas-handles');
+    panelLayout?: typeof import('../../domain/manga/panel-auto-layout');
+    balloonRenderer?: typeof import('./balloon-render');
+    perspective?: typeof import('../../domain/scene3d/perspective-ruler');
+  }>({});
+  const [ready, setReady] = useState(false);
+  const placement = useRef<typeof special>();
+  const [placing, setPlacing] = useState(false);
+  const syncRequest = useRef(0);
+  const needSpecial = activeTab === 'tool' || special.enabled;
+  useEffect(() => {
+    if (!needSpecial || specialMod.current) return;
+    let alive = true;
+    void import('../../domain/rulers/special-rulers').then(mod => {
+      if (!alive) return;
+      specialMod.current = mod;
+      setReady(true);
+      redrawRulers();
+    }).catch(error => { if (alive) reportImportError(error); });
+    return () => { alive = false; };
+  }, [needSpecial]);
+  useEffect(() => {
+    const unsubscribe = useStore.subscribe((s, prev) => {
+      if (s.pageSession !== prev.pageSession || (prev.perspSnapOn && !s.perspSnapOn)) syncRequest.current++;
+      if (s.specialRuler !== prev.specialRuler || s.perspSnapOn !== prev.perspSnapOn) {
+        placement.current = undefined;
+        setPlacing(false);
+      }
+    });
+    return () => {
+      unsubscribe();
+      syncRequest.current++;
+      const state = useStore.getState();
+      if (state.specialRuler.enabled) state.setSpecialRulerEnabled(false);
+      if (state.perspSnapOn) state.setPerspSnapOn(false);
+    };
+  }, []);
   const [perspCamera, setPerspCamera] = useState<Pick<Camera3DSpec, 'yawDeg' | 'pitchDeg' | 'fovYDeg'>>({
     yawDeg: 30, pitchDeg: -10, fovYDeg: 45,
   });
@@ -417,14 +579,16 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   const [colorHistory, setColorHistory] = useState<RGBA[]>([]);
   const [statusMsg, setStatusMsg] = useState('EX Studio Ready');
   const syncPerspectiveRuler = () => {
+    const request = ++syncRequest.current;
+    setPerspSnapOn(true);
     const { width, height } = useStore.getState().doc;
     void import('../../domain/scene3d/perspective-ruler').then(({ mannequinCameraToRulerSpec }) => {
+      if (request !== syncRequest.current || !useStore.getState().perspSnapOn) return;
       const { yawDeg, pitchDeg, fovYDeg } = mannequinCameraToRulerSpec(mannequinCamera, width, height);
       setPerspCamera({ yawDeg, pitchDeg, fovYDeg });
-      setPerspSnapOn(true);
       const { camYawDeg, camPitchDeg, camFovDeg } = mannequinCamera;
       setStatusMsg(`3Dカメラをパース定規へ同期 (${camYawDeg}° / ${camPitchDeg}° / FOV ${camFovDeg}°)`);
-    }).catch(reportImportError);
+    }).catch(error => { if (request === syncRequest.current) reportImportError(error); });
   };
 
   const doc = useStore((s) => s.doc);
@@ -581,253 +745,333 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
       }
     };
 
-    let smartFillFn: typeof import('../../tools/smart-fill').floodFillAdvanced | null = null;
-    let vectorEraseFn: typeof import('../../vector/vector-eraser').eraseVectorLayer | null = null;
-    let rasterizeVecFn: typeof import('../../vector/pressure-vector').rasterizeVectorLayerWithPressure | null = null;
+    const modules = bridgeModules.current;
+    const buildRuler = (widthPx: number, heightPx: number) => modules.perspective?.buildPerspectiveRuler({
+      widthPx, heightPx, ...perspCamera, rollDeg: 0, orthographic: false,
+    });
 
-    void Promise.all([
-      import('../../tools/smart-fill'),
-      import('../../vector/vector-eraser'),
-      // 筆圧/不透明度付きの点を反映する再ラスタライズ(読み込みで製品経路にも登録される)
-      import('../../vector/pressure-vector'),
-      import('../../domain/canvas-handles'),
-      import('../../domain/manga/panel-auto-layout'),
-      import('./balloon-render'),
-      perspSnapOn ? import('../../domain/scene3d/perspective-ruler') : Promise.resolve(null),
-    ]).then(([sf, ve, vl, ch, pal, { renderBalloonWithText }, pr]) => {
-      if (cancelled) return;
-      smartFillFn = sf.floodFillAdvanced;
-      vectorEraseFn = ve.eraseVectorLayer;
-      rasterizeVecFn = vl.rasterizeVectorLayerWithPressure;
-      const buildRuler = (widthPx: number, heightPx: number) => pr?.buildPerspectiveRuler({
-        widthPx, heightPx, ...perspCamera, rollDeg: 0, orthographic: false,
-      });
+    const currentSpec = () => {
+      const { enabled, spec } = useStore.getState().specialRuler;
+      return enabled && specialMod.current?.isSpecialRulerSpec(spec) ? spec : null;
+    };
+    let drag: { initial: SpecialRulerSpec; latest: typeof special; dx: number; dy: number } | undefined;
+    const collectHandles = () => {
+      const { canvasHandles, panelLayout, pressureVector, balloonRenderer } = modules;
+      const handles: CanvasHandle[] = [];
+      if (!handlesVisible || !canvasHandles) return { handles };
+      if (panelLayout && pressureVector && panelsRef.current.length > 1) {
+        handles.push(...canvasHandles.extractPanelGutterHandles(panelsRef.current, panelGutter));
+      }
+      const { doc } = useStore.getState();
+      const layer = doc.layers.find((item) => item.id === doc.activeLayerId);
+      const balloon = !balloonRenderer || layer?.locked ? undefined : layer?.balloonData;
+      if (balloon) handles.push(...canvasHandles.extractBalloonHandles(balloon));
+      return { handles, balloon };
+    };
+    const hitHandle = (x: number, y: number) => {
+      const { canvasHandles } = modules;
+      if (!canvasHandles) return null;
+      const spec = currentSpec();
+      const hit = handlesVisible && spec && canvasHandles.hitTestCanvasHandles(
+        canvasHandles.extractSpecialRulerHandles(spec), x, y, 14 / useStore.getState().viewport.zoom);
+      return hit || canvasHandles.hitTestCanvasHandles(collectHandles().handles, x, y, 14);
+    };
+    let hoveredHandleId: string | undefined;
 
-      const collectHandles = () => {
-        const handles: CanvasHandle[] = [];
-        if (!handlesVisible) return { handles };
-        if (panelsRef.current.length > 1) {
-          handles.push(...ch.extractPanelGutterHandles(panelsRef.current, panelGutter));
+    registerCanvasRulerBridge({
+      beginStroke: (start, tool) => {
+        const { perspective } = modules;
+        const spec = currentSpec();
+        if (spec && (tool === 'brush' || tool === 'eraser')) return specialStroke(specialMod.current!, spec, start);
+        const { doc, perspSnapOn } = useStore.getState();
+        const ruler = perspSnapOn && buildRuler(doc.width, doc.height);
+        if (!perspective || !ruler) return null;
+        const project = (state: { axis: typeof lockedAxis }) => (pt: RulerPoint) => {
+          const { snapped, axis } = perspective.snapPointToPerspectiveRuler(ruler, start, pt, state.axis);
+          if (!isValidStrokeCoord(snapped.x, snapped.y)) return null;
+          state.axis = axis;
+          return snapped;
+        };
+        const state = { axis: null };
+        return { start, snap: project(state), forkPreview: () => project({ ...state }) };
+      },
+      snapPoint: (anchor, pt) => {
+        if (!anchor) {
+          lockedAxis = null;
+          return pt;
         }
-        const { doc } = useStore.getState();
-        const layer = doc.layers.find((item) => item.id === doc.activeLayerId);
-        const balloon = layer?.locked ? undefined : layer?.balloonData;
-        if (balloon) handles.push(...ch.extractBalloonHandles(balloon));
-        return { handles, balloon };
-      };
-      const hitHandle = (x: number, y: number) => ch.hitTestCanvasHandles(collectHandles().handles, x, y, 14);
-      let hoveredHandleId: string | undefined;
-
-      registerCanvasRulerBridge({
-        snapPoint: pr
-          ? (anchor, pt) => {
-              if (!anchor) {
-                lockedAxis = null;
-                return pt;
-              }
-              const { width, height } = useStore.getState().doc;
-              const ruler = buildRuler(width, height)!;
-              const res = pr.snapPointToPerspectiveRuler(ruler, anchor, pt, lockedAxis);
-              lockedAxis = res.axis;
-              return res.snapped;
-            }
-          : undefined,
-        drawOverlay: (ctx, w, h, zoom) => {
-          const ruler = buildRuler(w, h);
-          if (pr && ruler) {
-            const horizon = pr.clipLineToRect(ruler.horizonLine, w, h);
-            ctx.save();
-            if (horizon) {
-              ctx.lineWidth = 1.5 / zoom;
-              ctx.strokeStyle = '#7c3aed';
-              ctx.setLineDash([4 / zoom, 4 / zoom]);
-              const [start, end] = horizon;
-              ctx.beginPath();
+        const { doc, perspSnapOn } = useStore.getState();
+        const { perspective } = modules;
+        const ruler = perspSnapOn && buildRuler(doc.width, doc.height);
+        if (!perspective || !ruler) return pt;
+        const res = perspective.snapPointToPerspectiveRuler(ruler, anchor, pt, lockedAxis);
+        lockedAxis = res.axis;
+        return res.snapped;
+      },
+      drawOverlay: (ctx, w, h, zoom) => {
+        const { canvasHandles, perspective } = modules;
+        const ruler = useStore.getState().perspSnapOn && buildRuler(w, h);
+        if (perspective && ruler) {
+          const horizon = perspective.clipLineToRect(ruler.horizonLine, w, h);
+          ctx.save();
+          if (horizon) {
+            ctx.lineWidth = 1.5 / zoom;
+            ctx.strokeStyle = '#7c3aed';
+            ctx.setLineDash([4 / zoom, 4 / zoom]);
+            const [start, end] = horizon;
+            ctx.beginPath();
+            ctx.moveTo(start.x, start.y);
+            ctx.lineTo(end.x, end.y);
+            ctx.stroke();
+          }
+          // Symmetric 4-quadrant + center anchors keep guides balanced across all 3 axes.
+          const anchors = [
+            { x: w * 0.2, y: h * 0.25 },
+            { x: w * 0.8, y: h * 0.25 },
+            { x: w * 0.5, y: h * 0.5 },
+            { x: w * 0.2, y: h * 0.75 },
+            { x: w * 0.8, y: h * 0.75 },
+          ];
+          const axisColors = { x: '#7c3aed', y: '#0d9488', z: '#2563eb' };
+          ctx.lineWidth = 1.25 / zoom;
+          ctx.setLineDash([]);
+          const r = 4 / zoom;
+          for (const vp of ruler.vanishingPoints) {
+            ctx.strokeStyle = axisColors[vp.axis];
+            ctx.globalAlpha = 0.85;
+            ctx.beginPath();
+            for (const anchor of anchors) {
+              const { dx, dy } = perspective.rayDirectionToVP(anchor, vp);
+              const segment = perspective.clipLineToRect({ a: -dy, b: dx, c: dy * anchor.x - dx * anchor.y }, w, h);
+              if (!segment) continue;
+              const [start, end] = segment;
               ctx.moveTo(start.x, start.y);
               ctx.lineTo(end.x, end.y);
-              ctx.stroke();
             }
-            // Symmetric 4-quadrant + center anchors keep guides balanced across all 3 axes.
-            const anchors = [
-              { x: w * 0.2, y: h * 0.25 },
-              { x: w * 0.8, y: h * 0.25 },
-              { x: w * 0.5, y: h * 0.5 },
-              { x: w * 0.2, y: h * 0.75 },
-              { x: w * 0.8, y: h * 0.75 },
-            ];
-            const axisColors = { x: '#7c3aed', y: '#0d9488', z: '#2563eb' };
-            ctx.lineWidth = 1.25 / zoom;
-            ctx.setLineDash([]);
-            const r = 4 / zoom;
-            for (const vp of ruler.vanishingPoints) {
-              ctx.strokeStyle = axisColors[vp.axis];
-              ctx.globalAlpha = 0.85;
-              ctx.beginPath();
-              for (const anchor of anchors) {
-                const { dx, dy } = pr.rayDirectionToVP(anchor, vp);
-                const segment = pr.clipLineToRect({ a: -dy, b: dx, c: dy * anchor.x - dx * anchor.y }, w, h);
-                if (!segment) continue;
-                const [start, end] = segment;
-                ctx.moveTo(start.x, start.y);
-                ctx.lineTo(end.x, end.y);
-              }
-              ctx.stroke();
+            ctx.stroke();
 
-              const { x, y } = vp;
-              if (vp.w === 1 && x >= 0 && x <= w && y >= 0 && y <= h) {
-                ctx.globalAlpha = 1;
-                ctx.beginPath();
-                ctx.moveTo(x + r, y);
-                ctx.arc(x, y, r, 0, Math.PI * 2);
-                ctx.moveTo(x - r, y);
-                ctx.lineTo(x + r, y);
-                ctx.moveTo(x, y - r);
-                ctx.lineTo(x, y + r);
-                ctx.stroke();
-              }
-            }
-            ctx.restore();
-          }
-          const { handles, balloon } = collectHandles();
-          if (handles.length > 0 && typeof ctx.arc === 'function') {
-            ctx.save();
-            const r = 6 / zoom;
-            ctx.lineWidth = 1.5 / zoom;
-            for (const hd of handles) {
+            const { x, y } = vp;
+            if (vp.w === 1 && x >= 0 && x <= w && y >= 0 && y <= h) {
+              ctx.globalAlpha = 1;
               ctx.beginPath();
-              // Keep the text behind a tail tip readable when its marker overlaps the body.
-              const tailOverBody = hd.kind === 'balloon-tail' && balloon
-                && Math.abs(hd.x - balloon.cx) <= balloon.rx + r
-                && Math.abs(hd.y - balloon.cy) <= balloon.ry + r;
-              const gutterWithBalloon = hd.kind === 'panel-gutter' && Boolean(balloon);
-              if (hd.kind === 'balloon-center' || tailOverBody || gutterWithBalloon) {
-                const highlighted = (draggingHandleRef.current?.id ?? hoveredHandleId) === hd.id;
-                ctx.save();
-                ctx.lineWidth = (highlighted ? 1.5 : 1) / zoom;
-                ctx.strokeStyle = gutterWithBalloon ? '#38bdf8' : '#c65a1b';
-                ctx.globalAlpha = highlighted ? 0.95 : 0.45;
-                ctx.arc(hd.x, hd.y, hd.kind === 'balloon-center' ? 8 / zoom : r, 0, Math.PI * 2);
-                ctx.stroke();
-                ctx.restore();
-                continue;
-              }
-              ctx.arc(hd.x, hd.y, r, 0, Math.PI * 2);
-              ctx.fillStyle = hd.kind === 'panel-gutter' ? '#38bdf8' : '#fb923c';
-              ctx.fill();
-              ctx.strokeStyle = '#ffffff';
+              ctx.moveTo(x + r, y);
+              ctx.arc(x, y, r, 0, Math.PI * 2);
+              ctx.moveTo(x - r, y);
+              ctx.lineTo(x + r, y);
+              ctx.moveTo(x, y - r);
+              ctx.lineTo(x, y + r);
               ctx.stroke();
             }
-            ctx.restore();
           }
-        },
-        hoverHandle: (point) => {
-          if (draggingHandleRef.current) return false;
-          const hit = point && hitHandle(point.x, point.y);
-          const next = hit?.id;
-          if (next === hoveredHandleId) return false;
-          hoveredHandleId = next;
+          ctx.restore();
+        }
+        const { handles, balloon } = collectHandles();
+        const spec = currentSpec();
+        if (spec) {
+          drawSpecial(ctx, w, h, zoom, spec);
+          if (handlesVisible && canvasHandles) handles.push(...canvasHandles.extractSpecialRulerHandles(spec));
+        }
+        if (handles.length > 0 && typeof ctx.arc === 'function') {
+          ctx.save();
+          const r = 6 / zoom;
+          ctx.lineWidth = 1.5 / zoom;
+          for (const hd of handles) {
+            ctx.beginPath();
+            // Keep the text behind a tail tip readable when its marker overlaps the body.
+            const tailOverBody = hd.kind === 'balloon-tail' && balloon
+              && Math.abs(hd.x - balloon.cx) <= balloon.rx + r
+              && Math.abs(hd.y - balloon.cy) <= balloon.ry + r;
+            const gutterWithBalloon = hd.kind === 'panel-gutter' && Boolean(balloon);
+            if (hd.kind === 'balloon-center' || tailOverBody || gutterWithBalloon) {
+              const highlighted = (draggingHandleRef.current?.id ?? hoveredHandleId) === hd.id;
+              ctx.save();
+              ctx.lineWidth = (highlighted ? 1.5 : 1) / zoom;
+              ctx.strokeStyle = gutterWithBalloon ? '#38bdf8' : '#c65a1b';
+              ctx.globalAlpha = highlighted ? 0.95 : 0.45;
+              ctx.arc(hd.x, hd.y, hd.kind === 'balloon-center' ? 8 / zoom : r, 0, Math.PI * 2);
+              ctx.stroke();
+              ctx.restore();
+              continue;
+            }
+            const special = hd.kind.startsWith('special-');
+            const highlighted = (draggingHandleRef.current?.id ?? hoveredHandleId) === hd.id;
+            ctx.arc(hd.x, hd.y, special && highlighted ? r * 1.3 : r, 0, Math.PI * 2);
+            ctx.fillStyle = special ? '#7c3aed' : hd.kind === 'panel-gutter' ? '#38bdf8' : '#fb923c';
+            ctx.fill();
+            ctx.strokeStyle = '#ffffff';
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+      },
+      hoverHandle: (point) => {
+        if (draggingHandleRef.current) return false;
+        const hit = point && hitHandle(point.x, point.y);
+        const next = hit?.id;
+        if (next === hoveredHandleId) return false;
+        hoveredHandleId = next;
+        return true;
+      },
+      onHandle: (phase, x, y) => {
+        if (cancelled) return false;
+        const { canvasHandles, panelLayout, pressureVector, balloonRenderer } = modules;
+        const renderBalloonWithText = balloonRenderer?.renderBalloonWithText;
+        const state = useStore.getState();
+        const spec = currentSpec();
+        if (phase === 'down') {
+          if (spec && placement.current === state.specialRuler) {
+            placement.current = undefined;
+            setPlacing(false);
+            let next: SpecialRulerSpec;
+            if (spec.kind === 'curve') {
+              const [a, b, c, d] = spec.points;
+              const move = (p: RulerPoint) => ({ x: x + (p.x - a.x), y: y + (p.y - a.y) });
+              next = { ...spec, points: [{ x, y }, move(b), move(c), move(d)] };
+            } else {
+              next = spec.kind === 'parallel' ? { ...spec, origin: { x, y } } : { ...spec, center: { x, y } };
+            }
+            if (specialMod.current?.isSpecialRulerSpec(next)) state.setSpecialRulerSpec(next);
+            return true;
+          }
+          if (!canvasHandles) return false;
+          const hit = hitHandle(x, y);
+          if (!hit) return false;
+          if (spec && hit.kind.startsWith('special-')) {
+            drag = { initial: spec, latest: state.specialRuler, dx: hit.x - x, dy: hit.y - y };
+          }
+          draggingHandleRef.current = hit;
           return true;
-        },
-        onHandle: (phase, x, y) => {
-          if (phase === 'down') {
-            const hit = hitHandle(x, y);
-            if (!hit) return false;
-            draggingHandleRef.current = hit;
-            return true;
-          }
-          if (phase === 'move') {
-            const active = draggingHandleRef.current;
-            if (!active) return false;
-            const s = useStore.getState();
-            if (active.kind === 'panel-gutter' && panelLayerId) {
-              const nextPanels = ch.dragPanelGutterHandle(panelsRef.current, active, x, y, panelGutter);
-              const layer = s.doc.layers.find((l) => l.id === panelLayerId);
-              if (layer?.pixels && !layer.locked && s.doc.id === doc.id) {
-                const vectorData = panelVectors(nextPanels.map((panel) => pal.rectPanelToPolygon(panel)));
-                const pixels = vl.rasterizeVectorLayerWithPressure(vectorData, s.doc.width, s.doc.height);
-                s.setLayerProps(layer.id, { vectorData, pixels });
-                panelsRef.current = nextPanels;
+        }
+        if (!canvasHandles) return false;
+        if (drag) {
+          if (state.specialRuler === drag.latest && spec && draggingHandleRef.current) {
+            if (phase === 'move') {
+              const next = canvasHandles.dragSpecialRulerHandle(spec, draggingHandleRef.current, x + drag.dx, y + drag.dy);
+              if (next !== spec && specialMod.current?.isSpecialRulerSpec(next)) {
+                state.setSpecialRulerSpec(next);
+                drag.latest = useStore.getState().specialRuler;
               }
               return true;
             }
-            const layer = s.doc.layers.find((item) => item.id === s.doc.activeLayerId);
-            const frameId = s.timeline.frames[s.timeline.currentIndex]?.id;
-            if (layer?.pixels && layer.balloonData && !layer.locked && frameId
-              && (!balloonDrag || balloonDrag.frameId === frameId)
-              && active.id.startsWith(`${layer.balloonData.id}:`) && s.doc.id === doc.id) {
-              balloonDrag ??= { before: layer, frameId };
-              const next = ch.dragBalloonHandle(layer.balloonData, active, x, y);
-              const { fontFamily } = layer.balloonData;
-              const balloonData = { ...next, fontFamily };
-              const pixels = renderBalloonWithText(balloonData, s.doc.width, s.doc.height, fontFamily);
-              s.setLayerProps(layer.id, { pixels, balloonData });
-            }
-            return true;
+            if (phase === 'cancel') state.setSpecialRulerSpec(drag.initial);
           }
-          if (phase === 'up') {
-            if (!draggingHandleRef.current) return false;
-            draggingHandleRef.current = null;
-            finishBalloonDrag();
-            setStatusMsg('ハンドル操作を確定しました');
-            return true;
-          }
-          return false;
-        },
-        onFillAt: smartFillOn
-          ? (x, y) => {
-              if (!smartFillFn) return false;
-              const s = useStore.getState();
-              const target = s.doc.layers.find((l) => l.id === s.doc.activeLayerId);
-              if (!target?.pixels || target.locked || !target.visible) return false;
-              const refLayer = s.doc.layers.find((l) => l.isReference && l.pixels);
-              if (!refLayer && gapClosePx === 0 && areaScalingPx === 0) return false;
-              const before = target.pixels.slice();
-              const painted = smartFillFn(
-                target.pixels,
-                refLayer?.pixels ?? null,
-                s.doc.width,
-                s.doc.height,
-                x,
-                y,
-                s.primary,
-                {
-                  gapClosePx,
-                  areaScalingPx,
-                  selection: s.doc.selection?.mask ?? null,
-                },
-              );
-              if (painted > 0) {
-                s.commitEdit('スマート塗りつぶし', target.id, before);
-                setStatusMsg(`スマート塗り: ${painted} px`);
-              }
-              return true;
-            }
-          : undefined,
-        onVectorEraser: (x, y) => {
-          if (!vectorEraseFn || !rasterizeVecFn) return false;
+          drag = undefined;
+          draggingHandleRef.current = null;
+          return true;
+        }
+        if (phase === 'move') {
+          const active = draggingHandleRef.current;
+          if (!active) return false;
           const s = useStore.getState();
-          const target = s.doc.layers.find((l) => l.id === s.doc.activeLayerId);
-          if (!target?.vectorData || !target.pixels || target.locked || !target.visible) return false;
-          const radius = Math.max(4, s.brush.size * 0.5);
-          const nextVec = vectorEraseFn(target.vectorData, x, y, radius, vectorEraserMode);
-          if (nextVec === target.vectorData) return true;
-          const before = target.pixels.slice();
-          target.pixels.set(rasterizeVecFn(nextVec, s.doc.width, s.doc.height));
-          s.setLayerProps(target.id, { vectorData: nextVec });
-          s.commitEdit(`ベクター消しゴム(${vectorEraserMode})`, target.id, before);
-          setStatusMsg(`ベクター消しゴム (${vectorEraserMode})`);
+          if (active.kind === 'panel-gutter' && panelLayerId && panelLayout && pressureVector) {
+            const nextPanels = canvasHandles.dragPanelGutterHandle(panelsRef.current, active, x, y, panelGutter);
+            const layer = s.doc.layers.find((l) => l.id === panelLayerId);
+            if (layer?.pixels && !layer.locked && s.doc.id === doc.id) {
+              const vectorData = panelVectors(nextPanels.map((panel) => panelLayout.rectPanelToPolygon(panel)));
+              const pixels = pressureVector.rasterizeVectorLayerWithPressure(vectorData, s.doc.width, s.doc.height);
+              s.setLayerProps(layer.id, { vectorData, pixels });
+              panelsRef.current = nextPanels;
+            }
+            return true;
+          }
+          const layer = s.doc.layers.find((item) => item.id === s.doc.activeLayerId);
+          const frameId = s.timeline.frames[s.timeline.currentIndex]?.id;
+          if (renderBalloonWithText && layer?.pixels && layer.balloonData && !layer.locked && frameId
+            && (!balloonDrag || balloonDrag.frameId === frameId)
+            && active.id.startsWith(`${layer.balloonData.id}:`) && s.doc.id === doc.id) {
+            balloonDrag ??= { before: layer, frameId };
+            const next = canvasHandles.dragBalloonHandle(layer.balloonData, active, x, y);
+            const { fontFamily } = layer.balloonData;
+            const balloonData = { ...next, fontFamily };
+            const pixels = renderBalloonWithText(balloonData, s.doc.width, s.doc.height, fontFamily);
+            s.setLayerProps(layer.id, { pixels, balloonData });
+          }
           return true;
-        },
-      });
-      if (pr) useStore.setState(({ previewRev }) => ({ previewRev: previewRev + 1 }));
-    }).catch(reportImportError);
+        }
+        if (phase === 'up' || phase === 'cancel') {
+          if (!draggingHandleRef.current) return false;
+          draggingHandleRef.current = null;
+          finishBalloonDrag();
+          setStatusMsg('ハンドル操作を確定しました');
+          return true;
+        }
+        return false;
+      },
+      onFillAt: smartFillOn
+        ? (x, y) => {
+            const smartFillFn = modules.smartFill?.floodFillAdvanced;
+            if (!smartFillFn) return false;
+            const s = useStore.getState();
+            const target = s.doc.layers.find((l) => l.id === s.doc.activeLayerId);
+            if (!target?.pixels || target.locked || !target.visible) return false;
+            const refLayer = s.doc.layers.find((l) => l.isReference && l.pixels);
+            if (!refLayer && gapClosePx === 0 && areaScalingPx === 0) return false;
+            const before = target.pixels.slice();
+            const painted = smartFillFn(
+              target.pixels,
+              refLayer?.pixels ?? null,
+              s.doc.width,
+              s.doc.height,
+              x,
+              y,
+              s.primary,
+              {
+                gapClosePx,
+                areaScalingPx,
+                selection: s.doc.selection?.mask ?? null,
+              },
+            );
+            if (painted > 0) {
+              s.commitEdit('スマート塗りつぶし', target.id, before);
+              setStatusMsg(`スマート塗り: ${painted} px`);
+            }
+            return true;
+          }
+        : undefined,
+      onVectorEraser: (x, y) => {
+        const s = useStore.getState();
+        const target = s.doc.layers.find((l) => l.id === s.doc.activeLayerId);
+        if (!target?.vectorData) return false;
+        const vectorEraseFn = modules.vectorEraser?.eraseVectorLayer;
+        const rasterizeVecFn = modules.pressureVector?.rasterizeVectorLayerWithPressure;
+        if (!vectorEraseFn || !rasterizeVecFn || !target.pixels || target.locked || !target.visible) return true;
+        const radius = Math.max(4, s.brush.size * 0.5);
+        const nextVec = vectorEraseFn(target.vectorData, x, y, radius, vectorEraserMode);
+        if (nextVec === target.vectorData) return true;
+        const before = target.pixels.slice();
+        target.pixels.set(rasterizeVecFn(nextVec, s.doc.width, s.doc.height));
+        s.setLayerProps(target.id, { vectorData: nextVec });
+        s.commitEdit(`ベクター消しゴム(${vectorEraserMode})`, target.id, before);
+        setStatusMsg(`ベクター消しゴム (${vectorEraserMode})`);
+        return true;
+      },
+    });
+    redrawRulers();
+
+    const load = <K extends keyof typeof modules>(
+      key: K, importer: () => Promise<NonNullable<(typeof modules)[K]>>,
+    ) => {
+      if (modules[key]) return;
+      void importer().then(mod => {
+        if (cancelled) return;
+        modules[key] = mod;
+        redrawRulers();
+      }).catch(error => { if (!cancelled) reportImportError(error); });
+    };
+    load('smartFill', () => import('../../tools/smart-fill'));
+    load('vectorEraser', () => import('../../vector/vector-eraser'));
+    load('pressureVector', () => import('../../vector/pressure-vector'));
+    load('canvasHandles', () => import('../../domain/canvas-handles'));
+    load('panelLayout', () => import('../../domain/manga/panel-auto-layout'));
+    load('balloonRenderer', () => import('./balloon-render'));
+    if (perspSnapOn) load('perspective', () => import('../../domain/scene3d/perspective-ruler'));
 
     return () => {
       cancelled = true;
       draggingHandleRef.current = null;
       finishBalloonDrag();
       registerCanvasRulerBridge(null);
-      if (perspSnapOn) useStore.setState(({ previewRev }) => ({ previewRev: previewRev + 1 }));
+      redrawRulers();
     };
   }, [perspSnapOn, perspCamera, smartFillOn, gapClosePx, areaScalingPx, vectorEraserMode, handlesVisible, panelGutter, panelLayerId, doc.id]);
 
@@ -2041,6 +2285,15 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
                 <button type="button" className="ex-btn" onClick={() => reportRejection(handleVectorWidthAdjust('narrow'))}>線幅−</button>
               </div>
             </div>
+
+            {ready && <SpecialCard mod={specialMod.current!} placing={placing} place={spec => {
+              if (placing) placement.current = undefined;
+              else {
+                useStore.getState().setSpecialRulerEnabled(true, spec);
+                placement.current = useStore.getState().specialRuler;
+              }
+              setPlacing(!placing);
+            }} />}
 
             <div className="ex-card">
               <h4>ゆがみ (Liquify) ツール</h4>
