@@ -1,3 +1,4 @@
+import { proofMetadata } from '../color/soft-proof-settings';
 import { useStore } from '../state/store';
 
 type Workspace = ReturnType<typeof useStore.getState>;
@@ -5,7 +6,7 @@ type Workspace = ReturnType<typeof useStore.getState>;
 export function documentSaveSnapshot({ project, rev }: Workspace) {
   const structure = JSON.stringify([
     project.id, project.name, project.activePageId,
-    project.pages.map(({ id, name }) => [id, name]),
+    project.pages.map(({ id, name, softProofSettings }) => [id, name, proofMetadata(softProofSettings)]),
   ]);
   return { projectId: project.id, rev, structure, selections: project.pages.map((page) => page.savedSelections ?? []) };
 }

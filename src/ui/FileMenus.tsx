@@ -24,6 +24,7 @@ import { useExDock, useHandedLayout } from './StudioShell';
 import { resetAllPanelWidths } from './panel-widths';
 import type { RecentFileEntry } from './desktop-session';
 
+const SoftProofDialog = lazy(() => import('./SoftProofDialog').then(m => ({ default: m.SoftProofDialog })));
 const NewDocumentDialog = lazy(() => import('./NewDocumentDialog'));
 const LayerConvertDialog = lazy(() => import('./LayerConvertDialog'));
 
@@ -90,6 +91,18 @@ const savePSD = async () => {
     downloadBlob(new Blob([buf], { type: 'image/vnd.adobe.photoshop' }), `${name}.psd`);
   } catch (err) {
     notifyStudio('PSD保存に失敗しました: ' + (err instanceof Error ? err.message : String(err)), 'error');
+  }
+};
+
+const saveCmykPSD = async () => {
+  try {
+    const { doc, softProof } = useStore.getState();
+    const snapshot = snapshotDocForPsd(doc);
+    const { exportDocumentAsCmykPSD } = await import('../io/psd');
+    const { buffer } = exportDocumentAsCmykPSD(snapshot, { dpi: doc.dpi, profile: softProof.profileId });
+    downloadBlob(new Blob([buffer], { type: 'image/vnd.adobe.photoshop' }), `${doc.name}-cmyk.psd`);
+  } catch (err) {
+    notifyStudio('CMYK PSD 書き出しに失敗しました: ' + String(err), 'error');
   }
 };
 
@@ -339,6 +352,7 @@ function FileMenu({ onNew, onOpenFile }: { onNew: () => void; onOpenFile?: () =>
       </details>
       <Sep />
       <Item label="PSD保存" title="Photoshop形式で保存" onClick={savePSD} />
+      <Item label="CMYK PSD 書き出し…" onClick={saveCmykPSD} />
       <Item label="CLIP保存" title="CLIP形式で保存（HIT Paintで再読込可）" onClick={saveCLIP} />
       <Sep />
       <Item label="PNG書き出し" onClick={exportPng} />
@@ -483,16 +497,30 @@ function SelectionMenu({ open }: OpenModify) {
 }
 
 function ViewMenu() {
+  const [open, setOpen] = useState(false);
+  const enabled = useStore(s => s.softProof.enabled);
+  const origin = useRef<HTMLElement | null>(null);
   const { leftHanded, toggleHanded } = useHandedLayout();
   return (
-    <Menu label="表示">
+    <><Menu label="表示">
       <Item label="拡大" kbd="Ctrl++" checked={null} onClick={() => zoomBy(ZOOM_STEP)} />
       <Item label="縮小" kbd="Ctrl+-" checked={null} onClick={() => zoomBy(1 / ZOOM_STEP)} />
       <Item label="100% 表示" kbd="Ctrl+0" checked={null} onClick={() => viewAroundCenter({ zoom: 1 })} />
       <Item label="回転をリセット" checked={null} onClick={() => viewAroundCenter({ rotation: 0 })} />
       <Sep />
+      <Item label="CMYKソフトプルーフ表示" checked={enabled} onClick={() => useStore.getState().toggleSoftProof()} />
+      <Item label="ソフトプルーフ設定…" checked={null} onClick={e => {
+        origin.current = e.currentTarget.closest('details')?.querySelector('summary') ?? null;
+        setOpen(true);
+      }} />
+      <Sep />
       <Item label="左利きレイアウト" checked={leftHanded} onClick={toggleHanded} />
     </Menu>
+    {open && <LazyPart><SoftProofDialog onClose={() => {
+      setOpen(false);
+      origin.current?.focus();
+    }} /></LazyPart>}
+    </>
   );
 }
 

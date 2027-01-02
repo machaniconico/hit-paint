@@ -1,3 +1,6 @@
+import { proofActive, proofKey } from '../state/slices/soft-proof-slice';
+import type { SoftProofPreview } from '../state/app-state';
+import type { ProofSurface } from './proof-surface';
 import { WatercolorPreview, drawReplacement } from './watercolor-preview';
 import { selectionBounds } from '../state/selectors/overlay';
 import { useSelectionSession } from './use-selection-session';
@@ -74,6 +77,13 @@ function writeCoverageRgba(
 }
 
 export function Canvas() {
+  const proof = useStore(s => s.softProof);
+  const proofing = proofActive(proof);
+  const factory = useRef<typeof ProofSurface>();
+  const surface = useRef<ProofSurface | null>(null);
+  const failed = useRef<number>();
+  const scheduled = useRef<number>();
+  const rawLayers = useRef<{ layers: typeof doc.layers; rev: number }>();
   const [watercolor] = useState(() => new WatercolorPreview());
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
@@ -200,8 +210,41 @@ export function Canvas() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!proofing) return;
+    let alive = true;
+    watercolor.reset();
+    const revision = proof.revision;
+    if (factory.current) surface.current = new factory.current();
+    else {
+      void import('./proof-surface').then(({ ProofSurface }) => {
+        if (!alive) return;
+        factory.current = ProofSurface;
+        surface.current = new ProofSurface();
+        forceDraw();
+      }).catch(() => {
+        if (alive) { failed.current = revision; forceDraw(); }
+      });
+    }
+    return () => {
+      alive = false;
+      if (scheduled.current !== undefined) cancelAnimationFrame(scheduled.current);
+      scheduled.current = undefined;
+      surface.current?.dispose();
+      surface.current = null;
+      rawLayers.current = undefined;
+      watercolor.reset();
+    };
+  }, [proofing, proof.revision, watercolor]);
+
   // Recomposite only when actual compositor inputs change (not on selection-only doc updates).
   useEffect(() => {
+    if (proofing) {
+      gpuReadyRef.current = false;
+      lastPresentation.current = null;
+      lastDirtyRectRef.current = null;
+      return;
+    }
     const pending = lastDirtyRectRef.current;
     lastDirtyRectRef.current = null;
     const previous = lastPresentation.current;
@@ -229,12 +272,56 @@ export function Canvas() {
       rev, pageSession, dirtyLayerId: dirtyHint ? doc.activeLayerId : null,
     }) : createCanvasImageData(composite(doc)), 0, 0);
     // The display effect runs after recomposition.
-  }, [doc.id, doc.width, doc.height, doc.layers, doc.activeLayerId, rev, presenter, gpuCtxRev, pageSession, frameId]);
+  }, [proofing, doc.id, doc.width, doc.height, doc.layers, doc.activeLayerId, rev, presenter, gpuCtxRev, pageSession, frameId]);
 
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
-    const off = offscreenRef.current;
+    let off = offscreenRef.current;
     if (!canvas) return;
+    let publication: SoftProofPreview | undefined;
+    if (proofing) {
+      const state = useStore.getState();
+      if (state.doc !== doc || state.softProof !== proof) return;
+      const key = proofKey(state);
+      const valid = Number.isInteger(doc.width) && doc.width > 0 && Number.isInteger(doc.height) && doc.height > 0;
+      if (!canvas.width || !canvas.height) {
+        if (presenter) mod?.syncPresenterMount(presenter.canvas, canvas, doc, viewport, false);
+        state.publishSoftProofPreview({ kind: 'pending', key });
+        return;
+      }
+      if (valid && surface.current && failed.current !== proof.revision) {
+        try {
+          publication = surface.current.paint(state);
+          if (publication.kind === 'pending' && scheduled.current === undefined) {
+            scheduled.current = requestAnimationFrame(() => {
+              scheduled.current = undefined;
+              forceDraw();
+            });
+          }
+        } catch {
+          surface.current.dispose();
+          failed.current = proof.revision;
+        }
+      }
+      if (publication?.kind === 'ready') {
+        off = surface.current!.canvas;
+      } else {
+        publication ??= { kind: !valid || failed.current === proof.revision ? 'unavailable' : 'pending', key };
+        off = null;
+        if (valid) {
+          try {
+            const rgb = offscreenRef.current ??= document.createElement('canvas');
+            if (rawLayers.current?.layers !== doc.layers || rawLayers.current.rev !== rev) {
+              rgb.width = doc.width;
+              rgb.height = doc.height;
+              rgb.getContext('2d')!.putImageData(createCanvasImageData(composite(doc)), 0, 0);
+              rawLayers.current = { layers: doc.layers, rev };
+            }
+            off = rgb;
+          } catch { publication = { kind: 'unavailable', key }; }
+        }
+      }
+    }
     const st = getActiveStrokeForPreview();
     const bounds = st?.engine.getBounds() ?? null;
     const replacement = st?.engine.eachReplacement;
@@ -246,7 +333,7 @@ export function Canvas() {
         bumpGpuCtx();
       }
     }
-    if (!ready && replacement) watercolor.useCpu(st.engine);
+    if (!proofing && !ready && replacement) watercolor.useCpu(st.engine);
     if (presenter) mod?.syncPresenterMount(presenter.canvas, canvas, doc, viewport, ready);
     const ctx = canvas.getContext('2d')!;
     ctx.save();
@@ -266,11 +353,11 @@ export function Canvas() {
     }
 
     // live stroke overlay (reuses cached canvas to avoid per-frame DOM allocations)
-    if (st && bounds && replacement) {
+    if (publication?.kind !== 'ready' && st && bounds && replacement) {
       const pixels = doc.layers.find(layer => layer.id === st.layerId)?.pixels;
       if (!ready && pixels) replacement(pixels, st.color, doc.selection?.mask,
         patch => drawReplacement(ctx, doc, st.layerId, patch));
-    } else if (st && bounds) {
+    } else if (publication?.kind !== 'ready' && st && bounds) {
       const erase = st.engine.isErase();
       // Mid-stroke resize retains the legacy flat coverage indexing.
       const sizeMismatch = st.engine.width !== doc.width || st.engine.height !== doc.height;
@@ -317,7 +404,7 @@ export function Canvas() {
 
     const predicted = predictedPointsRef.current;
     const lastCommitted = lastCommittedPtRef.current;
-    if (st && !replacement && !quickMask && predicted.length > 0 && lastCommitted && useStore.getState().isStroking) {
+    if (!proofing && st && !replacement && !quickMask && predicted.length > 0 && lastCommitted && useStore.getState().isStroking) {
       const { brush } = useStore.getState();
       const { r, g, b } = st.color;
       ctx.save();
@@ -392,7 +479,8 @@ export function Canvas() {
     }
 
     ctx.restore();
-  }, [doc, viewport, tool, showOverlay, quickMask, mod, presenter, frameId, watercolor]);
+    if (publication) useStore.getState().publishSoftProofPreview(publication);
+  }, [proof, proofing, doc, viewport, tool, showOverlay, quickMask, mod, presenter, frameId, watercolor]);
 
   // Live coverage updates bump previewRev only; redraw the overlay without
   // re-compositing the committed document (that effect depends on doc/rev).

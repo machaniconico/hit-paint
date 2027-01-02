@@ -4,7 +4,7 @@
  * optional extractable text, concurrent expanded pages <= 1, and atomic cancellation.
  */
 import { computePrintLayoutPt, type PdfBoxPt } from '../domain/manga/spread';
-import { rgbaToDeviceCmykBytes } from '../color/cmyk';
+import { CMYK_PRINT_PROFILES, type CmykPrintProfileId, rgbaToDeviceCmykBytes } from '../color/cmyk';
 
 export const PDF_BAND_ROWS = 256;
 
@@ -24,6 +24,7 @@ export interface PdfExportOptions {
   readonly signal?: AbortSignal;
   readonly onPageProgress?: (pageIndex: number, totalPages: number) => void;
   readonly colorSpace?: 'rgb' | 'cmyk';
+  readonly profile?: CmykPrintProfileId;
   readonly maxTac?: number;
 }
 
@@ -77,6 +78,9 @@ export function exportStreamingPdf(
 
   const pageObjIds: number[] = [];
   const isCmyk = options.colorSpace === 'cmyk';
+  const profile = isCmyk && typeof options.profile === 'string'
+    && Object.prototype.hasOwnProperty.call(CMYK_PRINT_PROFILES, options.profile)
+    ? CMYK_PRINT_PROFILES[options.profile] : undefined;
   const csName = isCmyk ? '/DeviceCMYK' : '/DeviceRGB';
   const channels = isCmyk ? 4 : 3;
   let maxConcurrent = 0;
@@ -141,7 +145,7 @@ export function exportStreamingPdf(
       const rgba = page.renderBand(y0, rows);
       let pixelBytes: Uint8Array;
       if (isCmyk) {
-        pixelBytes = rgbaToDeviceCmykBytes(rgba, { maxTac: options.maxTac ?? 3.0 });
+        pixelBytes = rgbaToDeviceCmykBytes(rgba, profile ?? { maxTac: options.maxTac ?? 3.0 });
       } else {
         pixelBytes = new Uint8Array(page.widthPx * rows * 3);
         for (let i = 0, j = 0; i < page.widthPx * rows; i += 1, j += 3) {

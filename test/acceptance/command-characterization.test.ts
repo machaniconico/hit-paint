@@ -19,6 +19,11 @@ type Classification = 'mutating-sync' | 'mutating-async' | 'read' | 'export';
 
 const classification: Record<keyof Callable<AppState>, Classification> = {
   activeLayerSwatches: 'read',
+  publishSoftProofPreview: 'mutating-sync',
+  setSoftProofCustomIcc: 'mutating-sync',
+  setSoftProofFlags: 'mutating-sync',
+  setSoftProofSettings: 'mutating-sync',
+  toggleSoftProof: 'mutating-sync',
   addAdjustmentLayer: 'mutating-sync',
   addAnimFrame: 'mutating-sync',
   addGroup: 'mutating-sync',

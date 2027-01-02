@@ -1,3 +1,4 @@
+import { proofMetadata } from '../color/soft-proof-settings';
 import { BLEND_MODES, type PaintDocument, type Layer } from '../types';
 import { fitsShapeVertexBudget, Smax } from '../vector/shape';
 import { checkLayerTextOptions, validTextOptions } from './text-data';
@@ -129,14 +130,14 @@ export function encodeProjectValue(doc: PaintDocument): ProjectJSON {
   const entries: [string, unknown][] = [['version', PROJECT_VERSION]];
 
   for (const key of Object.keys(input).sort()) {
-    if (key === 'version') continue;
+    if (key === 'version' || key === 'softProofSettings') continue;
 
     const value = input[key];
     if (value === undefined || typeof value === 'function' || typeof value === 'symbol') continue;
     entries.push([key, toJSONValue(value)]);
   }
 
-  return Object.fromEntries(entries) as ProjectJSON;
+  return { ...Object.fromEntries(entries), ...proofMetadata(doc.softProofSettings) } as ProjectJSON;
 }
 
 function fromJSONValue(value: unknown, key = ''): unknown {
@@ -293,6 +294,10 @@ export function serializeProject(doc: PaintDocument): string {
 }
 
 export function decodeProjectValue(value: unknown): PaintDocument {
+  if (value && typeof value === 'object' && !Array.isArray(value) && 'softProofSettings' in value) {
+    const { softProofSettings, ...page } = value;
+    value = { ...page, ...proofMetadata(softProofSettings) };
+  }
   checkLayerTextOptions(value);
   return validateProject(fromJSONValue(value));
 }

@@ -1,3 +1,4 @@
+import { CMYK_PRINT_PROFILES } from '../../color/print-profiles';
 import { FontOptions } from './CustomFontControls';
 import { refreshSystemFonts, useJapaneseFontCatalog } from './useJapaneseFontCatalog';
 /**
@@ -528,6 +529,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   }, []);
   const [objYawDeg, setObjYawDeg] = useState(28);
   const [objPitchDeg, setObjPitchDeg] = useState(18);
+  const printProfile = useStore(s => s.softProof.profileId);
   const [cmykPdfMode, setCmykPdfMode] = useState(true);
   const [bleedInput, setBleedInput] = useState('3');
   const bleedMm = clampNumber(bleedInput === '' ? NaN : Number(bleedInput), 15, 3);
@@ -2088,12 +2090,12 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   };
 
   const handleExportPdf = async () => {
+    const { project: book, softProof: { profileId } } = useStore.getState();
     const { exportStreamingPdf } = await import('../../io/pdf');
     const { composite } = await import('../../core/compositor');
     const { downloadBlob } = await import('../../io/files');
     const { isTauriDesktop, getDefaultProjectsDirNative, saveBinaryFileNative } = await import('../../platform/browser/tauri-bridge');
     const spreadModule = spreadPdfMode ? await import('../../domain/manga/spread') : null;
-    const book = useStore.getState().project;
     type PdfRaster = { widthPx: number; heightPx: number; dpi: number; pixels: Uint8ClampedArray };
     let cached: { pageId: string; raster: PdfRaster } | undefined;
     const step = spreadModule ? 2 : 1;
@@ -2130,7 +2132,9 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
         },
       };
     });
-    const res = exportStreamingPdf(sources, { colorSpace: cmykPdfMode ? 'cmyk' : 'rgb', maxTac: 3.0 });
+    const res = exportStreamingPdf(sources, cmykPdfMode && profileId !== 'JapanColor2001Coated'
+      ? { colorSpace: 'cmyk', profile: profileId }
+      : { colorSpace: cmykPdfMode ? 'cmyk' : 'rgb', maxTac: 3.0 });
     cached = undefined;
     const fileName = `${book.name || 'manga'}${cmykPdfMode ? '-cmyk' : ''}.pdf`;
     if (isTauriDesktop()) {
@@ -2759,7 +2763,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
               <div className="ex-status">ページ数: {project.pages.length} / DPI: {doc.dpi}</div>
               {desktopRuntime && <div className="ex-status">実行環境: {desktopRuntime}</div>}
               <label className="ex-row">
-                <span>PDF 色空間 (CMYK TAC300%)</span>
+                <span>PDF 色空間 (CMYK TAC{CMYK_PRINT_PROFILES[printProfile].maxTac * 100}%)</span>
                 <input type="checkbox" aria-label="CMYK PDF" checked={cmykPdfMode} onChange={(e) => setCmykPdfMode(e.target.checked)} />
               </label>
               <PdfPrintControls bleed={{ value: bleedInput, normalized: bleedMm, onChange: setBleedInput }}

@@ -2,6 +2,8 @@
  * 下部ステータスバー。必要な値だけをプリミティブで購読し、ストローク中は再レンダーしない。
  * カーソル座標はポインタ移動ごとに ref 経由で textContent を直接書き換える。
  */
+import { CMYK_PRINT_PROFILES } from '../color/print-profiles';
+import { proofActive } from '../state/slices/soft-proof-slice';
 import { useEffect, useRef } from 'react';
 import { useStore } from '../state/store';
 import { screenToDoc } from './screen-to-doc';
@@ -32,8 +34,9 @@ export function viewAroundCenter(
 ): void {
   const { viewport, setViewport } = useStore.getState();
   const stage = document.querySelector('.stage');
-  const sw = stage?.clientWidth ?? 0;
-  const sh = stage?.clientHeight ?? 0;
+  const area = stage?.querySelector('.canvas-area');
+  const sw = stage?.clientWidth || area?.clientWidth || 0;
+  const sh = stage?.clientHeight || area?.clientHeight || 0;
   if (!(sw > 0 && sh > 0)) return;
   const cx = sw / 2;
   const cy = sh / 2;
@@ -72,6 +75,24 @@ export function fitToView(): void {
   const boundsH = doc.width * sin + doc.height * cos;
   const fit = Math.min((sw - FIT_MARGIN * 2) / boundsW, (sh - FIT_MARGIN * 2) / boundsH);
   viewAroundCenter({ zoom: isValidZoom(fit) ? fit : MIN_ZOOM, rotation }, { x: doc.width / 2, y: doc.height / 2 }, true);
+}
+
+const count = new Intl.NumberFormat('ja-JP');
+
+function ProofIndicator() {
+  const p = useStore(s => s.softProof);
+  const frame = useStore(s => s.softProofPreview);
+  if (!proofActive(p)) return null;
+  const builtin = CMYK_PRINT_PROFILES[p.profileId].label;
+  const summary = frame.kind === 'ready' ? frame.summary : null;
+  const target = !p.customIcc ? builtin : frame.kind === 'ready' && frame.target === 'builtin-fallback'
+    ? p.customIccName + '（内蔵 ' + builtin + '）' : p.customIccName;
+  const text = [p.enabled ? 'CMYKプルーフ' : '印刷警告', target,
+    p.gamutWarning && ('色域外' + (summary ? ' ' + count.format(summary.outOfGamutPixels) : '')),
+    p.tacWarning && ('総インキ量' + (summary ? ' ' + count.format(summary.tacExceedingPixels) : '')),
+    !summary && (frame.kind === 'unavailable' ? 'プレビューを表示できません' : '準備中'),
+  ].filter(Boolean).join(' · ');
+  return <span className="proof-status tabular-nums" role="group" aria-label="ソフトプルーフ状態" title={text}>{text}</span>;
 }
 
 export function StatusBar() {
@@ -125,6 +146,7 @@ export function StatusBar() {
   return (
     <footer className="statusbar" aria-label="ステータスバー">
       <div className="status-left">
+        <ProofIndicator />
         <span className="status-tool">{toolLabel}</span>
         <span className="status-layer" title={layerName}>{layerName}</span>
         <span className="status-hint">{hint}</span>

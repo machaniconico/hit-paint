@@ -20,45 +20,10 @@ export interface CmykProfileOptions {
   readonly maxTac?: number;
 }
 
-export type CmykPrintProfileId =
-  | 'JapanColor2001Coated'
-  | 'JapanColor2002Newspaper'
-  | 'SWOPv2'
-  | 'FOGRA39';
+import type { CmykPrintProfileId } from '../types';
+export type { CmykPrintProfileId } from '../types';
 
-export interface CmykPrintProfile {
-  readonly id: CmykPrintProfileId;
-  readonly label: string;
-  readonly gcr: number;
-  readonly maxTac: number;
-}
-
-export const CMYK_PRINT_PROFILES: Readonly<Record<CmykPrintProfileId, CmykPrintProfile>> = {
-  JapanColor2001Coated: {
-    id: 'JapanColor2001Coated',
-    label: 'Japan Color 2001 Coated',
-    gcr: 0.75,
-    maxTac: 3.0,
-  },
-  JapanColor2002Newspaper: {
-    id: 'JapanColor2002Newspaper',
-    label: 'Japan Color 2002 Newspaper',
-    gcr: 0.85,
-    maxTac: 2.6,
-  },
-  SWOPv2: {
-    id: 'SWOPv2',
-    label: 'SWOP v2',
-    gcr: 0.75,
-    maxTac: 3.0,
-  },
-  FOGRA39: {
-    id: 'FOGRA39',
-    label: 'FOGRA39',
-    gcr: 0.75,
-    maxTac: 3.2,
-  },
-};
+export { CMYK_PRINT_PROFILES, type CmykPrintProfile } from './print-profiles';
 
 function normalizedGcr(opts: CmykProfileOptions): number {
   return Math.max(0, Math.min(1, opts.gcr ?? 0.75));
@@ -71,6 +36,14 @@ function normalizedMaxTac(opts: CmykProfileOptions): number {
 
 /** Pre-clamp CMYK separation used for both conversion and TAC diagnostics. */
 function unclampedCmyk(r: number, g: number, b: number, gcr: number): CMYK {
+  const ink = { c: 0, m: 0, y: 0, k: 0 };
+  separateInk(r, g, b, gcr, ink);
+  return ink;
+}
+
+/** Reusable destination for high-volume separation and proof diagnostics. */
+export function separateInk(r: number, g: number, b: number, gcr: number,
+  ink: { c: number; m: number; y: number; k: number }) {
   const rn = Math.max(0, Math.min(1, r / 255));
   const gn = Math.max(0, Math.min(1, g / 255));
   const bn = Math.max(0, Math.min(1, b / 255));
@@ -81,7 +54,9 @@ function unclampedCmyk(r: number, g: number, b: number, gcr: number): CMYK {
   const minCmy = Math.min(c0, m0, y0);
 
   if (minCmy >= 1 - 1e-6) {
-    return { c: 0, m: 0, y: 0, k: 1 };
+    ink.c = ink.m = ink.y = 0;
+    ink.k = 1;
+    return;
   }
 
   const k = minCmy * gcr;
@@ -89,7 +64,7 @@ function unclampedCmyk(r: number, g: number, b: number, gcr: number): CMYK {
   const c = Math.max(0, Math.min(1, (c0 - k) / denom));
   const m = Math.max(0, Math.min(1, (m0 - k) / denom));
   const y = Math.max(0, Math.min(1, (y0 - k) / denom));
-  return { c, m, y, k };
+  ink.c = c; ink.m = m; ink.y = y; ink.k = k;
 }
 
 /**
@@ -148,16 +123,19 @@ export function analyzeCmykTac(
  * Convert CMYK (0..1) back to soft-proofed sRGB (0..255) simulating coated paper ink gamut.
  */
 export function cmykToSoftProofRgb(cmyk: CMYK): RGBA {
+  const result = { r: 0, g: 0, b: 0, a: 255 };
+  proofInk(cmyk, result);
+  return result;
+}
+
+export function proofInk(cmyk: CMYK, result: RGBA) {
   // Coated paper gamut compression (subtractive ink absorption approximation)
   const r = (1 - Math.min(1, cmyk.c * 0.96 + cmyk.m * 0.04)) * (1 - cmyk.k);
   const g = (1 - Math.min(1, cmyk.m * 0.94 + cmyk.c * 0.04 + cmyk.y * 0.02)) * (1 - cmyk.k);
   const b = (1 - Math.min(1, cmyk.y * 0.92 + cmyk.m * 0.08)) * (1 - cmyk.k);
-  return {
-    r: Math.round(Math.max(0, Math.min(1, r)) * 255),
-    g: Math.round(Math.max(0, Math.min(1, g)) * 255),
-    b: Math.round(Math.max(0, Math.min(1, b)) * 255),
-    a: 255,
-  };
+  result.r = Math.round(Math.max(0, Math.min(1, r)) * 255);
+  result.g = Math.round(Math.max(0, Math.min(1, g)) * 255);
+  result.b = Math.round(Math.max(0, Math.min(1, b)) * 255);
 }
 
 /**

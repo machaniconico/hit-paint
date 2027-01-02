@@ -154,3 +154,27 @@ dialog.selection-dialog {
 .selection-dialog input[type="number"] { width: 84px; }
 .modify-menu > summary svg { float: right; }
 .modify-menu:not([open]) > summary svg { transform: rotate(-90deg); }
+
+dialog.proof-dialog {
+  width: min(440px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
+  box-sizing: border-box;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.proof-dialog :is(h3,h4,p,dl) { margin: 4px 0; }
+.proof-dialog p { color: var(--studio-muted); }
+.proof-dialog [role="alert"] { color: var(--studio-text); border-inline-start: 3px solid var(--studio-danger); padding-inline-start: 8px; }
+.proof-dialog section { border-top: 1px solid var(--studio-border); margin-top: 12px; padding-top: 8px; }
+.proof-dialog dl { display: grid; grid-template-columns: 1fr auto; }
+.proof-dialog dd { text-align: right; margin: 0; }
+.proof-dialog label { flex-wrap: wrap; gap: 6px; }
+.proof-dialog :is(select,input,button) { max-width: 100%; }
+.proof-dialog :focus-visible { outline: 2px solid var(--studio-accent); outline-offset: 2px; }
+.proof-status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--studio-text); }
+@media (pointer: coarse) {
+  .proof-dialog :is(label,select,button,input:not([type="checkbox"])) { min-height: 44px; }
+}

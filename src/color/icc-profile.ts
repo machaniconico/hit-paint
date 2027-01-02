@@ -7,7 +7,8 @@
 import type { RGBA } from '../types';
 import { cmykToSoftProofRgb, rgbToCmyk } from './cmyk';
 
-export type IccRenderingIntent = 'perceptual' | 'relative-colorimetric' | 'saturation' | 'absolute-colorimetric';
+import type { IccRenderingIntent } from '../types';
+export type { IccRenderingIntent } from '../types';
 
 export interface IccTagEntry {
   readonly signature: string;
@@ -75,16 +76,48 @@ function readU32BE(bytes: Uint8Array, offset: number): number {
 const ICC_HEADER_SIZE = 128;
 const ICC_TAG_ENTRY_SIZE = 12;
 
-function readUtf16BE(bytes: Uint8Array, offset: number, byteLen: number): string {
-  let out = '';
-  for (let i = 0; i + 1 < byteLen; i += 2) {
-    out += String.fromCharCode((bytes[offset + i] << 8) | bytes[offset + i + 1]);
+function readUtf16BE(bytes: Uint8Array, start: number, byteLen: number): string {
+  let end = start + byteLen;
+  while (end > start && bytes[end - 2] === 0 && bytes[end - 1] === 0) end -= 2;
+
+  // Preserve individual code units (including unpaired surrogates) in bounded chunks.
+  const chunks: string[] = [];
+  const units = new Uint16Array(Math.min(4096, (end - start) / 2));
+  while (start < end) {
+    const count = Math.min(units.length, (end - start) / 2);
+    for (let i = 0; i < count; i++, start += 2) {
+      units[i] = (bytes[start] << 8) | bytes[start + 1];
+    }
+    chunks.push(String.fromCharCode(...units.subarray(0, count)));
   }
-  return out;
+  return chunks.join('').trim();
+}
+
+interface DescriptionWork {
+  remainingTableBytes: number;
+  remainingTextBytes: number;
+  emptySuffix?: Uint32Array;
+}
+
+// Once overlapping records exhaust the direct scan budget, answer emptiness
+// queries in O(1). A trimmed-empty suffix is whitespace followed by NULs.
+// Track both byte alignments since record offsets need not be even.
+function indexEmptySuffixes(bytes: Uint8Array): Uint32Array {
+  const lengths = new Uint32Array(bytes.length + 1);
+  for (let end = 2; end <= bytes.length; end++) {
+    const unit = (bytes[end - 2] << 8) | bytes[end - 1];
+    if (unit === 0) {
+      lengths[end] = lengths[end - 2] + 2;
+    } else if (!String.fromCharCode(unit).trim()) {
+      const afterNul = end >= 4 && bytes[end - 4] === 0 && bytes[end - 3] === 0;
+      lengths[end] = afterNul ? 2 : lengths[end - 2] + 2;
+    }
+  }
+  return lengths;
 }
 
 /** 'desc'(v2 textDescription) / 'mluc'(v4 multiLocalizedUnicode) を [offset, offset+size) 内だけで復号。 */
-function decodeDescription(bytes: Uint8Array, offset: number, size: number): string | undefined {
+function decodeDescription(bytes: Uint8Array, offset: number, size: number, work: DescriptionWork): string | undefined {
   if (size < 12) return undefined;
   const type = readAscii(bytes, offset, 4);
   if (type === 'desc') {
@@ -100,14 +133,24 @@ function decodeDescription(bytes: Uint8Array, offset: number, size: number): str
     const recordCount = readU32BE(bytes, offset + 8);
     const recordSize = readU32BE(bytes, offset + 12);
     if (recordCount === 0 || recordSize !== 12) return undefined;
-    if (16 + recordCount * recordSize > size) return undefined;
+    const tableBytes = recordCount * recordSize;
+    if (16 + tableBytes > size || tableBytes > work.remainingTableBytes) return undefined;
+    work.remainingTableBytes -= tableBytes;
     for (let r = 0; r < recordCount; r += 1) {
       const rec = offset + 16 + r * recordSize;
       const len = readU32BE(bytes, rec + 4);
       const off = readU32BE(bytes, rec + 8);
-      if (len % 2 !== 0 || off < 16 + recordCount * recordSize) continue;
+      if (len % 2 !== 0 || off < 16 + tableBytes) continue;
       if (off + len > size) continue;
-      const text = readUtf16BE(bytes, offset + off, len).replace(/\0+$/, '').trim();
+      const start = offset + off;
+      if (len <= work.remainingTextBytes) {
+        work.remainingTextBytes -= len;
+      } else {
+        work.emptySuffix ??= indexEmptySuffixes(bytes);
+        if (work.emptySuffix[start + len] >= len) continue;
+        // Only the first nonempty description needs one final decode.
+      }
+      const text = readUtf16BE(bytes, start, len);
       if (text) return text;
     }
   }
@@ -142,6 +185,8 @@ export function parseIccProfile(bytes: Uint8Array): ParsedIccProfile | null {
 
   const tags: IccTagEntry[] = [];
   let description: string | undefined;
+  const checkedTags = new Set<string>();
+  const work: DescriptionWork = { remainingTableBytes: profileSize, remainingTextBytes: profileSize };
 
   for (let i = 0; i < tagCount; i += 1) {
     const base = ICC_HEADER_SIZE + 4 + i * ICC_TAG_ENTRY_SIZE;
@@ -152,7 +197,10 @@ export function parseIccProfile(bytes: Uint8Array): ParsedIccProfile | null {
     tags.push({ signature, offset, size });
 
     if (signature === 'desc' && description === undefined) {
-      description = decodeDescription(bytes, offset, size);
+      const key = `${offset}:${size}`;
+      if (checkedTags.has(key)) continue;
+      checkedTags.add(key);
+      description = decodeDescription(bytes.subarray(0, profileSize), offset, size, work);
     }
   }
 
@@ -236,7 +284,7 @@ function clamp01(v: number): number {
   return v <= 0 ? 0 : v >= 1 ? 1 : v;
 }
 
-function mulMat3(m: readonly number[], x: number, y: number, z: number): [number, number, number] {
+export function mulMat3(m: readonly number[], x: number, y: number, z: number): [number, number, number] {
   return [
     m[0] * x + m[1] * y + m[2] * z,
     m[3] * x + m[4] * y + m[5] * z,
@@ -245,7 +293,7 @@ function mulMat3(m: readonly number[], x: number, y: number, z: number): [number
 }
 
 /** 符号化値 [0,1] → 線形光。 */
-function decodeTrc(profile: CalibratedRgbProfile, v: number): number {
+export function decodeTrc(profile: CalibratedRgbProfile, v: number): number {
   const x = clamp01(v);
   if (profile.trc === 'srgb-piecewise') {
     return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
@@ -254,7 +302,7 @@ function decodeTrc(profile: CalibratedRgbProfile, v: number): number {
 }
 
 /** 線形光 → 符号化値 [0,1]（ガマット外はクリップ）。 */
-function encodeTrc(profile: CalibratedRgbProfile, l: number): number {
+export function encodeTrc(profile: CalibratedRgbProfile, l: number): number {
   const x = clamp01(l);
   if (profile.trc === 'srgb-piecewise') {
     return x <= 0.0031308 ? x * 12.92 : 1.055 * Math.pow(x, 1 / 2.4) - 0.055;
