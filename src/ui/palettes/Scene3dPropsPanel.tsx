@@ -1,3 +1,5 @@
+import { PBR_MATERIAL_PRESETS, type PbrMaterialPreset } from '../../domain/scene3d/pbr-lighting';
+import { pbrOptions, type PbrState } from './scene3d-settings';
 import { useEffect, useRef, useState } from 'react';
 import { createRasterLayer } from '../../core/document';
 import { HAND_POSE_PRESETS, computeHandJoints3D, type HandPosePreset } from '../../domain/scene3d/hand-poses';
@@ -34,14 +36,14 @@ function sceneCamera(width: number, height: number) {
   return { distM: 5.8 * Math.max(1, height / width), yawDeg: 20, pitchDeg: 24, fovDeg: 42 };
 }
 
-function AngleControl({ label, value, min, max, onChange }: {
-  label: string; value: number; min: number; max: number; onChange: (value: number) => void;
+function ValueControl({ label, value, min, max, step = 1, onChange }: {
+  label: string; value: number; min: number; max: number; step?: number; onChange: (value: number) => void;
 }) {
   return (
     <label className="ex-row ex-row-value">
       <span>{label}</span>
-      <input type="range" min={min} max={max} value={value} onChange={e => onChange(e.currentTarget.valueAsNumber)} />
-      <span className="tabular-nums" aria-hidden="true">{value}°</span>
+      <input type="range" min={min} max={max} step={step} value={value} onChange={e => onChange(e.currentTarget.valueAsNumber)} />
+      <span className="tabular-nums" aria-hidden="true">{step === 1 ? value + "°" : value.toFixed(step === 0.005 ? 3 : 2)}</span>
     </label>
   );
 }
@@ -89,7 +91,13 @@ function HandPreview({ pose, view, yaw, silhouette }: {
   );
 }
 
-export default function Scene3dPropsPanel({ onStatus }: { onStatus: (message: string) => void }) {
+export default function Scene3dPropsPanel({ onStatus, pbr, onPbrChange }: {
+  onStatus: (message: string) => void;
+  pbr: PbrState;
+  onPbrChange: (state: PbrState) => void;
+}) {
+  const options = pbrOptions(pbr);
+  const change = (values: Partial<PbrState>) => onPbrChange({ ...pbr, ...values });
   const [primitives, setPrimitives] = useState<PrimitiveInstance[]>([]);
   const [kind, setKind] = useState<PrimitiveKind>('cube');
   const [light, setLight] = useState<DirectionalLight>({
@@ -112,11 +120,11 @@ export default function Scene3dPropsPanel({ onStatus }: { onStatus: (message: st
     const context = preview.current?.getContext('2d');
     if (!context) return;
     const camera = sceneCamera(previewWidth, previewHeight);
-    const { rgba } = renderPrimitivesScene(previewWidth, previewHeight, primitives, camera, light);
+    const { rgba } = renderPrimitivesScene(previewWidth, previewHeight, primitives, camera, light, options);
     const image = context.createImageData(previewWidth, previewHeight);
     image.data.set(rgba);
     context.putImageData(image, 0, 0);
-  }, [primitives, light, previewWidth, previewHeight]);
+  }, [primitives, light, pbr, previewWidth, previewHeight]);
 
   function draw(output: 'raster' | 'lt') {
     const state = useStore.getState();
@@ -127,7 +135,7 @@ export default function Scene3dPropsPanel({ onStatus }: { onStatus: (message: st
     try {
       let pixels: Uint8ClampedArray;
       if (output === 'lt') {
-        const { rgba, gbuffer } = renderPrimitivesToGBuffer(w, h, primitives, camera, light);
+        const { rgba, gbuffer } = renderPrimitivesToGBuffer(w, h, primitives, camera, light, options);
         const { lineMask, toneBands } = convertLtRegion(gbuffer);
         pixels = rgba;
         for (let i = 0; i < lineMask.length; i++) {
@@ -142,7 +150,7 @@ export default function Scene3dPropsPanel({ onStatus }: { onStatus: (message: st
           }
         }
       } else {
-        pixels = renderPrimitivesScene(w, h, primitives, camera, light).rgba;
+        pixels = renderPrimitivesScene(w, h, primitives, camera, light, options).rgba;
       }
       const layer = { ...createRasterLayer(0, 0, name), pixels, role: 'scene3d' as const };
       state.insertSelectionLayer(layer);
@@ -186,9 +194,48 @@ export default function Scene3dPropsPanel({ onStatus }: { onStatus: (message: st
             })}
           </ul>
         )}
-        <AngleControl label="光源方位" min={-180} max={180} value={light.azimuthDeg}
+        <label className="ex-row">
+          <span>PBR を使用</span>
+          <input type="checkbox" checked={pbr.enabled} onChange={e => change({ enabled: e.currentTarget.checked })} />
+        </label>
+        {pbr.enabled && <>
+          <label className="ex-row">
+            <span>材質プリセット</span>
+            <select value={pbr.preset} onChange={e => {
+              const preset = e.currentTarget.value as PbrMaterialPreset;
+              const { metallic, roughness } = PBR_MATERIAL_PRESETS[preset];
+              change({ preset, metallic, roughness });
+            }}>
+              <option value="matte">マット</option>
+              <option value="satin">サテン</option>
+              <option value="steel">スチール</option>
+              <option value="gold">ゴールド</option>
+            </select>
+          </label>
+          <ValueControl label="メタリック" min={0} max={1} step={0.01} value={pbr.metallic}
+            onChange={metallic => change({ metallic })} />
+          <ValueControl label="ラフネス" min={0.045} max={1} step={0.005} value={pbr.roughness}
+            onChange={roughness => change({ roughness })} />
+          <label className="ex-row">
+            <span>補助光</span>
+            <input type="checkbox" checked={pbr.fillEnabled} onChange={e => change({ fillEnabled: e.currentTarget.checked })} />
+          </label>
+          {pbr.fillEnabled && <>
+            <ValueControl label="補助光の方位" min={-180} max={180} value={pbr.fillAzimuthDeg}
+              onChange={fillAzimuthDeg => change({ fillAzimuthDeg })} />
+            <ValueControl label="補助光の仰角" min={-90} max={90} value={pbr.fillElevationDeg}
+              onChange={fillElevationDeg => change({ fillElevationDeg })} />
+            <ValueControl label="補助光の強さ" min={0} max={2} step={0.05} value={pbr.fillIntensity}
+              onChange={fillIntensity => change({ fillIntensity })} />
+          </>}
+          <ValueControl label="影の濃さ" min={0} max={1} step={0.05} value={pbr.shadowStrength}
+            onChange={shadowStrength => change({ shadowStrength })} />
+          <ValueControl label="影の柔らかさ" min={0} max={1} step={0.05} value={pbr.shadowSoftness}
+            onChange={shadowSoftness => change({ shadowSoftness })} />
+        </>}
+        <ValueControl label="光源方位" min={-180} max={180} value={light.azimuthDeg}
           onChange={azimuthDeg => setLight(previous => ({ ...previous, azimuthDeg }))} />
-        <AngleControl label="光源仰角" min={5} max={90} value={light.elevationDeg}
+        <ValueControl label="光源仰角" min={5} max={90} value={light.elevationDeg}
           onChange={elevationDeg => setLight(previous => ({ ...previous, elevationDeg }))} />
         <label className="ex-row">
           <span>接地影</span>
@@ -222,7 +269,7 @@ export default function Scene3dPropsPanel({ onStatus }: { onStatus: (message: st
           </select>
         </label>
         {handView === 'perspective' && (
-          <AngleControl label="視点方位" min={-180} max={180} value={handYaw} onChange={setHandYaw} />
+          <ValueControl label="視点方位" min={-180} max={180} value={handYaw} onChange={setHandYaw} />
         )}
         <label className="ex-row">
           <span>シルエット</span>

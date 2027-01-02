@@ -1,3 +1,4 @@
+import { initialPbr, pbrOptions } from './scene3d-settings';
 import { CMYK_PRINT_PROFILES } from '../../color/print-profiles';
 import { FontOptions } from './CustomFontControls';
 import { refreshSystemFonts, useJapaneseFontCatalog } from './useJapaneseFontCatalog';
@@ -538,8 +539,11 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   const [desktopRuntime, setDesktopRuntime] = useState<string | null>(null);
   const preview3dCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const preview3dDragRef = useRef<{ x: number; y: number; yaw: number; pitch: number } | null>(null);
-  const loadedMeshRef = useRef<Mesh3D | null>(null);
-  const [loadedMeshName, setLoadedMeshName] = useState<string>('Cube Prop');
+  const [loadedMesh, setLoadedMesh] = useState<Mesh3D | null>(null);
+  const [pbr, setPbr] = useState(initialPbr);
+  const outputBlocked = useStore(s => s.isStroking || s.quickMaskMode);
+  const gpuCanvas = useRef<HTMLCanvasElement | null>(null);
+  const [contextEpoch, setContextEpoch] = useState(0);
   const [physique, setPhysique] = useState<MannequinPhysique>(MANNEQUIN_GENDER_PRESETS.male);
   const [groundShadowOn, setGroundShadowOn] = useState(true);
   const [liquifyMode, setLiquifyMode] = useState<'push' | 'bloat' | 'pinch' | 'twirl-cw' | 'twirl-ccw' | 'reconstruct'>('push');
@@ -681,31 +685,64 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
     });
   }, [primary.r, primary.g, primary.b]);
 
-  // Render live 140x140 3D orbit preview when on 3D/LT tab
+  useEffect(() => setPbr(initialPbr), [doc.id, activeTab]);
+
+  // Keep listening for restoration even while the latest preview uses the CPU.
+  useEffect(() => {
+    if (!pbr.enabled || activeTab !== 'subview') return;
+    const changed = () => setContextEpoch(epoch => epoch + 1);
+    const canvas = gpuCanvas.current;
+    canvas?.addEventListener('webglcontextlost', changed);
+    canvas?.addEventListener('webglcontextrestored', changed);
+    return () => {
+      canvas?.removeEventListener('webglcontextlost', changed);
+      canvas?.removeEventListener('webglcontextrestored', changed);
+    };
+  }, [pbr.enabled, activeTab, contextEpoch]);
+
+  // Each revision cancels outstanding imports from the previous document, tab or settings.
   useEffect(() => {
     if (activeTab !== 'subview') return;
     const canvas = preview3dCanvasRef.current;
     if (!canvas) return;
     let cancelled = false;
+    const options = pbrOptions(pbr, groundShadowOn);
     void Promise.all([
       import('../../domain/scene3d/mesh-loader'),
       import('../../domain/scene3d/software-mesh-rasterizer'),
-    ]).then(([{ createBuiltinCubeProp }, { renderMeshToGBuffer }]) => {
+    ]).then(async ([{ createBuiltinCubeProp }, { renderMeshToGBuffer }]) => {
       if (cancelled) return;
       const ctx = canvas.getContext('2d');
       if (!ctx || typeof ctx.createImageData !== 'function') return;
-      const mesh = loadedMeshRef.current ?? createBuiltinCubeProp(1.2);
-      const { shadedRgba } = renderMeshToGBuffer(mesh, 140, 140, {
-        yawDeg: objYawDeg,
-        pitchDeg: objPitchDeg,
-        distanceM: camDistM,
-      });
+      const mesh = loadedMesh ?? createBuiltinCubeProp(1.2);
+      const angles = { yawDeg: objYawDeg, pitchDeg: objPitchDeg };
+      if (options) {
+        try {
+          const { getAppScene3dRenderer } = await import('../../platform/browser/scene3d-renderer');
+          if (cancelled) return;
+          const port = getAppScene3dRenderer();
+          const frame = port.renderScene({ ...mesh, ...angles, dist: camDistM, pbr: options }, 140, 140);
+          if (frame && !port.isContextLost) {
+            if (gpuCanvas.current !== frame) {
+              gpuCanvas.current = frame;
+              setContextEpoch(epoch => epoch + 1);
+            }
+            ctx.clearRect(0, 0, 140, 140);
+            ctx.drawImage(frame, 0, 0);
+            return;
+          }
+        } catch {
+          // The lazy renderer and its context are optional for this preview.
+        }
+      }
+      if (cancelled) return;
+      const { shadedRgba } = renderMeshToGBuffer(mesh, 140, 140, { ...angles, distanceM: camDistM }, options);
       const img = ctx.createImageData(140, 140);
       img.data.set(shadedRgba);
       ctx.putImageData(img, 0, 0);
-    }).catch(reportImportError);
+    }).catch(error => { if (!cancelled) reportImportError(error); });
     return () => { cancelled = true; };
-  }, [activeTab, objYawDeg, objPitchDeg, camDistM, loadedMeshName]);
+  }, [doc.id, activeTab, objYawDeg, objPitchDeg, camDistM, loadedMesh, pbr, groundShadowOn, contextEpoch]);
 
   // Auto-capture Timelapse frames whenever `rev` increments while timelapseOn is true
   useEffect(() => {
@@ -1486,23 +1523,27 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
     setStatusMsg('CMYK (Japan Color 近似 / TAC 300%) プルーフ適用');
   };
 
-  const handleRender3dObjProp = async (objText?: string) => {
-    const { createBuiltinCubeProp, parseObjMesh } = await import('../../domain/scene3d/mesh-loader');
+  const canOutputProp = () => {
+    const state = useStore.getState();
+    return state.doc.id === doc.id && !state.isStroking && !state.quickMaskMode;
+  };
+
+  const handleRender3dObjProp = async (imported?: Mesh3D, gltf = false) => {
+    if (!canOutputProp()) return;
+    const { createBuiltinCubeProp } = await import('../../domain/scene3d/mesh-loader');
     const { renderMeshToGBuffer } = await import('../../domain/scene3d/software-mesh-rasterizer');
     const { convertLtRegion } = await import('../../domain/scene3d/lt-conversion');
-    const mesh = objText ? parseObjMesh(objText, 'Imported OBJ') : (loadedMeshRef.current ?? createBuiltinCubeProp(1.2));
-    if (objText) {
-      loadedMeshRef.current = mesh;
-      setLoadedMeshName(mesh.name);
-    }
+    if (!canOutputProp()) return;
+    const mesh = imported ?? loadedMesh ?? createBuiltinCubeProp(1.2);
     const { width, height } = useStore.getState().doc;
     const { gbuffer, shadedRgba } = renderMeshToGBuffer(mesh, width, height, {
       yawDeg: objYawDeg,
       pitchDeg: objPitchDeg,
       distanceM: camDistM,
-    });
+    }, pbrOptions(pbr, groundShadowOn));
     const lt = convertLtRegion(gbuffer, 0, 0, width, height, { toneLevels: 3 });
 
+    if (imported) setLoadedMesh(imported);
     addLayer();
     const state = useStore.getState();
     const layer = state.doc.layers.find((l) => l.id === state.doc.activeLayerId);
@@ -1516,49 +1557,22 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
       }
     }
     setLayerProps(layer.id, { name: `3D(${mesh.name})`, role: 'scene3d' });
-    commitEdit('3Dメッシュ陰影+LT出力', layer.id, before);
-    setStatusMsg(`3Dメッシュ出力 (${mesh.indices.length / 3}面 / 線${lt.vectorPolylines.length}本)`);
+    commitEdit(gltf ? '3D GLB/VRM/glTF陰影+LT出力' : '3Dメッシュ陰影+LT出力', layer.id, before);
+    setStatusMsg(gltf ? `3D読込完了 (${mesh.indices.length / 3}面)` : `3Dメッシュ出力 (${mesh.indices.length / 3}面 / 線${lt.vectorPolylines.length}本)`);
   };
 
   const handleImportObjFile = async () => {
+    if (!canOutputProp()) return;
     const { pickFile } = await import('../../io/files');
     const picked = await pickFile('.obj,.gltf,.glb,.vrm');
-    if (!picked) return;
+    if (!picked || !canOutputProp()) return;
+    const { parseObjMesh, parseGltfMesh, parseGlbMesh } = await import('../../domain/scene3d/mesh-loader');
     const lower = picked.name.toLowerCase();
-    if (lower.endsWith('.gltf') || lower.endsWith('.glb') || lower.endsWith('.vrm')) {
-      const { parseGltfMesh, parseGlbMesh } = await import('../../domain/scene3d/mesh-loader');
-      const { renderMeshToGBuffer } = await import('../../domain/scene3d/software-mesh-rasterizer');
-      const { convertLtRegion } = await import('../../domain/scene3d/lt-conversion');
-      const mesh = lower.endsWith('.gltf')
-        ? parseGltfMesh(new TextDecoder().decode(picked.buffer), picked.name)
-        : parseGlbMesh(new Uint8Array(picked.buffer), picked.name);
-      loadedMeshRef.current = mesh;
-      setLoadedMeshName(mesh.name);
-      const { width, height } = useStore.getState().doc;
-      const { gbuffer, shadedRgba } = renderMeshToGBuffer(mesh, width, height, {
-        yawDeg: objYawDeg,
-        pitchDeg: objPitchDeg,
-        distanceM: camDistM,
-      });
-      const lt = convertLtRegion(gbuffer, 0, 0, width, height, { toneLevels: 3 });
-      addLayer();
-      const state = useStore.getState();
-      const layer = state.doc.layers.find((l) => l.id === state.doc.activeLayerId);
-      if (!layer?.pixels) return;
-      const before = layer.pixels.slice();
-      layer.pixels.set(shadedRgba);
-      for (let i = 0; i < lt.lineMask.length; i += 1) {
-        if (lt.lineMask[i] === 255) {
-          const o = i * 4;
-          layer.pixels[o] = 0; layer.pixels[o + 1] = 0; layer.pixels[o + 2] = 0; layer.pixels[o + 3] = 255;
-        }
-      }
-      setLayerProps(layer.id, { name: `3D(${mesh.name})`, role: 'scene3d' });
-      commitEdit('3D GLB/VRM/glTF陰影+LT出力', layer.id, before);
-      setStatusMsg(`3D読込完了 (${mesh.indices.length / 3}面)`);
-      return;
-    }
-    await handleRender3dObjProp(new TextDecoder().decode(picked.buffer));
+    const gltf = /\.(gltf|glb|vrm)$/.test(lower);
+    const mesh = !gltf ? parseObjMesh(new TextDecoder().decode(picked.buffer), 'Imported OBJ')
+      : lower.endsWith('.gltf') ? parseGltfMesh(new TextDecoder().decode(picked.buffer), picked.name)
+      : parseGlbMesh(new Uint8Array(picked.buffer), picked.name);
+    await handleRender3dObjProp(mesh, gltf);
   };
 
   // --- Gap 1: Non-destructive Adjustment Layer & Liquify ---
@@ -2503,7 +2517,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
         {activeTab === 'subview' && (
           <>
             <LazyPart fallback={<div className="ex-status" >3Dプリミティブを読み込み中</div>}>
-              <Scene3dPropsPanel key={doc.id} onStatus={setStatusMsg} />
+              <Scene3dPropsPanel key={doc.id} pbr={pbr} onPbrChange={setPbr} onStatus={setStatusMsg} />
             </LazyPart>
             <div className="ex-card">
               <h4>3D デッサン人形ポーズ → LT 変換</h4>
@@ -2603,7 +2617,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
                   cursor: 'grab',
                 }}
               />
-              <div className="ex-status">モデル: {loadedMeshName} (ドラッグ回転可)</div>
+              <div className="ex-status">モデル: {loadedMesh?.name ?? 'Cube Prop'} (ドラッグ回転可)</div>
               <label className="ex-row">
                 <span>Yaw ({objYawDeg}°)</span>
                 <input type="range" min={-180} max={180} value={objYawDeg} onChange={(e) => setObjYawDeg(Number(e.target.value))} />
@@ -2613,8 +2627,8 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
                 <input type="range" min={-80} max={80} value={objPitchDeg} onChange={(e) => setObjPitchDeg(Number(e.target.value))} />
               </label>
               <div className="ex-row">
-                <button type="button" className="ex-btn" onClick={() => reportRejection(handleImportObjFile())}>.OBJ/.glTF/.VRM</button>
-                <button type="button" className="ex-btn" onClick={() => reportRejection(handleRender3dObjProp())}>3D小物テスト</button>
+                <button type="button" className="ex-btn" disabled={outputBlocked} onClick={() => reportRejection(handleImportObjFile())}>.OBJ/.glTF/.VRM</button>
+                <button type="button" className="ex-btn" disabled={outputBlocked} onClick={() => reportRejection(handleRender3dObjProp())}>3D小物テスト</button>
               </div>
             </div>
           </>

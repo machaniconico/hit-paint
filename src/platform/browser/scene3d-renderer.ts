@@ -1,3 +1,6 @@
+import type { Scene3dPbrOptions, PbrVec3, ShadowGeometry } from '../../core/scene3d-pbr';
+import { directionFromLight, resolvePbr, shadowFrame, validGeometry, validatePbrCamera, visitFaces } from '../../core/scene3d-pbr';
+
 /**
  * Phase 5 (D1) & Phase D: Shared GPU WebGL2 3D Shaded Mesh Renderer behind Scene3Renderer port.
  * Enforces strict <= 2 total WebGL2 contexts app-wide (1 shared 2D + at most 1 shared 3D),
@@ -18,6 +21,7 @@ export interface Scene3MeshPayload {
   /** 垂直画角(度)。既定 45 = scene3d-software-gbuffer / software-mesh-rasterizer と同じ。 */
   readonly fovYDeg?: number;
   readonly dist?: number;
+  readonly pbr?: Scene3dPbrOptions;
 }
 
 /** 入力メッシュの上限(過大メモリ確保の防止)。 */
@@ -132,14 +136,15 @@ function isFlatNumeric(v: unknown): v is ArrayLike<number> {
 }
 
 /** バッファ確保前にメッシュ入力を検証・正規化する。不正なら 'invalid'、メッシュ無しなら 'none'。 */
-function readMeshInput(payload: Scene3MeshPayload): MeshInput {
-  const hasMesh3D = payload.positions !== undefined || payload.indices !== undefined;
-  const hasLegacy = payload.vertices !== undefined || payload.faces !== undefined;
+function readMeshInput(payload: Scene3MeshPayload, strict = false): MeshInput {
+  const hasMesh3D = strict ? "positions" in payload || "indices" in payload : payload.positions !== undefined || payload.indices !== undefined;
+  const hasLegacy = strict ? "vertices" in payload || "faces" in payload : payload.vertices !== undefined || payload.faces !== undefined;
   if (!hasMesh3D && !hasLegacy) return { kind: 'none' };
 
   if (hasMesh3D) {
     const { positions, indices } = payload;
     if (!isFlatNumeric(positions) || !isFlatNumeric(indices)) return { kind: 'invalid' };
+    if (strict) return validGeometry({ positions, indices }) ? {kind:"mesh", positions, indices, faceCount:indices.length/3} : {kind:"invalid"};
     if (positions.length % 3 !== 0 || indices.length % 3 !== 0) return { kind: 'invalid' };
     const vertexCount = positions.length / 3;
     const faceCount = indices.length / 3;
@@ -175,7 +180,7 @@ function readMeshInput(payload: Scene3MeshPayload): MeshInput {
     }
   }
   // 検証済み・上限内なので平坦化の確保は安全
-  const positions = new Float32Array(vertices.length * 3);
+  const positions = new (strict ? Float64Array : Float32Array)(vertices.length * 3);
   for (let i = 0; i < vertices.length; i += 1) {
     positions[i * 3] = vertices[i][0];
     positions[i * 3 + 1] = vertices[i][1];
@@ -212,11 +217,35 @@ export function createSharedScene3DRenderer(): Scene3RendererPort {
   let posBuf: WebGLBuffer | null = null;
   let normBuf: WebGLBuffer | null = null;
   let createdContextCount = 0;
-  let forcedLost = false;
+  let simulatedLost = false, eventLost = false, generation = 0;
+  let pipeline: Pipeline | undefined;
+  const lost = () => simulatedLost || eventLost || (gl?.isContextLost() ?? false);
+  function invalidate() {
+    generation++;
+    pipeline = undefined;
+    program = posBuf = normBuf = null;
+  }
+  function release() {
+    const ctx = gl;
+    if (ctx && !lost()) {
+      pipeline?.release();
+      if (posBuf) ctx.deleteBuffer(posBuf);
+      if (normBuf) ctx.deleteBuffer(normBuf);
+      if (program) ctx.deleteProgram(program);
+    }
+    invalidate();
+  }
+  function onLost(event: Event) {
+    event.preventDefault();
+    eventLost = true;
+    invalidate();
+  }
+  function onRestored() { eventLost = false; }
+
 
   const ensureContext = (width: number, height: number): WebGL2RenderingContext | null => {
-    if (forcedLost) return null;
-    if (gl && !gl.isContextLost()) {
+    if (lost()) return null;
+    if (gl) {
       if (canvas && (canvas.width !== width || canvas.height !== height)) {
         canvas.width = width;
         canvas.height = height;
@@ -226,17 +255,8 @@ export function createSharedScene3DRenderer(): Scene3RendererPort {
     if (typeof document === 'undefined') return null;
     if (!canvas) {
       canvas = document.createElement('canvas');
-      canvas.addEventListener('webglcontextlost', (e) => {
-        e.preventDefault();
-        forcedLost = true;
-        // コンテキスト喪失で全 GL リソースは無効。復元後に 3 つ揃えて作り直す
-        program = null;
-        posBuf = null;
-        normBuf = null;
-      });
-      canvas.addEventListener('webglcontextrestored', () => {
-        forcedLost = false;
-      });
+      canvas.addEventListener('webglcontextlost', onLost);
+      canvas.addEventListener('webglcontextrestored', onRestored);
     }
     canvas.width = width;
     canvas.height = height;
@@ -295,12 +315,54 @@ export function createSharedScene3DRenderer(): Scene3RendererPort {
     }
   };
 
-  return {
+
+  function renderPhysical(payload: Scene3MeshPayload, options: Scene3dPbrOptions, width: number, height: number) {
+    const settings = resolvePbr(options);
+    const { yawDeg = 25, pitchDeg = 18, dist = 3.2, fovYDeg = 45 } = payload;
+    const cam = validatePbrCamera(width,height,yawDeg,pitchDeg,dist,fovYDeg);
+    const mesh = readMeshInput(payload,true);
+    if (mesh.kind === 'invalid') return null;
+    const ctx = ensureContext(width,height);
+    if (!ctx || !canvas || lost()) return null;
+    const viewport = ctx.getParameter(ctx.MAX_VIEWPORT_DIMS);
+    const size = settings.rig.shadowMapSize;
+    if (width>viewport[0] || height>viewport[1] || size>ctx.getParameter(ctx.MAX_TEXTURE_SIZE) ||
+        ctx.drawingBufferWidth!==width || ctx.drawingBufferHeight!==height) return null;
+    const frame = mesh.kind==='mesh' && shadowFrame(mesh,settings.rig);
+    if (mesh.kind!=='mesh' || !frame || !frame.count) {
+      clearOutput(ctx,width,height);
+      return ctx.getError()===ctx.NO_ERROR ? canvas : null;
+    }
+    const epoch = generation;
+    const alive = () => epoch===generation && !lost();
+    let candidate: Pipeline | undefined;
+    try {
+      candidate = pipeline && (!frame.matrix || pipeline.size===size) ? pipeline :
+        createPipeline(ctx,frame.matrix ? size : 0,alive);
+      drawPbr(ctx,candidate,mesh,frame,cam,settings,width,height);
+      if (!alive() || ctx.getError()!==ctx.NO_ERROR) return null;
+      if (candidate!==pipeline) {
+        pipeline?.release();
+        pipeline=candidate;
+      }
+      return canvas;
+    } finally {
+      if (alive()) {
+        ctx.bindFramebuffer(ctx.FRAMEBUFFER,null);
+        ctx.bindVertexArray(null);
+        ctx.depthFunc(ctx.LESS);
+        ctx.depthMask(true);
+        if (candidate!==pipeline) candidate?.release();
+      }
+    }
+  }
+
+  const port: Scene3RendererPort = {
     get createdContextCount() {
       return createdContextCount;
     },
     get isContextLost() {
-      return forcedLost || (gl?.isContextLost() ?? false);
+      return lost();
     },
     renderScene(scene, width, height) {
       if (
@@ -310,6 +372,11 @@ export function createSharedScene3DRenderer(): Scene3RendererPort {
         return null;
       }
       const payload = (scene ?? {}) as Scene3MeshPayload;
+      const options = payload.pbr;
+      if (options !== undefined) {
+        try { return renderPhysical(payload, options, width, height); }
+        catch { return null; }
+      }
       // 検証はバッファ確保・GL 呼び出しより前。不正入力は例外にせず null
       const input = readMeshInput(payload);
       if (input.kind === 'invalid') return null;
@@ -387,22 +454,303 @@ export function createSharedScene3DRenderer(): Scene3RendererPort {
       return canvas;
     },
     simulateContextLoss() {
-      forcedLost = true;
+      release();
+      simulatedLost = true;
     },
     restoreContext() {
-      forcedLost = false;
+      simulatedLost = false;
     },
     dispose() {
-      if (gl) {
-        if (posBuf) gl.deleteBuffer(posBuf);
-        if (normBuf) gl.deleteBuffer(normBuf);
-        if (program) gl.deleteProgram(program);
-      }
-      posBuf = null;
-      normBuf = null;
-      program = null;
+      canvas?.removeEventListener('webglcontextlost', onLost);
+      canvas?.removeEventListener('webglcontextrestored', onRestored);
+      release();
+      if (gl && !lost() && typeof gl.getExtension === 'function') gl.getExtension('WEBGL_lose_context')?.loseContext();
       gl = null;
       canvas = null;
+      eventLost = false;
+      if (appRenderer === port) appRenderer = undefined;
     },
   };
+  return port;
+}
+
+const DEPTH_VS = `#version 300 es
+layout(location=0) in vec3 position;
+uniform mat4 lightSpace;
+void main() { gl_Position = lightSpace * vec4(position,1.0); }`;
+const DEPTH_FS = `#version 300 es
+precision highp float;
+void main() {}`;
+
+const PBR_VS = `#version 300 es
+layout(location=0) in vec3 position;
+layout(location=1) in vec3 normal;
+uniform mat4 mvp;
+uniform bool ground;
+out vec3 point, face;
+void main() {
+  point = position;
+  face = normal;
+  if (ground) {
+    vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);
+    gl_Position = vec4(p,1.0,1.0);
+  } else gl_Position = mvp * vec4(position,1.0);
+}`;
+
+const PBR_FS = `#version 300 es
+precision highp float;
+precision highp int;
+in vec3 point, face;
+uniform vec3 eye, base, keyDir, keyColor, fillDir, fillColor;
+uniform float metallic, roughness, ambient, bias, strength, softness;
+uniform mat4 lightSpace;
+uniform highp sampler2D depths;
+uniform bool ground;
+uniform mat3 rotation;
+uniform vec2 halfSize;
+uniform float focal, floorY;
+out vec4 outputColor;
+
+float tap(ivec2 p, int size, float z) {
+  if (min(p.x,p.y)<0 || max(p.x,p.y)>=size) return 1.0;
+  return step(z,texelFetch(depths,p,0).r);
+}
+float visibility(vec3 world) {
+  if (strength==0.0) return 1.0;
+  vec3 s=(lightSpace*vec4(world,1.0)).xyz*0.5+0.5;
+  if (any(lessThan(s,vec3(0))) || any(greaterThan(s,vec3(1)))) return 1.0;
+  int size=textureSize(depths,0).x;
+  ivec2 p=min(ivec2(size-1),ivec2(floor(s.xy*float(size))));
+  float center=tap(p,size,s.z-bias);
+  if (softness==0.0) return center;
+  int stride=int(ceil(3.0*softness));
+  float sum=0.0;
+  for (int i=-1;i<=1;i++) for (int j=-1;j<=1;j++)
+    sum+=tap(p+ivec2(i,j)*stride,size,s.z-bias);
+  return mix(center,sum/9.0,softness);
+}
+vec3 direct(vec3 n,vec3 v,vec3 l,vec3 color) {
+  float nl=clamp(dot(n,l),0.0,1.0), nv=clamp(dot(n,v),0.0,1.0);
+  if (nl<=0.0 || nv<=0.0 || length(l+v)<=1e-12) return vec3(0);
+  vec3 h=normalize(l+v);
+  float nh=clamp(dot(n,h),0.0,1.0), vh=clamp(dot(v,h),0.0,1.0);
+  float a2=pow(roughness,4.0), k=pow(roughness+1.0,2.0)/8.0;
+  float term=nh*nh*(a2-1.0)+1.0;
+  float d=a2/(3.14159265*term*term);
+  float g=nl/(nl*(1.0-k)+k)*nv/(nv*(1.0-k)+k);
+  vec3 f0=mix(vec3(0.04),base,metallic);
+  vec3 f=f0+(1.0-f0)*pow(1.0-vh,5.0);
+  return ((1.0-f)*(1.0-metallic)*base/3.14159265+d*g*f/max(4.0*nl*nv,1e-6))*color*nl;
+}
+void main() {
+  if (ground) {
+    vec3 ray=transpose(rotation)*vec3((gl_FragCoord.xy-halfSize)/focal,-1.0);
+    if (ray.y==0.0) discard;
+    float z=(floorY-eye.y)/ray.y;
+    if (!(z>=0.1 && z<=100.0)) discard;
+    outputColor=vec4(0,0,0,strength*(1.0-visibility(eye+ray*z)));
+    return;
+  }
+  vec3 v=normalize(eye-point), n=normalize(face);
+  if (dot(v,n)<0.0) n=-n;
+  vec3 x=base*ambient+direct(n,v,keyDir,keyColor)*(1.0-strength*(1.0-visibility(point)))
+    +direct(n,v,fillDir,fillColor);
+  x=clamp(x,0.0,1e6);
+  x=clamp(x*(2.51*x+0.03)/(x*(2.43*x+0.59)+0.14),0.0,1.0);
+  outputColor=vec4(mix(12.92*x,1.055*pow(x,vec3(1.0/2.4))-0.055,greaterThan(x,vec3(0.0031308))),1);
+}`;
+
+type GL = WebGL2RenderingContext;
+type Release = () => void;
+function required<T>(value: T | null) {
+  if (value === null) throw new Error('PBR resource unavailable');
+  return value;
+}
+
+// A candidate owns every handle until its first successful frame.
+function createPipeline(gl: GL, size: number, alive: () => boolean) {
+  const releases: Release[] = [];
+  function own<T>(value: T | null, remove: (v: T) => void) {
+    const handle = required(value);
+    releases.push(() => remove(handle));
+    return handle;
+  }
+  function release() {
+    if (alive()) releases.splice(0).reverse().forEach(safeDelete);
+  }
+  function link(vs: string, fs: string, names: string) {
+    const shaders: WebGLShader[] = [];
+    try {
+      shaders.push(compile3d(gl, gl.VERTEX_SHADER, vs));
+      shaders.push(compile3d(gl, gl.FRAGMENT_SHADER, fs));
+      const program = own(gl.createProgram(), p => gl.deleteProgram(p));
+      for (const shader of shaders) gl.attachShader(program, shader);
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error('PBR link failed');
+      const uniforms: Record<string, WebGLUniformLocation> = {};
+      for (const name of names.split(' ')) uniforms[name] = required(gl.getUniformLocation(program, name));
+      return { program, uniforms };
+    } finally {
+      if (alive()) for (const shader of shaders) gl.deleteShader(shader);
+    }
+  }
+  try {
+    for (let i = 0; i < 8 && gl.getError() !== gl.NO_ERROR; i++) {
+      /* drain prior errors */
+    }
+    const color = link(
+      PBR_VS,
+      PBR_FS,
+      'mvp ground eye base keyDir keyColor fillDir fillColor metallic roughness ambient bias strength softness lightSpace depths rotation halfSize focal floorY',
+    );
+    const depth = size ? link(DEPTH_VS, DEPTH_FS, 'lightSpace') : null;
+    const vao = own(gl.createVertexArray(), v => gl.deleteVertexArray(v));
+    gl.bindVertexArray(vao);
+    const buffers = [0, 1].map(i => {
+      const buffer = own(gl.createBuffer(), b => gl.deleteBuffer(b));
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.enableVertexAttribArray(i);
+      gl.vertexAttribPointer(i, 3, gl.FLOAT, false, 0, 0);
+      return buffer;
+    });
+    let texture: WebGLTexture | null = null,
+      fbo: WebGLFramebuffer | null = null;
+    if (size) {
+      texture = own(gl.createTexture(), t => gl.deleteTexture(t));
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.NEAREST);
+      for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, p, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.NONE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, size, size, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+      if (gl.getError() !== gl.NO_ERROR) throw new Error('Depth storage failed');
+      fbo = own(gl.createFramebuffer(), f => gl.deleteFramebuffer(f));
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, texture, 0);
+      gl.drawBuffers([gl.NONE]);
+      gl.readBuffer(gl.NONE);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE)
+        throw new Error('Incomplete shadow map');
+    }
+    if (!alive() || gl.getError() !== gl.NO_ERROR) throw new Error('PBR setup failed');
+    return { color, depth, vao, buffers, texture, fbo, size, release };
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
+type Pipeline = ReturnType<typeof createPipeline>;
+type Camera = ReturnType<typeof validatePbrCamera>;
+function orbitPbr(cam: Camera, width: number, height: number, center: PbrVec3) {
+  const { yaw, pitch, dist, focal } = cam;
+  const cy = Math.cos(yaw),
+    sy = Math.sin(yaw),
+    cp = Math.cos(pitch),
+    sp = Math.sin(pitch);
+  const rotation = [cy, sp * sy, -cp * sy, 0, cp, sp, sy, -sp * cy, cp * cy];
+  const eye = [-cp * sy * dist - center.x, sp * dist - center.y, cp * cy * dist - center.z];
+  const mvp = new Float32Array(16);
+  const zScale = 100.1 / 99.9;
+  for (let i = 0; i < 4; i++) {
+    const row = (r: number) =>
+      i < 3 ? rotation[3 * i + r] : -eye.reduce((sum, e, j) => sum + rotation[j * 3 + r] * e, 0);
+    mvp[i * 4] = (row(0) * 2 * focal) / width;
+    mvp[i * 4 + 1] = (row(1) * 2 * focal) / height;
+    mvp[i * 4 + 2] = -row(2) * zScale - (i === 3 ? 20 / 99.9 : 0);
+    mvp[i * 4 + 3] = -row(2);
+  }
+  return { rotation, eye, mvp };
+}
+
+function drawPbr(
+  gl: GL,
+  pipeline: Pipeline,
+  mesh: ShadowGeometry,
+  frame: ReturnType<typeof shadowFrame>,
+  cam: Camera,
+  { material, rig }: ReturnType<typeof resolvePbr>,
+  width: number,
+  height: number,
+) {
+  const { center, count, ground, matrix } = frame;
+  const { vao, buffers, depth, color, texture, fbo, size } = pipeline;
+  const positions = new Float32Array(count * 3),
+    normals = new Float32Array(count * 3);
+  let offset = 0;
+  visitFaces(mesh, (a, b, c, n) => {
+    for (const p of [a, b, c]) {
+      positions.set([p.x - center.x, p.y - center.y, p.z - center.z], offset);
+      normals.set([n.x, n.y, n.z], offset);
+      offset += 3;
+    }
+  });
+  gl.bindVertexArray(vao);
+  buffers.forEach((b, i) => {
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, i ? normals : positions, gl.DYNAMIC_DRAW);
+  });
+  gl.enable(gl.DEPTH_TEST);
+  gl.disable(gl.CULL_FACE);
+  gl.depthFunc(gl.LESS);
+  gl.depthMask(true);
+  gl.clearDepth(1);
+  gl.activeTexture(gl.TEXTURE0);
+  if (matrix && depth) {
+    for (let i = 0; i < 3; i++)
+      matrix[i + 12] += matrix[i] * center.x + matrix[i + 4] * center.y + matrix[i + 8] * center.z;
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.viewport(0, 0, size, size);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+    gl.useProgram(depth.program);
+    gl.uniformMatrix4fv(depth.uniforms.lightSpace, false, new Float32Array(matrix));
+    gl.drawArrays(gl.TRIANGLES, 0, count);
+  }
+  clearOutput(gl, width, height);
+  gl.useProgram(color.program);
+  const u = color.uniforms;
+  const { eye, rotation, mvp } = orbitPbr(cam, width, height, center);
+  gl.uniformMatrix4fv(u.mvp, false, mvp);
+  gl.uniformMatrix3fv(u.rotation, false, rotation);
+  gl.uniform3fv(u.eye, eye);
+  gl.uniform2f(u.halfSize, width / 2, height / 2);
+  gl.uniform1f(u.focal, cam.focal);
+  gl.uniform1f(u.floorY, -center.y);
+  gl.uniform3fv(u.base, [...material.baseColor]);
+  gl.uniform1f(u.metallic, material.metallic);
+  gl.uniform1f(u.roughness, material.roughness);
+  gl.uniform1f(u.ambient, rig.ambient);
+  gl.uniform1f(u.bias, rig.shadowBias);
+  gl.uniform1f(u.strength, matrix ? rig.shadowStrength : 0);
+  gl.uniform1f(u.softness, rig.shadowSoftness);
+  for (const name of ['key', 'fill'] as const) {
+    const source = rig[name];
+    const { x, y, z } = directionFromLight(source ?? rig.key);
+    gl.uniform3f(u[name + 'Dir'], x, y, z);
+    gl.uniform3fv(u[name + 'Color'], source ? source.color.map(c => c * source.intensity) : [0, 0, 0]);
+  }
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.uniform1i(u.depths, 0);
+  if (matrix) gl.uniformMatrix4fv(u.lightSpace, false, new Float32Array(matrix));
+  gl.uniform1i(u.ground, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, count);
+  if (ground) {
+    gl.depthMask(false);
+    gl.depthFunc(gl.EQUAL);
+    gl.uniform1i(u.ground, 1);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+}
+function clearOutput(gl: GL, width: number, height: number) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, width, height);
+  gl.clearColor(0, 0, 0, 0);
+  gl.clearDepth(1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+}
+
+let appRenderer: Scene3RendererPort | undefined;
+export function getAppScene3dRenderer(): Scene3RendererPort {
+  return (appRenderer ??= createSharedScene3DRenderer());
 }

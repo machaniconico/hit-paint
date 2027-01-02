@@ -1,3 +1,5 @@
+import { renderPbr } from './software-pbr';
+import { resolvePbr, validatePbrCamera, type Scene3dPbrOptions } from './pbr-lighting';
 import { vec3Add, vec3Cross, vec3Dot, vec3Norm, vec3Scale, vec3Sub, type Vec3 } from './mannequin';
 import type { LtGBuffer } from './lt-conversion';
 import { rasterizeTriangle } from './software-mesh-rasterizer';
@@ -181,6 +183,79 @@ function projectTriangle(
   }
 }
 
+function transformVertex(mesh: PrimitiveMesh, { position, scale, yawDeg }: PrimitiveInstance) {
+  const sin = Math.sin(yawDeg * radians),
+    cos = Math.cos(yawDeg * radians);
+  const rotate = ({ x, y, z }: Vec3): Vec3 => ({ x: x * cos + z * sin, y, z: z * cos - x * sin });
+  return (i: number) => {
+    const { x, y, z } = readVec(mesh.positions, i);
+    const world = vec3Add(position, rotate({ x: x * scale.x, y: y * scale.y, z: z * scale.z }));
+    const n = readVec(mesh.normals, i);
+    const worldNormal = vec3Norm(rotate({ x: n.x / scale.x, y: n.y / scale.y, z: n.z / scale.z }));
+    return { world, worldNormal };
+  };
+}
+
+function expandPrimitives(primitives: readonly PrimitiveInstance[]) {
+  // Counts for the default 24 segments, checked before generating any meshes.
+  const counts = { cube: [24, 12], 'room-box': [16, 8], sphere: [266, 528], cylinder: [98, 96] };
+  let vertices = 0,
+    faces = 0;
+  for (const { kind } of primitives) {
+    if (!Object.prototype.hasOwnProperty.call(counts, kind)) throw new RangeError('Unknown primitive kind');
+    vertices += counts[kind][0];
+    faces += counts[kind][1];
+    if (vertices > 1000000 || faces > 500000) throw new RangeError('Primitive mesh too large');
+  }
+  const meshes = new Map<PrimitiveKind, PrimitiveMesh>();
+  function scan(output?: {
+    positions: Float64Array;
+    normals: Float64Array;
+    indices: Uint32Array;
+    triangleObjectIds: Uint32Array;
+  }) {
+    let vertex = 0,
+      index = 0;
+    for (const instance of primitives) {
+      const mesh = meshes.get(instance.kind) ?? createPrimitiveMesh(instance.kind);
+      meshes.set(instance.kind, mesh);
+      const transform = transformVertex(mesh, { ...instance, yawDeg: instance.yawDeg % 360 });
+      if (output) {
+        output.triangleObjectIds.fill(instance.objectId, index / 3, (index + mesh.indices.length) / 3);
+        for (const i of mesh.indices) output.indices[index++] = vertex + i;
+      }
+      for (let i = 0; i < mesh.positions.length / 3; i++) {
+        const { world, worldNormal } = transform(i);
+        if (!components(world).every(x => Math.abs(x) <= 1e12)) throw new RangeError('Invalid world coordinates');
+        if (output) {
+          output.positions.set(components(world), vertex * 3);
+          output.normals.set(components(worldNormal), vertex * 3);
+          vertex++;
+        }
+      }
+    }
+  }
+  scan();
+  const result = {
+    positions: new Float64Array(vertices * 3),
+    normals: new Float64Array(vertices * 3),
+    indices: new Uint32Array(faces * 3),
+    triangleObjectIds: new Uint32Array(faces),
+  };
+  scan(result);
+  return result;
+}
+
+function renderPhysicalScene(
+  width: number, height: number, primitives: readonly PrimitiveInstance[], camera: PrimitiveCamera, light: DirectionalLight,
+  pbr: Scene3dPbrOptions,
+) {
+  validateScene(width, height, primitives, camera, light);
+  const cam = validatePbrCamera(width, height, camera.yawDeg, camera.pitchDeg, camera.distM, camera.fovDeg);
+  const settings = resolvePbr(pbr, light);
+  return renderPbr(expandPrimitives(primitives), width, height, cam, settings);
+}
+
 function renderScene(
   width: number, height: number, primitives: readonly PrimitiveInstance[], camera: PrimitiveCamera, light: DirectionalLight,
   lt: boolean,
@@ -214,19 +289,15 @@ function renderScene(
 
   const floorIds = new Set<number>();
   for (const instance of primitives) {
-    const { kind, position, scale, yawDeg, objectId } = instance;
+    const { kind, position, scale, objectId } = instance;
     const mesh = meshes.get(kind) ?? createPrimitiveMesh(kind);
     meshes.set(kind, mesh);
-    const sin = Math.sin(yawDeg * radians), cos = Math.cos(yawDeg * radians);
-    const rotate = ({ x, y, z }: Vec3): Vec3 => ({ x: x * cos + z * sin, y, z: z * cos - x * sin });
+    const transform = transformVertex(mesh, instance);
     const vertices: ClipVertex[] = [];
     const shadowVertices: ClipVertex[] = [];
     if (kind === 'room-box' && Math.abs(position.y - scale.y / 2) < 1e-6) floorIds.add(objectId);
     for (let i = 0; i < mesh.positions.length / 3; i++) {
-      const { x, y, z } = readVec(mesh.positions, i);
-      const world = vec3Add(position, rotate({ x: x * scale.x, y: y * scale.y, z: z * scale.z }));
-      const n = readVec(mesh.normals, i);
-      const worldNormal = vec3Norm(rotate({ x: n.x / scale.x, y: n.y / scale.y, z: n.z / scale.z }));
+      const { world, worldNormal } = transform(i);
       vertices.push({ point: toCamera(world), normal: worldNormal });
       if (mask && kind !== 'room-box') {
         const distance = Math.max(0, world.y) / lightDir.y;
@@ -322,14 +393,38 @@ function renderScene(
 
 export function renderPrimitivesScene(
   width: number, height: number, primitives: readonly PrimitiveInstance[], camera: PrimitiveCamera, light: DirectionalLight,
+  pbr?: Scene3dPbrOptions,
+): RenderedPrimitives;
+export function renderPrimitivesScene(
+  width: number, height: number, primitives: readonly PrimitiveInstance[], camera: PrimitiveCamera, light: DirectionalLight,
+): RenderedPrimitives;
+export function renderPrimitivesScene(
+  width: number, height: number, primitives: readonly PrimitiveInstance[], camera: PrimitiveCamera, light: DirectionalLight,
+  pbr?: Scene3dPbrOptions,
 ): RenderedPrimitives {
+  if (pbr !== undefined) {
+    const { shadedRgba, gbuffer } = renderPhysicalScene(width, height, primitives, camera, light, pbr);
+    return { rgba: shadedRgba, depth: gbuffer.depth, objectIds: Uint16Array.from(gbuffer.objectId) };
+  }
   const { rgba, depth, objectIds } = renderScene(width, height, primitives, camera, light, false);
   return { rgba, depth, objectIds };
 }
 
 export function renderPrimitivesToGBuffer(
   width: number, height: number, primitives: readonly PrimitiveInstance[], camera: PrimitiveCamera, light: DirectionalLight,
+  pbr?: Scene3dPbrOptions,
+): { rgba: Uint8ClampedArray; gbuffer: LtGBuffer };
+export function renderPrimitivesToGBuffer(
+  width: number, height: number, primitives: readonly PrimitiveInstance[], camera: PrimitiveCamera, light: DirectionalLight,
+): { rgba: Uint8ClampedArray; gbuffer: LtGBuffer };
+export function renderPrimitivesToGBuffer(
+  width: number, height: number, primitives: readonly PrimitiveInstance[], camera: PrimitiveCamera, light: DirectionalLight,
+  pbr?: Scene3dPbrOptions,
 ): { rgba: Uint8ClampedArray; gbuffer: LtGBuffer } {
+  if (pbr !== undefined) {
+    const { shadedRgba, gbuffer } = renderPhysicalScene(width, height, primitives, camera, light, pbr);
+    return { rgba: shadedRgba, gbuffer };
+  }
   const { rgba, depth, objectIds, normal, luminance } = renderScene(width, height, primitives, camera, light, true);
   return { rgba, gbuffer: { width, height, depth, objectId: Uint32Array.from(objectIds), normal: normal!, luminance } };
 }

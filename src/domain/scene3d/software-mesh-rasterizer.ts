@@ -3,6 +3,10 @@
  * Supports arbitrary imported OBJ/glTF Mesh3D models with Z-buffer, Blinn-Phong lighting,
  * camera orbit (yaw/pitch/distance), and direct LtGBuffer output for high-precision LT conversion.
  */
+import { renderPbr } from './software-pbr';
+import { rasterizeTriangle, resolvePbr, validGeometry, validatePbrCamera, type Scene3dPbrOptions } from './pbr-lighting';
+export { rasterizeTriangle } from './pbr-lighting';
+
 import { vec3Cross, vec3Dot, vec3Norm, vec3Sub, type Vec3 } from './mannequin';
 import type { LtGBuffer } from './lt-conversion';
 import type { Mesh3D } from './mesh-loader';
@@ -34,31 +38,6 @@ function rotatePoint(p: Vec3, yawRad: number, pitchRad: number): Vec3 {
   };
 }
 
-/** Visit covered pixel centres with screen-space barycentric weights. */
-export function rasterizeTriangle(
-  width: number, height: number,
-  x0: number, y0: number, x1: number, y1: number, x2: number, y2: number,
-  write: (index: number, w0: number, w1: number, w2: number) => void,
-): void {
-  const area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
-  if (Math.abs(area) < 1e-4) return;
-  const invArea = 1 / area;
-  const minX = Math.max(0, Math.floor(Math.min(x0, x1, x2)));
-  const maxX = Math.min(width - 1, Math.ceil(Math.max(x0, x1, x2)));
-  const minY = Math.max(0, Math.floor(Math.min(y0, y1, y2)));
-  const maxY = Math.min(height - 1, Math.ceil(Math.max(y0, y1, y2)));
-  for (let py = minY; py <= maxY; py++) {
-    const sy = py + 0.5;
-    for (let px = minX; px <= maxX; px++) {
-      const sx = px + 0.5;
-      const w0 = ((x1 - sx) * (y2 - sy) - (y1 - sy) * (x2 - sx)) * invArea;
-      const w1 = ((x2 - sx) * (y0 - sy) - (y2 - sy) * (x0 - sx)) * invArea;
-      const w2 = 1 - w0 - w1;
-      if (w0 >= -1e-5 && w1 >= -1e-5 && w2 >= -1e-5) write(py * width + px, w0, w1, w2);
-    }
-  }
-}
-
 /**
  * Rasterize a 3D triangle mesh into both shaded RGBA preview and an exact LtGBuffer.
  */
@@ -67,7 +46,27 @@ export function renderMeshToGBuffer(
   width: number,
   height: number,
   cam: MeshRenderCamera,
+  pbr?: Scene3dPbrOptions,
+): MeshRenderOutput;
+export function renderMeshToGBuffer(
+  mesh: Mesh3D,
+  width: number,
+  height: number,
+  cam: MeshRenderCamera,
+): MeshRenderOutput;
+export function renderMeshToGBuffer(
+  mesh: Mesh3D,
+  width: number,
+  height: number,
+  cam: MeshRenderCamera,
+  pbr?: Scene3dPbrOptions,
 ): MeshRenderOutput {
+  if (pbr !== undefined) {
+    if (!cam || !validGeometry(mesh)) throw new RangeError('Invalid PBR mesh');
+    const { yawDeg, pitchDeg, distanceM, fovYDeg = 45 } = cam;
+    const camera = validatePbrCamera(width, height, yawDeg, pitchDeg, distanceM, fovYDeg);
+    return renderPbr(mesh, width, height, camera, resolvePbr(pbr));
+  }
   const depth = new Float32Array(width * height).fill(Infinity);
   const normal = new Float32Array(width * height * 3);
   const objectId = new Uint32Array(width * height);
