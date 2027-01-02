@@ -11,6 +11,7 @@ import { decodeTilePng } from '../../src/io/hitbook-codecs';
 import { exportAnimationVideo, exportSyncedMovieBundle } from '../../src/io/video';
 import { useStore } from '../../src/state/store';
 import { evaluateCamera2D } from '../../src/domain/anim/camera2d';
+import SelectionTransformOverlay from '../../src/ui/SelectionTransformOverlay';
 import { FileMenus } from '../../src/ui/FileMenus';
 import { applyCameraPoseToRgba, getAnimSession } from '../../src/ui/palettes/AnimExControls';
 import { editableVectorLayer, VectorCorrectionOverlay } from '../../src/ui/VectorCorrectionOverlay';
@@ -388,8 +389,7 @@ describe('Animation EX dock', () => {
     expect(button('停止').disabled).toBe(true);
   });
 
-  it('uses Web Audio time and stops the scheduled source and rAF on stop, seek and unmount', async () => {
-    addFrames(5);
+  function mockAudioClock() {
     const contexts: MockAudioContext[] = [];
     class MockAudioContext {
       currentTime = 5;
@@ -405,6 +405,12 @@ describe('Animation EX dock', () => {
       createBufferSource() { return this.source; }
     }
     vi.stubGlobal('AudioContext', MockAudioContext);
+    return contexts;
+  }
+
+  it('uses Web Audio time and stops the scheduled source and rAF on stop, seek and unmount', async () => {
+    addFrames(5);
+    const contexts = mockAudioClock();
     armAudio();
     await click('WAV読込');
     change(OFFSET, '-0.05');
@@ -1035,5 +1041,259 @@ describe('Animation EX dock', () => {
     expect(viewport()).not.toEqual(otherBase);
     await click('選択キーを削除');
     expect(viewport()).toEqual(otherBase);
+  });
+
+  const audioToggle = '波形・リップシンク';
+  const wave = () => container.querySelector<HTMLElement>('.audio-waveform-lip-sync [role="slider"]')!;
+  const cell = () => container.querySelector<HTMLButtonElement>('.aw-strip button[tabindex="0"]')!;
+  const openAudio = async () => {
+    await click(audioToggle);
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(wave()).toBeTruthy();
+  };
+
+  it('M42-05 seeks and follows the audio clock without leaking drawing shortcuts', async () => {
+    const contexts = mockAudioClock();
+    armAudio();
+    await click('WAV読込');
+    await openAudio();
+    expect(wave().getAttribute('aria-disabled')).toBe('true');
+    const original = useStore.getState().timeline;
+    act(() => useStore.setState({ timeline: { ...original, frames: [] } }));
+    expect(container.textContent).toContain('コマがありません');
+    expect(wave().querySelector('.aw-head')).toBeNull();
+    act(() => useStore.setState({ timeline: original }));
+    addFrames(12);
+    const scan = vi.spyOn(await import('../../src/domain/anim/audio-waveform'), 'waveformSteps');
+    const hit = (clientX: number, width = 200) => act(() => {
+      Object.assign(wave(), { getBoundingClientRect: () => ({ left: 10, width }) });
+      wave().dispatchEvent(new MouseEvent('click', { bubbles: true, clientX }));
+    });
+    hit(210);
+    expect(currentFrame()).toBe(12);
+    hit(10, 0);
+    hit(10, NaN);
+    expect(currentFrame()).toBe(12);
+    hit(10);
+    expect(currentFrame()).toBe(0);
+    press(wave(), 'ArrowUp', true);
+    expect(currentFrame()).toBe(10);
+    press(wave(), 'ArrowLeft');
+    expect(currentFrame()).toBe(9);
+    press(wave(), 'End');
+    expect(currentFrame()).toBe(12);
+    act(() => useStore.setState({ isStroking: true }));
+    press(wave(), 'Home');
+    expect(wave().getAttribute('aria-valuenow')).toBe('13');
+    act(() => useStore.setState({ isStroking: false }));
+    press(wave(), 'Home');
+    await click('再生');
+    const first = cell();
+    act(() => first.focus());
+    contexts[0].currentTime += .09;
+    tick(450);
+    expect(wave().getAttribute('aria-valuenow')).toBe('3');
+    expect(Number(wave().querySelector('line')!.getAttribute('x1'))).toBeCloseTo(2.5 * 1024 / 13);
+    expect(document.activeElement).toBe(first);
+    act(() => wave().focus());
+    expect(cell().getAttribute('aria-label')).toContain('3コマ');
+    press(wave(), 'ArrowRight');
+    expect(contexts[0].source.stop).toHaveBeenCalledTimes(1);
+    expect(pendingFrames.size).toBe(0);
+    expect(scan).not.toHaveBeenCalled();
+    await openGraph();
+    await click('現在コマにキーを追加');
+    pointer(marker(3), 'pointerdown');
+    expect(graph().textContent).toContain('取消');
+    hit(60);
+    expect(graph().textContent).not.toContain('取消');
+    expect(pendingFrames.size).toBe(0);
+    const input = control('感度（倍率）');
+    act(() => input.focus());
+    change('感度（倍率）', '');
+    expect(input.getAttribute('aria-invalid')).toBe('true');
+    act(() => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true })); });
+    expect(input.value).toBe('');
+    press(input, 'Escape');
+    expect(input.value).toBe('1.00');
+    const host = document.body.appendChild(document.createElement('div'));
+    const overlay = createRoot(host);
+    const { tool } = useStore.getState();
+    const close = vi.fn();
+    try {
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+      act(() => {
+        const store = useStore.getState();
+        store.setTool('select-rect');
+        store.selectRect({ x: 1, y: 0, w: 1, h: 1 }, 'replace');
+        overlay.render(createElement('div', {}, createElement(FileMenus), createElement(SelectionTransformOverlay, { close })));
+      });
+      const before = useStore.getState().doc;
+      const pixels = before.layers[0].pixels!.slice();
+      act(() => wave().focus());
+      press(wave(), 'ArrowLeft');
+      expect(currentFrame()).toBe(2);
+      for (const target of [wave(), button(audioToggle), cell(), input]) {
+        act(() => target.focus());
+        for (const key of ['Delete','Backspace',' ']) press(target, key);
+      }
+      expect(useStore.getState().doc.selection).toEqual(before.selection);
+      expect(useStore.getState().doc.layers[0].pixels).toEqual(pixels);
+      expect(useStore.getState().tool).toBe('select-rect');
+      expect(close).not.toHaveBeenCalled();
+      act(() => overlay.render(createElement(FileMenus)));
+      const outside = host.querySelector('summary')!;
+      act(() => outside.focus());
+      press(outside, 'ArrowLeft');
+      expect(useStore.getState().doc.selection?.mask).toEqual(Uint8ClampedArray.of(255, 0));
+    } finally {
+      act(() => { overlay.unmount(); useStore.getState().setTool(tool); });
+      host.remove();
+    }
+    await click(audioToggle);
+    expect(document.activeElement).toBe(button(audioToggle));
+  });
+
+  it('M42-06 updates timing live and keeps only the current document and clip analysis', async () => {
+    addFrames(9);
+    armAudio();
+    await click('WAV読込');
+    await openAudio();
+    const path = () => wave().querySelector('.aw-peak')?.getAttribute('d');
+    const original = path();
+    const shape = '現在コマの口形状';
+    expect(control(shape).value).toBe('large');
+    change(OFFSET, '.1');
+    expect(path()).not.toBe(original);
+    expect(control(shape).value).toBe('closed');
+    change(OFFSET, '0');
+    change(TRIM_END, '0');
+    expect(control(shape).value).toBe('closed');
+    change(TRIM_END, '1');
+    expect(path()).toBe(original);
+    const scan = vi.spyOn(await import('../../src/domain/anim/lip-sync'), 'featureSteps');
+    act(() => cell().click());
+    expect(cell().getAttribute('aria-label')).toBe('1コマ、閉、手動');
+    act(() => cell().focus());
+    press(cell(), 'ArrowRight');
+    expect(document.activeElement).toBe(cell());
+    press(cell(), 'Enter');
+    press(cell(), ' ');
+    expect(cell().getAttribute('aria-label')).toBe('2コマ、小、手動');
+    await click('このコマを自動に戻す');
+    expect(cell().getAttribute('aria-label')).toBe('2コマ、大、自動');
+    change(shape, 'medium');
+    change('感度（倍率）', '9');
+    blur('感度（倍率）');
+    change('最小ホールド（コマ）', '-1');
+    press(control('最小ホールド（コマ）'), 'Enter');
+    expect(control('最小ホールド（コマ）').value).toBe('1');
+    expect(scan).not.toHaveBeenCalled();
+    change('アニメFPS', '12');
+    expect(scan).toHaveBeenCalledTimes(1);
+    expect(control(shape).value).toBe('medium');
+    scan.mockImplementationOnce(() => { throw new Error('analysis'); });
+    change(OFFSET, '.01');
+    expect(container.querySelector('.audio-waveform-lip-sync [role="alert"]')?.textContent).toContain('解析に失敗');
+    expect(control(shape).disabled).toBe(true);
+    change(OFFSET, '0');
+    expect(control(shape).value).toBe('medium');
+    await click(audioToggle);
+    await openAudio();
+    expect(control('感度（倍率）').value).toBe('4.00');
+    await click('手動指定をすべて解除（2件）');
+    expect(cell().getAttribute('aria-label')).toContain('自動');
+    press(wave(), 'Home');
+    change(shape, 'small');
+    const { doc, timeline } = useStore.getState();
+    press(wave(), 'End');
+    change(shape, 'pin');
+    expect(cell().getAttribute('aria-label')).toBe('10コマ、大、手動');
+    press(wave(), 'Home');
+    act(() => useStore.setState({ timeline: { ...timeline, frames: timeline.frames.slice(0, 1) } }));
+    expect(wave().getAttribute('aria-valuemax')).toBe('1');
+    act(() => useStore.setState({ timeline }));
+    press(wave(), 'End');
+    expect(cell().getAttribute('aria-label')).toBe('10コマ、大、手動');
+    press(wave(), 'Home');
+    act(() => useStore.getState().loadDocument(createDocument(2, 1, 'B')));
+    await openAudio();
+    expect(control(shape).disabled).toBe(true);
+    expect(control('感度（倍率）').value).toBe('1.00');
+    act(() => useStore.getState().loadDocument(doc));
+    unmount();
+    await mount();
+    await openAudio();
+    expect(control(shape).value).toBe('small');
+    expect(control('感度（倍率）').value).toBe('4.00');
+    vi.mocked(pickFile).mockResolvedValueOnce({ name: 'bad.wav', buffer: new ArrayBuffer(2) });
+    await click('WAV読込');
+    expect(control(shape).value).toBe('small');
+    armAudio();
+    await click('WAV読込');
+    expect(cell().getAttribute('aria-label')).toBe('1コマ、大、自動');
+    addFrames(10);
+    vi.useFakeTimers({ toFake: ['setTimeout','clearTimeout'] });
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now += 5);
+    try {
+      change(OFFSET, '.01');
+      expect(container.textContent).toContain('解析中…');
+      expect(button('CSVを保存').disabled).toBe(true);
+      expect(control(shape).disabled).toBe(true);
+      change(OFFSET, '.02');
+      change(OFFSET, '1');
+      act(() => { vi.runAllTimers(); });
+      expect(control(shape).value).toBe('closed');
+      expect(button('CSVを保存').disabled).toBe(false);
+      change(OFFSET, '0');
+      act(() => { vi.runAllTimers(); });
+      act(() => { vi.runAllTimers(); });
+      expect(control(shape).value).toBe('large');
+    } finally { clock.mockRestore(); vi.useRealTimers(); }
+    change(shape, 'medium');
+    await click('音声解除');
+    expect(getAnimSession(doc.id).lipPins).toBeUndefined();
+    expect(control('感度（倍率）').value).toBe('4.00');
+  });
+
+  it('M42-07 exports full one-based lip sheets with manual and auto sources', async () => {
+    addFrames(2);
+    await openAudio();
+    const copy = 'タイムシートをコピー';
+    expect(button(copy).disabled).toBe(true);
+    expect(button('CSVを保存').disabled).toBe(true);
+    armAudio();
+    await click('WAV読込');
+    await click('次のコマ');
+    change('現在コマの口形状', 'small');
+    const text = 'コマ\t口形状\t出所\n1\t大\t自動\n2\t小\t手動\n3\t大\t自動';
+    const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('denied'));
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    await click(copy);
+    expect(writeText).toHaveBeenCalledWith(text);
+    await click(copy);
+    const fallback = container.querySelector('textarea[readonly]') as HTMLTextAreaElement;
+    expect(fallback.value).toBe(text);
+    await click('CSVを保存');
+    expect(downloadBlob).toHaveBeenCalledWith(expect.objectContaining({ type: 'text/csv;charset=utf-8' }), 'lip-sync.csv');
+    const reader = new FileReader();
+    const bytes = await new Promise<Uint8Array>(resolve => {
+      reader.onload = () => resolve(new Uint8Array(reader.result as ArrayBuffer));
+      reader.readAsArrayBuffer(vi.mocked(downloadBlob).mock.calls[0][0] as Blob);
+    });
+    expect([...bytes.slice(0, 3)]).toEqual([239,187,191]);
+    expect(new TextDecoder().decode(bytes).split('\r\n').slice(1)).toEqual([
+      '1,0.000000,0.041667,24,1,大,auto', '2,0.041667,0.083333,24,1,小,manual', '3,0.083333,0.125000,24,1,大,auto',
+    ]);
+    vi.mocked(downloadBlob).mockImplementationOnce(() => { throw new Error('offline'); });
+    await click('CSVを保存');
+    expect(container.textContent).toContain('CSVを保存できませんでした');
+    let reject!: () => void;
+    writeText.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+    act(() => button(copy).click());
+    armAudio();
+    await click('WAV読込');
+    await act(async () => reject());
+    expect(container.querySelector('textarea[readonly]')).toBeNull();
   });
 });
