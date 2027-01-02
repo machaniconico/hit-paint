@@ -13,6 +13,7 @@ import type { PaintDocument } from '../types';
 import { notifyStudio } from './studio-notify';
 import { UiIcon } from './UiIcon';
 import { isModalOpen } from './menu-popover';
+import { isGraphKeyboardEvent } from './graph-keyboard-scope';
 import { LazyPart } from './LazyPart';
 import { addBesideActive } from './add-beside-active';
 import { undoRedoWithOrder } from './layer-groups';
@@ -632,6 +633,8 @@ function handleShortcut(e: globalThis.KeyboardEvent, open: OpenModify['open'], o
     else if (key === '=' || key === '+') run = () => zoomBy(ZOOM_STEP);
     else if (key === '-') run = () => zoomBy(1 / ZOOM_STEP);
     else if (key === '0') run = () => viewAroundCenter({ zoom: 1 });
+  } else if (isGraphKeyboardEvent(e)) {
+    return;
   } else if (selected && (key === 'delete' || key === 'backspace')) {
     run = s.deleteSelectionPixels;
   } else if (selected && (s.tool.startsWith('select-') || s.tool === 'magic-wand' || s.tool === 'quick-select') && key.startsWith('arrow')) {

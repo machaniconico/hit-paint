@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef } from 'react';
 import type { ToolId } from '../types';
 import { isModalOpen, topmostOpenMenu } from './menu-popover';
+import { isGraphKeyboardEvent } from './graph-keyboard-scope';
 import { useStore } from '../state/store';
 import { notifyStudio } from './studio-notify';
 
@@ -32,6 +33,7 @@ export function useSelectionSession(tool: ToolId, redraw: () => void) {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || isModalOpen() || topmostOpenMenu()
         || (e.target instanceof Element && e.target.closest('input,textarea,select,[contenteditable=true]'))) return;
       if (!['Enter','Escape','Backspace','Delete'].includes(e.key)) return;
+      if (isGraphKeyboardEvent(e)) return;
       if (e.key === 'Enter' && e.target instanceof Element && e.target.closest('button,summary,a')) return;
       if (!session.current?.active && !pending?.length) return;
       e.preventDefault();

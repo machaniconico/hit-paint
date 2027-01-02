@@ -15,6 +15,7 @@ import {
   type WheelEvent as ReactWheelEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { isGraphKeyboardEvent } from './graph-keyboard-scope';
 import { useStore } from '../state/store';
 import type {
   PaintDocument,
@@ -404,6 +405,7 @@ export function VectorCorrectionOverlay({
         || editableVectorLayer(useStore.getState().doc)?.vectorData !== data) return;
       const field = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
       if (document.activeElement?.closest(field) || (e.target instanceof Element && e.target.closest(field))) return;
+      if (isGraphKeyboardEvent(e)) return;
       const command = e.ctrlKey || e.metaKey;
       const arrow = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].indexOf(e.key);
       if (!command && (e.key === 'PageDown' || e.key === 'PageUp') && data.subpaths.length) {

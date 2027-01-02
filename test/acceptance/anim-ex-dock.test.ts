@@ -10,7 +10,11 @@ import { readZip64 } from '../../src/io/hitbook';
 import { decodeTilePng } from '../../src/io/hitbook-codecs';
 import { exportAnimationVideo, exportSyncedMovieBundle } from '../../src/io/video';
 import { useStore } from '../../src/state/store';
-import { applyCameraPoseToRgba } from '../../src/ui/palettes/AnimExControls';
+import { evaluateCamera2D } from '../../src/domain/anim/camera2d';
+import { FileMenus } from '../../src/ui/FileMenus';
+import { applyCameraPoseToRgba, getAnimSession } from '../../src/ui/palettes/AnimExControls';
+import { editableVectorLayer, VectorCorrectionOverlay } from '../../src/ui/VectorCorrectionOverlay';
+import { sanitizeVectorDensity } from '../../src/vector/pressure-vector';
 import { ExStudioDock } from '../../src/ui/palettes/ExStudioDock';
 import { createWebCodecsAdapter, recordBrowserVideo } from '../../src/ui/palettes/anim-ex-browser-video';
 
@@ -649,5 +653,387 @@ describe('Animation EX dock', () => {
     expect(status()).toContain('mediarecorder-vfr');
     expect(status()).toContain('variable frame rate');
     expect(downloadBlob).toHaveBeenCalledWith(expect.objectContaining({ type: 'video/mp4' }), 'Animation.mp4');
+  });
+
+  const graph = () => container.querySelector<HTMLElement>('.keyframe-graph-editor')!;
+  const plot = () => graph().querySelector('svg')!;
+  const marker = (frame: number) => graph().querySelector<SVGGElement>(`[data-frame="${frame}"]`)!;
+  const sessionKeys = () => getAnimSession(useStore.getState().doc.id).keyframes;
+  const press = (element: Element, key: string, shiftKey = false) => act(() => {
+    element.dispatchEvent(new KeyboardEvent('keydown', { key, shiftKey, bubbles: true, cancelable: true }));
+  });
+  const pointer = (element: Element, type: string, clientX = 14, clientY = 118) => act(() => {
+    const svg = element instanceof SVGSVGElement ? element : element.closest('svg')!;
+    Object.assign(svg, {
+      getBoundingClientRect: () => ({ width: 200, height: 150 }),
+      getScreenCTM: () => ({ inverse: () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }) }),
+      setPointerCapture: vi.fn(), hasPointerCapture: () => true, releasePointerCapture: vi.fn(),
+    });
+    element.dispatchEvent(Object.assign(new MouseEvent(type, { bubbles: true, clientX, clientY }), { pointerId: 7 }));
+  });
+  const openGraph = async () => {
+    await click('グラフエディタ');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(graph()).toBeTruthy();
+  };
+
+  it('keeps graph shortcuts out of the drawing selection with FileMenus mounted', async () => {
+    const doc = createDocument(2, 2, 'Graph shortcuts');
+    doc.layers[0].pixels!.set([220, 20, 30, 255], 8);
+    const { tool } = useStore.getState();
+    const menuHost = container.appendChild(document.createElement('div'));
+    const menus = createRoot(menuHost);
+    try {
+      act(() => {
+        const state = useStore.getState();
+        state.loadDocument(doc);
+        state.setTool('select-rect');
+        state.selectRect({ x: 0, y: 1, w: 1, h: 1 }, 'replace');
+        menus.render(createElement(FileMenus));
+      });
+      await openGraph();
+      await click('現在コマにキーを追加');
+      const velocityMode = [...graph().querySelectorAll<HTMLInputElement>('input[type="radio"]')]
+        .find(input => input.labels?.[0]?.textContent === '速度グラフ')!;
+      act(() => velocityMode.click());
+      expect(plot().getAttribute('aria-label')).toContain('速度グラフ');
+
+      const selection = () => useStore.getState().doc.selection;
+      const pixels = () => useStore.getState().doc.layers[0].pixels!;
+      const keyMarker = marker(currentFrame());
+      act(() => keyMarker.focus());
+      expect(document.activeElement).toBe(keyMarker);
+      const beforeArrow = selection();
+      expect(beforeArrow?.mask).toEqual(new Uint8ClampedArray([0, 0, 255, 0]));
+      press(keyMarker, 'ArrowUp');
+      expect(selection()).toBe(beforeArrow);
+
+      const graphTab = button('パンX');
+      act(() => graphTab.focus());
+      expect(document.activeElement).toBe(graphTab);
+      const beforeDelete = pixels().slice();
+      expect(beforeDelete[11]).toBe(255);
+      press(graphTab, 'Delete');
+      await act(async () => { await vi.dynamicImportSettled(); });
+      expect(pixels()).toEqual(beforeDelete);
+
+      const outside = menuHost.querySelector('summary')!;
+      act(() => outside.focus());
+      expect(document.activeElement).toBe(outside);
+      press(outside, 'ArrowUp');
+      expect(selection()?.mask).toEqual(new Uint8ClampedArray([255, 0, 0, 0]));
+    } finally {
+      act(() => {
+        menus.unmount();
+        useStore.getState().setTool(tool);
+      });
+      menuHost.remove();
+    }
+  });
+
+  it('M41-05 seeks and edits the camera graph with pointer and keyboard from the Animation dock', async () => {
+    addFrames(4);
+    await openGraph();
+    press(button('パンX'), 'End');
+    expect(document.activeElement).toBe(button('回転'));
+    press(button('回転'), 'ArrowRight');
+    expect(button('パンX').tabIndex).toBe(0);
+    await click('現在コマにキーを追加');
+    pointer(plot(), 'click', 100);
+    expect(currentFrame()).toBe(2);
+    change('パン X', '20');
+    await click('キー追加/更新');
+    change('移動先コマ', '1');
+    await click('移動');
+    expect(currentFrame()).toBe(0);
+    const before = sessionKeys();
+    const sampler = vi.spyOn(await import('../../src/domain/anim/graph-editor'), 'sampleCameraCurve');
+    await click('次のコマ');
+    await click('前のコマ');
+    expect(sampler).not.toHaveBeenCalled();
+    pointer(marker(0), 'pointerdown');
+    pointer(plot(), 'pointerup', 100, 66);
+    expect(graph().textContent).toContain('occupied');
+    expect(sessionKeys()).toBe(before);
+    pointer(marker(0), 'pointerdown');
+    pointer(plot(), 'pointermove', 100);
+    tick(12);
+    expect(currentFrame()).toBe(0);
+    pointer(plot(), 'pointerup', 57, 66);
+    expect(currentFrame()).toBe(1);
+    expect(marker(1).getAttribute('aria-label')).toContain('2 コマ 10');
+    expect(document.activeElement).toBe(marker(1));
+    expect(control('パン X').value).toBe('10');
+    press(plot(), 'ArrowUp', true);
+    expect(control('パン X').value).toBe('20');
+    press(marker(1), 'ArrowLeft');
+    expect(currentFrame()).toBe(0);
+    change('キーのコマ', '4');
+    press(control('キーのコマ'), 'Enter');
+    expect(currentFrame()).toBe(3);
+    press(control('パンXの値'), 'Delete');
+    press(control('パンXの値'), 'ArrowRight');
+    expect(currentFrame()).toBe(3);
+    change('パンXの値', '');
+    expect(control('パンXの値').getAttribute('aria-invalid')).toBe('true');
+    press(control('パンXの値'), 'Escape');
+    expect(control('パンXの値').value).toBe('20');
+    act(() => graph().querySelectorAll<HTMLInputElement>('[type="radio"]')[1].click());
+    expect(graph().textContent).toContain('px/コマ');
+    expect(graph().querySelector('[aria-label="パンXの値"]')).toBeNull();
+    await click('選択キーを複製');
+    expect(currentFrame()).toBe(4);
+    press(marker(4), 'Delete');
+    expect(sessionKeys().map(k => k.frame)).toEqual([2, 3]);
+    expect(document.activeElement).toBe(plot());
+  });
+
+  it.each([
+    { field: 'パンXの値', value: '24', frames: [0, 2], savedValue: 24 },
+    { field: 'キーのコマ', value: '2', frames: [1, 2], savedValue: 0 },
+  ])('keeps graph controls enabled after clicking another marker with an unconfirmed $field', async ({
+    field, value, frames, savedValue,
+  }) => {
+    addFrames(2);
+    await click('キー追加/更新');
+    act(() => useStore.getState().gotoAnimFrame(2));
+    await click('キー追加/更新');
+    await click('1コマ');
+    await openGraph();
+    act(() => control(field).focus());
+    change(field, value);
+    expect(sessionKeys().map(k => k.frame)).toEqual([0, 2]);
+    expect(sessionKeys()[0].x).toBe(0);
+
+    pointer(marker(2), 'pointerdown', 186, 66);
+    pointer(plot(), 'pointerup', 186, 66);
+
+    expect(graph().textContent).not.toContain('取消');
+    expect(control('パンXの値').disabled).toBe(false);
+    expect(control('キーのコマ').disabled).toBe(false);
+    expect(sessionKeys().map(k => k.frame)).toEqual(frames);
+    expect(sessionKeys()[0].x).toBe(savedValue);
+  });
+
+  it('keeps Bezier controls enabled after grabbing a handle with an unconfirmed input', async () => {
+    addFrames(2);
+    await click('キー追加/更新');
+    act(() => useStore.getState().gotoAnimFrame(2));
+    await click('キー追加/更新');
+    await click('1コマ');
+    await openGraph();
+    change('ベジェプリセット', 'easeInOut');
+    act(() => control('y1').focus());
+    change('y1', '0.25');
+    expect(sessionKeys()[0].bezier?.[1]).toBe(0);
+
+    const handle = graph().querySelector('[aria-label="ハンドル1"]')!;
+    pointer(handle, 'pointerdown', 86, 102);
+    pointer(handle.closest('svg')!, 'pointerup', 86, 102);
+
+    expect(graph().textContent).not.toContain('取消');
+    expect(control('y1').disabled).toBe(false);
+    expect(control('ベジェプリセット').disabled).toBe(false);
+    expect(sessionKeys()[0].bezier?.[1]).toBe(0.25);
+  });
+
+  it.each(['ArrowUp', 'Delete'])('routes %s to the focused marker with a vector subpath selected', async key => {
+    act(() => {
+      useStore.getState().addVectorLayer({ subpaths: [{
+        path: { closed: false, points: [{ x: 0, y: 0 }, { x: 1, y: 0 }] },
+        stroke: { width: 1, color: { r: 0, g: 0, b: 0, a: 255 } },
+      }] });
+    });
+    await click('キー追加/更新');
+    await openGraph();
+    const vector = () => editableVectorLayer(useStore.getState().doc)!.vectorData!;
+    const before = structuredClone(vector().subpaths);
+    const stage = document.body.appendChild(document.createElement('div'));
+    stage.className = 'stage';
+    const overlay = createRoot(stage);
+    try {
+      act(() => overlay.render(createElement(VectorCorrectionOverlay, {
+        mode: 'object-select', radius: 10, data: vector(), density: sanitizeVectorDensity({}),
+        onCommit: next => useStore.getState().updateActiveVectorLayer(next), onExit: vi.fn(),
+      })));
+      press(document.body, 'PageDown');
+      expect(stage.querySelector('[aria-live="polite"]')?.textContent).toContain('線 1/1');
+      act(() => marker(0).focus());
+      expect(document.activeElement).toBe(marker(0));
+      const x = sessionKeys()[0].x;
+      press(marker(0), key);
+      expect(vector().subpaths).toEqual(before);
+      if (key === 'ArrowUp') expect(sessionKeys()[0].x).toBe(x + 1);
+      else expect(sessionKeys()).toHaveLength(0);
+    } finally {
+      act(() => overlay.unmount());
+      stage.remove();
+    }
+  });
+
+  it('keeps Delete and Backspace in the graph during a drag or while a marker has focus', async () => {
+    addFrames(2);
+    await click('キー追加/更新');
+    act(() => useStore.getState().gotoAnimFrame(2));
+    await click('キー追加/更新');
+    await click('1コマ');
+    await openGraph();
+    const outsideGraph = vi.fn();
+    window.addEventListener('keydown', outsideGraph);
+    const sendKey = (key: string) => {
+      const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      act(() => document.activeElement!.dispatchEvent(event));
+      return event.defaultPrevented;
+    };
+    try {
+      act(() => marker(2).focus());
+      expect(sendKey('Backspace')).toBe(true);
+      expect(sendKey('Delete')).toBe(true);
+      expect(sessionKeys().map(k => k.frame)).toEqual([0, 2]);
+
+      pointer(marker(0), 'pointerdown', 14, 66);
+      expect(graph().textContent).toContain('取消');
+      expect(sendKey('Backspace')).toBe(true);
+      expect(sendKey('Delete')).toBe(true);
+      expect(outsideGraph).not.toHaveBeenCalled();
+      pointer(plot(), 'pointerup', 14, 66);
+      expect(sessionKeys().map(k => k.frame)).toEqual([0, 2]);
+
+      act(() => control('パンXの値').focus());
+      expect(sendKey('Delete')).toBe(false);
+      expect(outsideGraph).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener('keydown', outsideGraph);
+    }
+  });
+
+  it('M41-06 synchronizes Bezier handles, camera fields, preview and committed export', async () => {
+    addFrames(2);
+    change('イージング', 'cubic-bezier');
+    await click('キー追加/更新');
+    act(() => useStore.getState().gotoAnimFrame(2));
+    change('パン X', '1');
+    await click('キー追加/更新');
+    await click('1コマ');
+    await openGraph();
+    change('ベジェプリセット', 'easeInOut');
+    const handle = () => graph().querySelector<SVGGElement>('[aria-label="ハンドル1"]')!;
+    const path = () => plot().querySelector('.kg-curve')!.getAttribute('d');
+    const original = path();
+    for (const [name, value] of Object.entries({ x1: '0.4', y1: '-0.1', x2: '0.6', y2: '0.9' })) {
+      change(name, value);
+      press(control(name), 'Enter');
+    }
+    expect(Number(handle().querySelector('circle')!.getAttribute('cx'))).toBeCloseTo(82.8);
+    expect(path()).not.toBe(original);
+    const tuple = sessionKeys()[0].bezier;
+    change('パン X', '0.1');
+    await click('キー追加/更新');
+    expect(sessionKeys()[0].bezier).toEqual(tuple);
+    expect(marker(0).getAttribute('aria-label')).toContain('0.1');
+    change('パン Y', '11');
+    press(marker(0), 'ArrowUp');
+    expect(control('パン Y').value).toBe('11');
+    press(marker(0), 'ArrowDown');
+    await click('次のコマ');
+    const base = { zoom: 1, rotation: 0, panX: 0, panY: 0 };
+    act(() => useStore.getState().setViewport(base));
+    toggle(CAMERA_PREVIEW);
+    const before = sessionKeys();
+    const exported = async () => {
+      await click(SEQUENCE_EXPORT);
+      const result = await vi.mocked(exportAnimationVideo).mock.results.slice(-1)[0].value;
+      return [...decodeTilePng(readZip64(result.archiveBytes!).get('frame_0002.png')!.data)];
+    };
+    const pixels = await exported();
+    pointer(handle(), 'pointerdown', 83, 102);
+    const svg = handle().closest('svg')!;
+    pointer(svg, 'pointermove', 83, 22);
+    tick(30);
+    expect(currentFrame()).toBe(1);
+    expect(Number(control('y1').value)).toBeCloseTo(0.9);
+    expect(sessionKeys()).toBe(before);
+    expect(viewport().panX).toBeCloseTo(-evaluateCamera2D([{ ...before[0], bezier: [0.4, 0.9, 0.6, 0.9] }, before[1]], 1).x);
+    expect(await exported()).toEqual(pixels);
+    pointer(svg, 'pointerup', 83, 22);
+    expect(sessionKeys()[0].bezier![1]).toBeCloseTo(0.9);
+    expect(viewport().panX).toBeCloseTo(-evaluateCamera2D(sessionKeys(), 1).x);
+    expect(await exported()).not.toEqual(pixels);
+  });
+
+  it('M41-07 cancels graph drafts and restores focus, viewport and per-document state', async () => {
+    addFrames(3);
+    change('パン X', '2');
+    await click('キー追加/更新');
+    await click('次のコマ');
+    await click('キー追加/更新');
+    await click('1コマ');
+    await openGraph();
+    change('ベジェプリセット', 'ease');
+    const old = useStore.getState().doc;
+    const keys = sessionKeys();
+    const base = viewport();
+    toggle(CAMERA_PREVIEW);
+    const saved = viewport();
+    const drag = () => {
+      pointer(marker(0), 'pointerdown', 14, 66);
+      pointer(plot(), 'pointermove', 186, 40);
+      tick(20);
+      expect(viewport()).not.toEqual(saved);
+      pointer(plot(), 'pointermove', 185, 38);
+    };
+    for (const kind of ['pointercancel', 'lostpointercapture', 'Escape', '取消']) {
+      drag();
+      if (kind === 'Escape') press(document.activeElement!, kind);
+      else if (kind === '取消') await click(kind);
+      else pointer(plot(), kind);
+      expect(viewport()).toEqual(saved);
+      expect(pendingFrames.size).toBe(0);
+      expect(sessionKeys()).toBe(keys);
+    }
+    drag();
+    await click('再生');
+    expect(viewport()).toEqual(saved);
+    expect(pendingFrames.size).toBe(1);
+    drag();
+    expect(button('停止').disabled).toBe(true);
+    act(() => useStore.setState({ isStroking: true }));
+    pointer(plot(), 'pointerup', 186, 30);
+    expect(sessionKeys()).toBe(keys);
+    act(() => useStore.setState({ isStroking: false }));
+    drag();
+    await click('グラフエディタ');
+    expect(document.activeElement).toBe(button('グラフエディタ'));
+    expect(viewport()).toEqual(saved);
+    await openGraph();
+    drag();
+    act(() => useStore.setState(s => ({ timeline: { ...s.timeline, frames: s.timeline.frames.slice(0, 2) } })));
+    expect(pendingFrames.size).toBe(0);
+    expect(sessionKeys()).toBe(keys);
+    pointer(marker(0), 'pointerdown', 14, 66);
+    pointer(plot(), 'pointermove', 14, 40);
+    unmount();
+    expect(viewport()).toEqual(base);
+    expect(pendingFrames.size).toBe(0);
+    await mount();
+    expect(sessionKeys()).toBe(keys);
+    await openGraph();
+    expect(control('ベジェプリセット').value).toBe('ease');
+    pointer(marker(0), 'pointerdown', 14, 66);
+    pointer(plot(), 'pointermove', 14, 40);
+    act(() => useStore.getState().loadDocument(createDocument(2, 1, 'Other')));
+    expect(sessionKeys()).toHaveLength(0);
+    expect(pendingFrames.size).toBe(0);
+    expect(getAnimSession(old.id).keyframes).toBe(keys);
+    await openGraph();
+    await click('現在コマにキーを追加');
+    expect(control('キーのコマ').disabled).toBe(true);
+    expect(button('選択キーを複製').disabled).toBe(true);
+    press(marker(0), 'ArrowUp');
+    const otherBase = viewport();
+    toggle(CAMERA_PREVIEW);
+    expect(viewport()).not.toEqual(otherBase);
+    await click('選択キーを削除');
+    expect(viewport()).toEqual(otherBase);
   });
 });

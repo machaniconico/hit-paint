@@ -1,6 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { lazy, useId, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AudioSyncController, type AudioClipSpec, type AudioClockHost } from '../../domain/anim/audio-sync';
-import { cameraPoseToMatrix, evaluateCamera2D, invertMat2D, type CameraEasing, type CameraKeyframe, type CameraPose } from '../../domain/anim/camera2d';
+import {
+  cameraPoseToMatrix, evaluatePreparedCamera, prepareCameraTrack, invertMat2D,
+  clampCameraFrame, deleteCameraKey, insertCameraKey, normalizeChannelValue, patchCameraKey,
+  type CameraEasing, type CameraKeyframe, type CameraPose, type EditResult,
+} from '../../domain/anim/camera2d';
 import { frameToSeconds, migrateLegacyTimeline, type RationalRate, type TimelineV3 } from '../../domain/anim/cel-bank';
 import { decodePcm16Wav } from '../../io/audio-wav';
 import { pickFile } from '../../io/files';
@@ -8,6 +12,9 @@ import { snapshotCurrentTimelineFrame } from '../../state/slices/animation-slice
 import { useStore } from '../../state/store';
 import type { Viewport } from '../../types';
 import { resolveCameraPreviewViewport } from '../viewport-zoom';
+import { LazyPart } from '../LazyPart';
+
+const KeyframeGraphEditor = lazy(() => import('./KeyframeGraphEditor'));
 
 interface AudioDraft {
   offset: string;
@@ -318,37 +325,51 @@ const cameraFields = [
   { id: 'rotationDeg', label: '回転 (°)', min: -180, max: 180 },
 ] as const;
 
-function CameraEditor({ pose, current, onSave, onDelete }: {
+type CameraPatch = Partial<Omit<CameraKeyframe, 'frame'>>;
+function CameraEditor({ pose, current, candidate, enabled, onSave, onDelete }: {
   pose: CameraPose;
-  current: CameraKeyframe | undefined;
-  onSave: (pose: CameraPose, easing: CameraEasing) => void;
+  current?: CameraKeyframe;
+  candidate?: CameraKeyframe;
+  enabled: boolean;
+  onSave: (patch: CameraPatch) => void;
   onDelete: () => void;
 }) {
-  const initial = current ?? pose;
-  const rotation = initial.rotationDeg;
-  const [draft, setDraft] = useState({
-    x: String(initial.x), y: String(initial.y), zoom: String(initial.zoom),
-    rotationDeg: String(rotation < -180 || rotation > 180 ? ((rotation % 360 + 540) % 360) - 180 : rotation),
-  });
-  const [easing, setEasing] = useState<CameraEasing>(current?.easing ?? 'linear');
+  const base = current ?? pose;
+  const [draft, setDraft] = useState<Partial<Record<keyof CameraPose, string>>>({});
+  const [easing, setEasing] = useState<CameraEasing>();
+  const previous = useRef(base);
+  useLayoutEffect(() => {
+    const old = previous.current;
+    previous.current = base;
+    if (old === base) return;
+    setDraft(fields => Object.fromEntries(cameraFields.filter(({ id }) =>
+      id in fields && old[id] === base[id]).map(({ id }) => [id, fields[id]])));
+  }, [base]);
+  useLayoutEffect(() => setEasing(undefined), [current?.easing]);
+  const value = (id: keyof CameraPose) => {
+    const raw = (candidate ?? base)[id];
+    const initial = current && id !== 'rotationDeg' ? raw : normalizeChannelValue(id, raw);
+    return (!candidate && draft[id] !== undefined) ? draft[id]! : String(initial);
+  };
   const clamp = ({ id, min, max }: typeof cameraFields[number]) =>
-    clampDraft(draft[id], min, max, id === 'zoom' ? 1 : 0);
+    clampDraft(value(id), min, max, id === 'zoom' ? 1 : 0);
   const save = () => {
-    const [x, y, zoom, rotationDeg] = cameraFields.map(clamp);
-    setDraft({ x: String(x), y: String(y), zoom: String(zoom), rotationDeg: String(rotationDeg) });
-    onSave({ x, y, zoom, rotationDeg }, easing);
+    const fields = cameraFields.filter(({ id }) => !current || id in draft);
+    onSave({ ...Object.fromEntries(fields.map(f => [f.id, clamp(f)])), ...(easing && { easing }) });
+    setDraft({});
+    setEasing(undefined);
   };
 
   return (
     <>
       {cameraFields.map((field) => (
-        <NumberDraft key={field.id} label={field.label} value={draft[field.id]} min={field.min} max={field.max}
+        <NumberDraft key={field.id} label={field.label} value={value(field.id)} min={field.min} max={field.max}
           onChange={(value) => setDraft({ ...draft, [field.id]: value })}
-          onBlur={() => setDraft({ ...draft, [field.id]: String(clamp(field)) })} />
+          onBlur={() => { if (field.id in draft) setDraft({ ...draft, [field.id]: String(clamp(field)) }); }} />
       ))}
       <label className="ex-row">
         <span>イージング</span>
-        <select aria-label="イージング" value={easing} onChange={(event) => setEasing(event.target.value as CameraEasing)}>
+        <select aria-label="イージング" value={candidate?.easing ?? easing ?? current?.easing ?? 'linear'} onChange={(event) => setEasing(event.target.value as CameraEasing)}>
           <option value="linear">リニア</option>
           <option value="hold">ホールド</option>
           <option value="cubic-bezier">キュービックベジェ</option>
@@ -356,8 +377,8 @@ function CameraEditor({ pose, current, onSave, onDelete }: {
         </select>
       </label>
       <div className="ex-row">
-        <button type="button" className="ex-btn" onClick={save}>キー追加/更新</button>
-        <button type="button" className="ex-btn" disabled={!current} onClick={onDelete}>キー削除</button>
+        <button type="button" className="ex-btn" disabled={!enabled || !!candidate} onClick={save}>キー追加/更新</button>
+        <button type="button" className="ex-btn" disabled={!current || !!candidate} onClick={onDelete}>キー削除</button>
       </div>
     </>
   );
@@ -383,16 +404,86 @@ export function AnimExControls({ docId, rate, onStatus }: {
     const next = { ...getAnimSession(docId), ...patch };
     if (next.keyframes.length || next.audio) sessions.set(docId, next);
     else sessions.delete(docId);
-    setSession(next);
+    setSession(getAnimSession(docId));
   };
   const { keyframes, audio } = session;
-  const pose = useMemo(() => evaluateCamera2D(keyframes, frame), [keyframes, frame]);
+  const [open, setOpen] = useState(false);
+  const graphId = useId();
+  const cancelDrag = useRef<() => void>();
+  const [draft, setDraft] = useState<{ result: EditResult; target: number | null }>();
+  const [notice, setNotice] = useState('');
+  const effective = draft?.result.keys ?? keyframes;
+  const committed = useMemo(() => prepareCameraTrack(keyframes), [keyframes]);
+  const track = useMemo(() => effective === keyframes ? committed : prepareCameraTrack(effective),
+    [effective, keyframes, committed]);
+  const displayFrame = draft?.target ?? frame;
+  const basePose = useMemo(() => evaluatePreparedCamera(committed, frame), [committed, frame]);
+  const pose = useMemo(() => track === committed && frame === displayFrame ? basePose : evaluatePreparedCamera(track, displayFrame),
+    [track, committed, frame, displayFrame, basePose]);
   useCameraPreview(docId, previewDocId === docId && keyframes.length > 0, pose);
-  const current = keyframes.find((keyframe) => keyframe.frame === frame);
-  const setKey = (next?: CameraKeyframe) => {
-    const others = getAnimSession(docId).keyframes.filter((keyframe) => keyframe.frame !== frame);
-    update({ keyframes: next ? [...others, next].sort((a, b) => a.frame - b.frame) : others });
+  const current = frame < frameCount ? keyframes.find(k => k.frame === frame) : undefined;
+  const latest = () => getAnimSession(docId).keyframes;
+  const seek = (target: number) => {
+    stop();
+    const state = useStore.getState();
+    if (state.doc.id !== docId || clampCameraFrame(target, state.timeline.frames.length) !== target) return false;
+    if (state.timeline.currentIndex !== target) gotoAnimFrame(target);
+    const ok = useStore.getState().timeline.currentIndex === target;
+    setNotice(ok ? '' : 'コマを移動できませんでした');
+    return ok;
   };
+  const commit = (result: EditResult, follow = false) => {
+    stop();
+    if (result.status !== 'applied' && result.status !== 'unchanged') {
+      setNotice(result.status === 'occupied' ? '使用済みのコマです (occupied)' : 'キーを編集できません');
+      return false;
+    }
+    if (follow && result.selectedFrame !== null && !seek(result.selectedFrame)) return false;
+    if (result.status === 'applied') {
+      update({ keyframes: result.keys });
+      setNotice(result.selectedFrame === null ? 'キーを削除しました' : (result.selectedFrame + 1) + ' コマのキーを確定しました');
+    } else setNotice('');
+    return true;
+  };
+  const save = (patch: CameraPatch) => {
+    const keys = latest();
+    const added = current ? undefined : insertCameraKey(keys, frame, frameCount);
+    if (added && added.status !== 'applied') return void commit(added);
+    const result = patchCameraKey(added?.keys ?? keys, frame, frameCount, patch);
+    commit(added && result.status === 'unchanged' ? added : result);
+  };
+
+  // Only the final pointer position can publish keys. Unsubscribe before our own seek.
+  const begin = (source: number | null, release: () => void) => {
+    if (cancelDrag.current || latest() !== keyframes || !seek(source ?? frame)) return;
+    const start = useStore.getState().timeline;
+    const valid = () => {
+      const state = useStore.getState();
+      return state.doc.id === docId && state.timeline.currentIndex === start.currentIndex &&
+        state.timeline.frames === start.frames && latest() === keyframes;
+    };
+    const unsubscribe = useStore.subscribe(() => { if (!valid()) cancel(); });
+    const cancel = (finish = false) => {
+      if (cancelDrag.current !== cancel) return;
+      cancelDrag.current = undefined;
+      unsubscribe();
+      release();
+      setDraft(undefined);
+      if (!finish) setNotice('操作を取り消しました');
+    };
+    cancelDrag.current = cancel;
+    return (result: EditResult, finish: boolean) => {
+      if (cancelDrag.current !== cancel || !valid()) { cancel(); return false; }
+      if (!finish) {
+        setDraft({ result, target: source === null ? null : result.selectedFrame });
+        return true;
+      }
+      cancel(true);
+      return commit(result, source !== null);
+    };
+  };
+  useLayoutEffect(() => { cancelDrag.current?.(); }, [keyframes]);
+  useLayoutEffect(() => () => cancelDrag.current?.(), []);
 
   const load = async () => {
     if (pendingLoad.current) return;
@@ -470,24 +561,47 @@ export function AnimExControls({ docId, rate, onStatus }: {
           <input type="checkbox" aria-label="カメラプレビュー" checked={previewDocId === docId}
             onChange={(event) => setPreviewDocId(event.target.checked ? docId : undefined)} />
         </label>
-        <CameraEditor key={`${frame}:${Boolean(current)}`} pose={pose} current={current}
-          onSave={(value, easing) => setKey({ ...value, frame, easing })} onDelete={() => setKey()} />
+        <CameraEditor key={`${docId}:${frame}:${Boolean(current)}`} pose={basePose} current={current}
+          candidate={draft && effective.find(k => k.frame === displayFrame)} enabled={frameCount > 0}
+          onSave={save} onDelete={() => commit(deleteCameraKey(latest(), frame, frameCount))} />
         {keyframes.length > 0 && (
           <>
             <div className="ex-status tabular-nums" role="group" aria-label="カメラ補間姿勢">
               X {pose.x.toFixed(2)} / Y {pose.y.toFixed(2)} / {pose.zoom.toFixed(2)}× / {pose.rotationDeg.toFixed(2)}°
             </div>
             <div className="ex-row" role="group" aria-label="カメラキーフレーム" style={{ flexWrap: 'wrap', justifyContent: 'flex-start' }}>
-              {keyframes.map((keyframe) => (
+              {track.keys.filter(k => k.frame < frameCount).map((keyframe) => (
                 <button key={keyframe.frame} type="button" className="ex-btn tabular-nums"
                   aria-current={keyframe.frame === frame ? 'true' : undefined} disabled={keyframe.frame >= frameCount}
-                  onClick={() => { stop(); gotoAnimFrame(keyframe.frame); }}>
+                  onClick={() => { seek(keyframe.frame); }}>
                   {keyframe.frame + 1}コマ
                 </button>
               ))}
             </div>
           </>
         )}
+        <button type="button" className="ex-btn" aria-expanded={open} aria-controls={graphId}
+          style={open ? { background: 'var(--studio-active-bg)', borderColor: 'var(--studio-accent)' } : undefined}
+          onClick={e => {
+            cancelDrag.current?.();
+            setOpen(!open);
+            setNotice('');
+            e.currentTarget.focus();
+          }}><svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12"
+            style={{ verticalAlign: 'middle', marginInlineEnd: 4 }}
+            fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+            <path d={open ? 'M2 4l4 4 4-4' : 'M4 2l4 4-4 4'} />
+          </svg>グラフエディタ</button>
+        <section id={graphId} hidden={!open} aria-labelledby={graphId + '-title'}>
+          {open && <>
+            <h4 id={graphId + '-title'}>キーフレーム</h4>
+            <LazyPart fallback={<div aria-busy="true">グラフを読み込み中…</div>}>
+              <KeyframeGraphEditor keys={keyframes} track={track} frame={frame} count={frameCount}
+                candidate={draft?.target ?? null} collision={draft?.result.status === 'occupied'}
+                seek={seek} commit={commit} begin={begin} cancel={() => cancelDrag.current?.()} notice={notice} />
+            </LazyPart>
+          </>}
+        </section>
       </div>
       <div className="ex-card">
         <h4>音声トラック</h4>
@@ -507,7 +621,7 @@ export function AnimExControls({ docId, rate, onStatus }: {
         ))}
         <div className="ex-row">
           <button type="button" className="ex-btn" disabled={playing || loading || !frameCount}
-            onClick={() => { normalizeAudioDraft(); void play(); }}>再生</button>
+            onClick={() => { cancelDrag.current?.(); normalizeAudioDraft(); void play(); }}>再生</button>
           <button type="button" className="ex-btn" disabled={!playing} onClick={stop}>停止</button>
         </div>
       </div>
