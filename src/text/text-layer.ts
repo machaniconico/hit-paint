@@ -1,3 +1,4 @@
+import type { NativeGlyphStyle } from './native-glyph';
 import { layoutJapaneseCells } from '../domain/manga/japanese-cells';
 import { copyTextData, readJapanese, validJapanesePatch } from '../domain/manga/japanese-options';
 import type { RGBA, TextLayerData, TextPathInput } from '../types';
@@ -71,7 +72,7 @@ export function renderPositionedGlyphs(
   width: number,
   height: number,
   glyphs: { char: string; x: number; y: number }[],
-  opts: { x: number; y: number; color: RGBA; scale?: number; mask?: Uint8ClampedArray | null },
+  opts: { x: number; y: number; color: RGBA; scale?: number; style?: NativeGlyphStyle; mask?: Uint8ClampedArray | null },
 ): void {
   const scale = normalizeScale(opts.scale);
   const srcA = clampByte(opts.color.a) / 255;
@@ -85,7 +86,7 @@ export function renderPositionedGlyphs(
     if (g.char === ' ' || g.char === '\n') continue;
     const gx = originX + Math.round(g.x);
     const gy = originY + Math.round(g.y);
-    drawGlyphCell(pixels, width, height, gx, gy, g.char, opts.color, srcA, scale, mask);
+    drawGlyphCell(pixels, width, height, gx, gy, g.char, opts.color, srcA, scale, mask, opts.style);
   }
 }
 
@@ -113,6 +114,8 @@ export function rasterizeTextLayer(
 ): Uint8ClampedArray {
   const pixels = new Uint8ClampedArray(width * height * 4);
 
+  const { fontFamily, bold, italic } = data;
+  const style = fontFamily?.trim() || bold || italic ? { fontFamily, bold, italic } : undefined;
   const layout = japaneseLayout(data);
   if (layout) {
     const x = Math.trunc(data.x),
@@ -128,6 +131,7 @@ export function rasterizeTextLayer(
         data.color,
         alpha,
         mask ?? null,
+        style,
       );
     }
     return pixels;
@@ -143,6 +147,7 @@ export function rasterizeTextLayer(
       scale: data.scale,
       letterSpacing: data.letterSpacing,
       mask,
+      style,
     });
     return pixels;
   }
@@ -176,6 +181,7 @@ export function rasterizeTextLayer(
     color: data.color,
     scale,
     mask,
+    style,
   });
   return pixels;
 }

@@ -1,8 +1,9 @@
 import type { BoutenStyle, RGBA } from '../types';
 import { glyph, hasGlyph } from './font5x7';
-import { rasterizeNativeGlyph, type NativeGlyphBitmap } from './native-glyph';
+import { rasterizeNativeGlyph, type NativeGlyphBitmap, type NativeGlyphStyle } from './native-glyph';
 
 export interface RenderTextOptions {
+  style?: NativeGlyphStyle;
   text: string;
   x: number;
   y: number;
@@ -50,7 +51,7 @@ export function renderText(
       continue;
     }
 
-    drawGlyphCell(pixels, width, height, penX, penY, ch, opts.color, srcA, scale, opts.mask ?? null);
+    drawGlyphCell(pixels, width, height, penX, penY, ch, opts.color, srcA, scale, opts.mask ?? null, opts.style);
     penX += GLYPH_WIDTH * scale + letterSpacing;
   }
 }
@@ -93,8 +94,9 @@ export function drawGlyphCell(
   srcA: number,
   scale: number,
   mask: Uint8ClampedArray | null,
+  style?: NativeGlyphStyle,
 ): void {
-  if (hasGlyph(char)) {
+  if (!style && hasGlyph(char)) {
     drawGlyph(pixels, width, height, x, y, glyph(char), color, srcA, scale, mask);
     return;
   }
@@ -102,8 +104,11 @@ export function drawGlyphCell(
   const cellHeight = GLYPH_HEIGHT * scale;
   if (x >= width || y >= height || x + cellWidth <= 0 || y + cellHeight <= 0) return;
 
-  const bitmap = rasterizeNativeGlyph(char, cellWidth, cellHeight);
-  if (!bitmap) return;
+  const bitmap = rasterizeNativeGlyph(char, cellWidth, cellHeight, style);
+  if (!bitmap) {
+    if (hasGlyph(char)) drawGlyph(pixels, width, height, x, y, glyph(char), color, srcA, scale, mask);
+    return;
+  }
   drawNativeGlyph(pixels, width, height, x, y, bitmap, color, srcA, mask);
 }
 
@@ -249,6 +254,7 @@ export function drawTypesetGlyphBox(
   color: RGBA,
   alphaByte: number,
   mask: Uint8ClampedArray | null,
+  style?: NativeGlyphStyle,
 ): void {
   const { x, y, width, height } = box;
   const left = Math.max(0, x),
@@ -262,15 +268,18 @@ export function drawTypesetGlyphBox(
   let rows = missingGlyph;
   let bitmap: NativeGlyphBitmap | null = null;
   if (stamp.kind === 'bouten') rows = markMasks[stamp.style];
-  else if (stamp.text.length === 1 && hasGlyph(stamp.text)) rows = glyph(stamp.text);
   else {
-    try {
-      const native = rasterizeNativeGlyph(stamp.text.replace(/[\ud800-\udfff]/gu, '�'), w, h);
-      if (native && native.width === w && native.height === h && typeof native.sampleAlpha === 'function') {
-        bitmap = native;
+    if (stamp.text.length === 1 && hasGlyph(stamp.text)) rows = glyph(stamp.text);
+    if (style && /^[\p{Cc}\p{Cf}\p{Z}]/u.test(stamp.text)) return;
+    if (style || rows === missingGlyph) {
+      try {
+        const native = rasterizeNativeGlyph(stamp.text.replace(/[\ud800-\udfff]/gu, '�'), w, h, style);
+        if (native && native.width === w && native.height === h && typeof native.sampleAlpha === 'function') {
+          bitmap = native;
+        }
+      } catch {
+        /* Keep the bitmap or missing-glyph box when the provider is unavailable. */
       }
-    } catch {
-      /* Keep the missing-glyph box if the provider is unavailable. */
     }
   }
   for (let py = top; py < bottom; py++) {

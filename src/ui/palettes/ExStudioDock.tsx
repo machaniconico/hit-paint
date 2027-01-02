@@ -1,3 +1,5 @@
+import { FontOptions } from './CustomFontControls';
+import { refreshSystemFonts, useJapaneseFontCatalog } from './useJapaneseFontCatalog';
 /**
  * Phase 6 / EX Complete: 12-Palette EX Studio Dock (lazy-loaded -> 0 bytes in initial JS).
  * Full interactive wiring for:
@@ -540,7 +542,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   const [groundShadowOn, setGroundShadowOn] = useState(true);
   const [liquifyMode, setLiquifyMode] = useState<'push' | 'bloat' | 'pinch' | 'twirl-cw' | 'twirl-ccw' | 'reconstruct'>('push');
   const [mangaFont, setMangaFont] = useState('Hiragino Kaku Gothic ProN');
-  const [mangaFonts, setMangaFonts] = useState<string[]>(['Hiragino Kaku Gothic ProN', 'Yu Gothic', 'Noto Sans JP', 'Hiragino Mincho ProN']);
+  const fonts = useJapaneseFontCatalog(activeTab === 'pages');
 
   // Sub View Reference Image & Eyedropper
   const subViewCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -593,7 +595,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
 
   const doc = useStore((s) => s.doc);
   const project = useStore((s) => s.project);
-  const storyDrafts = useStoryDrafts(project.id);
+  const storyDrafts = useStoryDrafts(project);
   const timeline = useStore((s) => s.timeline);
   const brush = useStore((s) => s.brush);
   const primary = useStore((s) => s.primary);
@@ -612,22 +614,23 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   const gotoAnimFrame = useStore((s) => s.gotoAnimFrame);
 
   const activeLayer = doc.layers.find((l) => l.id === doc.activeLayerId) ?? null;
-  const activeBalloon = activeLayer?.locked ? undefined : activeLayer?.balloonData;
+  const savedBalloon = activeLayer?.balloonData;
+  const activeBalloon = activeLayer?.locked ? undefined : savedBalloon;
   const balloonLayerId = activeLayer?.id;
-  const savedBalloonShape = activeBalloon?.shape;
-  const savedBalloonTail = activeBalloon?.tails[0]?.style;
-  const savedBalloonText = activeBalloon?.text;
-  const savedBalloonVertical = activeBalloon?.vertical;
-  const savedBalloonFont = activeBalloon?.fontFamily;
+  const savedBalloonShape = savedBalloon?.shape;
+  const savedBalloonTail = savedBalloon?.tails[0]?.style;
+  const savedBalloonText = savedBalloon?.text;
+  const savedBalloonVertical = savedBalloon?.vertical;
+  const savedBalloonFont = savedBalloon?.fontFamily;
   useEffect(() => {
     if (savedBalloonShape !== undefined) setBalloonShape(savedBalloonShape);
     if (savedBalloonTail !== undefined) setBalloonTail(savedBalloonTail);
     if (savedBalloonText !== undefined) setBalloonText(savedBalloonText);
     if (savedBalloonVertical !== undefined) setBalloonVertical(savedBalloonVertical);
-  }, [balloonLayerId, savedBalloonShape, savedBalloonTail, savedBalloonText, savedBalloonVertical]);
+  }, [project.id, doc.id, balloonLayerId, savedBalloonShape, savedBalloonTail, savedBalloonText, savedBalloonVertical]);
   useEffect(() => {
-    if (savedBalloonFont) setMangaFont(savedBalloonFont);
-  }, [balloonLayerId, savedBalloonFont]);
+    if (savedBalloonFont !== undefined) setMangaFont(savedBalloonFont);
+  }, [project.id, doc.id, balloonLayerId, savedBalloonFont]);
   const panelLayer = activeLayer?.role === 'panel-folder' && activeLayer.vectorData ? activeLayer
     : [...doc.layers].reverse().find((layer) => layer.role === 'panel-folder' && layer.vectorData);
   const panelLayerId = panelLayer?.id;
@@ -1603,13 +1606,7 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
   };
 
   // --- Gap 2: Load Local Japanese Fonts ---
-  const handleLoadLocalFonts = async () => {
-    const { listAvailableJapaneseFonts } = await import('../../platform/browser/font-catalog');
-    const list = await listAvailableJapaneseFonts();
-    setMangaFonts(list);
-    if (list.length > 0) setMangaFont(list[0]);
-    setStatusMsg(`日本語フォント読込完了 (${list.length}件)`);
-  };
+  const handleLoadLocalFonts = () => refreshSystemFonts(async () => await import('../../platform/browser/font-catalog'));
 
   const applyPosePreset = (pose: MannequinPose) => {
     const { camDistM, camYawDeg, camPitchDeg, camFovDeg, ...body } = sanitizeMannequinPose(pose);
@@ -2729,12 +2726,13 @@ export function ExStudioDock({ onClose }: { onClose?: () => void }) {
                 </select>
               </div>
               <input type="text" aria-label="フキダシセリフ" value={balloonText} onChange={(e) => setBalloonText(e.target.value)} />
-              <div className="ex-row">
+              <div className="ex-row font-actions">
                 <select aria-label="マンガ書体" title={mangaFont} value={mangaFont} onChange={(e) => setMangaFont(e.target.value)}>
-                  {mangaFonts.map((f) => <option key={f} value={f}>{f}</option>)}
+                  <FontOptions fonts={fonts} value={mangaFont} />
                 </select>
-                <button type="button" className="ex-btn" onClick={() => reportRejection(handleLoadLocalFonts())}>書体取得</button>
+                <button type="button" className="ex-btn" disabled={fonts.loading} onClick={() => reportRejection(handleLoadLocalFonts())}>書体取得</button>
               </div>
+              {fonts.message && <span role="status" className="ex-status">{fonts.message}</span>}
               <div className="ex-row">
                 <button type="button" className={balloonVertical ? 'ex-btn primary' : 'ex-btn'} aria-pressed={balloonVertical} onClick={() => setBalloonVertical(true)}>縦書き</button>
                 <button type="button" className={!balloonVertical ? 'ex-btn primary' : 'ex-btn'} aria-pressed={!balloonVertical} onClick={() => setBalloonVertical(false)}>横書き</button>

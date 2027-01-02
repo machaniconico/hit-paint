@@ -1,3 +1,4 @@
+import { cssFamily } from '../../platform/browser/font-family-css';
 import { balloonTextClipScale, layoutBalloonText, rasterizeBalloon, type BalloonSpec } from '../../domain/manga/balloon';
 
 export function renderBalloonWithText(
@@ -5,6 +6,7 @@ export function renderBalloonWithText(
   width: number,
   height: number,
   fontFamily = 'sans-serif',
+  { throwOnError = false }: { throwOnError?: boolean } = {},
 ): Uint8ClampedArray {
   const pixels = rasterizeBalloon(spec, width, height);
   if (width === 0 || height === 0 || !spec.text.trim()) return pixels;
@@ -15,11 +17,17 @@ export function renderBalloonWithText(
       : typeof CanvasRenderingContext2D !== 'undefined' && typeof document !== 'undefined'
         ? document.createElement('canvas')
         : null;
-    if (!canvas) return pixels;
+    if (!canvas) {
+      if (throwOnError) throw new Error('Balloon text rendering requires a 2D canvas');
+      return pixels;
+    }
     canvas.width = width;
     canvas.height = height;
     const ctx = canvas.getContext('2d');
-    if (!ctx) return pixels;
+    if (!ctx) {
+      if (throwOnError) throw new Error('Balloon text rendering requires a 2D canvas context');
+      return pixels;
+    }
 
     const image = ctx.createImageData(width, height);
     image.data.set(pixels);
@@ -35,7 +43,8 @@ export function renderBalloonWithText(
     ctx.fillStyle = `rgba(${stroke.r}, ${stroke.g}, ${stroke.b}, ${stroke.a / 255})`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    const family = fontFamily === 'sans-serif' ? fontFamily : `${JSON.stringify(fontFamily)}, sans-serif`;
+    const token = cssFamily(fontFamily);
+    const family = token && token !== 'sans-serif' ? `${token}, sans-serif` : 'sans-serif';
     for (const glyph of glyphs) {
       ctx.font = `${glyph.fontSizePx}px ${family}`;
       const metrics = ctx.measureText(glyph.text);
@@ -55,7 +64,8 @@ export function renderBalloonWithText(
       }
     }
     return ctx.getImageData(0, 0, width, height).data;
-  } catch {
+  } catch (error) {
+    if (throwOnError) throw error;
     return pixels;
   }
 }
