@@ -1,4 +1,5 @@
 import { lazy, useId, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import type { LipPins, LipSyncSettings, MouthShape } from '../../domain/anim/lip-sync';
 import { AudioSyncController, type AudioClipSpec, type AudioClockHost } from '../../domain/anim/audio-sync';
 import {
@@ -9,10 +10,13 @@ import {
 import { frameToSeconds, migrateLegacyTimeline, type RationalRate, type TimelineV3 } from '../../domain/anim/cel-bank';
 import { decodePcm16Wav } from '../../io/audio-wav';
 import { pickFile } from '../../io/files';
-import { snapshotCurrentTimelineFrame } from '../../state/slices/animation-slice';
+import { discardDisplay, requestDisplay, type DisplayReader } from '../playback-display';
+import type { PlaybackMode } from '../../anim/playback';
+import { isFramePublication, snapshotCurrentTimelineFrame } from '../../state/slices/animation-slice';
 import { useStore } from '../../state/store';
 import type { Viewport } from '../../types';
 import { resolveCameraPreviewViewport } from '../viewport-zoom';
+import { XdtsCheck } from './XdtsCheck';
 import { LazyPart } from '../LazyPart';
 
 const AudioWaveformLipSyncPanel = lazy(() => import('./AudioWaveformLipSyncPanel'));
@@ -187,7 +191,9 @@ function makeAudioClock(context: AudioContext, clip: AudioClipSpec, endTimelineS
   };
 }
 
-interface PlaybackRun {
+interface PlaybackRun extends DisplayReader {
+  prefetch?: ReturnType<typeof import('./anim-ex-prefetch').createPrefetch>;
+  invalidate(): void;
   raf?: number;
   context?: AudioContext;
   controller?: AudioSyncController;
@@ -200,12 +206,16 @@ function releaseAudioContext(context: AudioContext | undefined) {
 
 function disposePlayback(run: PlaybackRun) {
   run.unsubscribe();
+  discardDisplay(run.run);
+  run.prefetch?.cancelTimer();
+  run.prefetch?.scheduler.dispose();
   if (run.raf !== undefined) cancelAnimationFrame(run.raf);
   try { run.controller?.pause(); } finally { releaseAudioContext(run.context); }
 }
 
-function useAnimPlayback(docId: string, rate: RationalRate, onStatus: (message: string) => void) {
+function useAnimPlayback(docId: string, rate: RationalRate, mode: PlaybackMode, onStatus: (message: string) => void) {
   const active = useRef<PlaybackRun>();
+  const [stats, setStats] = useState({ hits: 0, misses: 0 });
   const [playing, setPlaying] = useState(false);
   const clear = useCallback(() => {
     const run = active.current;
@@ -214,31 +224,69 @@ function useAnimPlayback(docId: string, rate: RationalRate, onStatus: (message: 
   }, []);
   const stop = () => { clear(); setPlaying(false); };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setPlaying(false);
     return clear;
-  }, [clear, docId, rate]);
+  }, [clear, docId, rate, mode]);
 
   const play = async () => {
     if (active.current) return;
     const { timeline, gotoAnimFrame } = useStore.getState();
     const last = timeline.frames.length - 1;
     if (last < 0) return;
-    const from = timeline.currentIndex === last ? 0 : timeline.currentIndex;
+    const from = mode === 'once' && timeline.currentIndex === last ? 0 : timeline.currentIndex;
     const clip = getAnimAudioClip(getAnimSession(docId).audio);
-    let advancing = false;
+    let advancing: number | undefined;
+    let hits = 0;
+    let misses = 0;
+    const display = () => {
+      if (active.current === run) requestDisplay(run, useStore.getState());
+    };
     const run: PlaybackRun = {
+      run: Symbol(),
+      generation: 0,
+      pull: (frame: number) => active.current === run ? run.prefetch?.scheduler.getForDisplay(frame) : undefined,
+      count(hit: boolean) {
+        if (active.current !== run) return;
+        if (hit) hits++;
+        else misses++;
+        setStats({ hits, misses });
+      },
+      invalidate() {
+        discardDisplay(run.run);
+        run.generation++;
+        run.prefetch?.cancelTimer();
+        run.prefetch?.scheduler.invalidate();
+        if (run.controller) display();
+      },
       unsubscribe: useStore.subscribe((state, previous) => {
-        if (state.doc.id !== docId || (!advancing && state.timeline !== previous.timeline)) stop();
+        if (active.current !== run) return;
+        const { doc, timeline } = state;
+        if (doc.id !== docId || state.pageSession !== previous.pageSession || state.project.id !== previous.project.id
+          || doc.width !== previous.doc.width || doc.height !== previous.doc.height || timeline.fps !== previous.timeline.fps) {
+          stop();
+          return;
+        }
+        if (advancing === timeline.currentIndex && isFramePublication(state) && state.rev === previous.rev + 1) return;
+        if (timeline !== previous.timeline) stop();
+        else if (state.rev !== previous.rev || doc.layers !== previous.doc.layers
+          || doc.colorProfile !== previous.doc.colorProfile) run.invalidate();
       }),
     };
     active.current = run;
+    setStats({ hits, misses });
     setPlaying(true);
+    void import('./anim-ex-prefetch').then(module => {
+      if (active.current === run) run.prefetch = module.createPrefetch(module.createPlaybackFrameJob);
+    }).catch(() => { /* The audio clock and synchronous stage remain available. */ });
 
-    const showFrame = (frame: number) => {
-      if (useStore.getState().timeline.currentIndex === frame) return;
-      advancing = true;
-      try { gotoAnimFrame(frame); } finally { advancing = false; }
+    const showFrame = (frame: number, initial = false) => {
+      const changed = useStore.getState().timeline.currentIndex !== frame;
+      if (changed) {
+        advancing = frame;
+        try { gotoAnimFrame(frame); } finally { advancing = undefined; }
+      }
+      if ((changed || initial) && useStore.getState().timeline.currentIndex === frame) display();
     };
 
     try {
@@ -261,14 +309,30 @@ function useAnimPlayback(docId: string, rate: RationalRate, onStatus: (message: 
       const controller = new AudioSyncController(host, rate, clip ? [clip] : []);
       run.controller = controller;
       controller.play(frameToSeconds(from, rate));
-      showFrame(from);
+      showFrame(from, true);
       const tick = () => {
         if (active.current !== run) return;
         try {
-          const frame = controller.getCurrentFrame();
-          showFrame(Math.min(last, frame));
-          if (frame > last) stop();
-          else if (active.current === run) run.raf = requestAnimationFrame(tick);
+          const time = controller.getCurrentFrame();
+          const n = last + 1;
+          const phase = time % (2 * n);
+          const reverse = mode === 'pingpong' && phase >= n;
+          const frame = mode === 'once' ? Math.min(last, time) : reverse ? 2 * n - 1 - phase : time % n;
+          // After a stall the very last frame can coincide with disposal.
+          // Consume its display request before tearing down the run.
+          const ending = mode === 'once' && time >= n;
+          if (ending && useStore.getState().timeline.currentIndex !== last) flushSync(() => showFrame(frame));
+          else showFrame(frame);
+          if (active.current !== run) return;
+          const state = useStore.getState();
+          if (ending && state.timeline.currentIndex === last) return stop();
+          if (run.prefetch && state.timeline.currentIndex === frame) {
+            run.prefetch.scheduler.setWindow({
+              frameCount: n, currentFrame: frame, direction: reverse ? -1 : 1, mode,
+            }, state.doc.width, state.doc.height);
+            run.prefetch.schedule();
+          }
+          run.raf = requestAnimationFrame(tick);
         } catch (error) {
           stop();
           onStatus(`再生失敗: ${String(error)}`);
@@ -281,10 +345,11 @@ function useAnimPlayback(docId: string, rate: RationalRate, onStatus: (message: 
     }
   };
 
-  return { play, playing, stop };
+  return { play, playing, stop, stats, invalidate: () => active.current?.invalidate() };
 }
 
-function useCameraPreview(docId: string, active: boolean, pose: CameraPose) {
+function useCameraPreview(docId: string, active: boolean, pose: CameraPose, playing: boolean) {
+  const preserveCenter = useRef(false);
   const baseline = useRef<Viewport>();
 
   useLayoutEffect(() => {
@@ -292,6 +357,8 @@ function useCameraPreview(docId: string, active: boolean, pose: CameraPose) {
     if (!active || doc.id !== docId) return;
     const saved = { ...viewport };
     baseline.current = saved;
+    // Enabling preview mid-run must not recenter the stage under the viewer.
+    preserveCenter.current = playing;
     return () => {
       baseline.current = undefined;
       setViewport(saved);
@@ -302,7 +369,7 @@ function useCameraPreview(docId: string, active: boolean, pose: CameraPose) {
     const base = baseline.current;
     if (!base) return;
     const { doc, setViewport } = useStore.getState();
-    const stage = document.querySelector('.stage');
+    const stage = preserveCenter.current ? null : document.querySelector('.stage');
     setViewport(resolveCameraPreviewViewport(base, pose, doc, {
       width: stage?.clientWidth ?? 0,
       height: stage?.clientHeight ?? 0,
@@ -405,7 +472,8 @@ export function AnimExControls({ docId, rate, onStatus }: {
   const [previewDocId, setPreviewDocId] = useState<string>();
   const [loading, setLoading] = useState(false);
   const pendingLoad = useRef<symbol>();
-  const { play, playing, stop } = useAnimPlayback(docId, rate, onStatus);
+  const [mode, setMode] = useState<PlaybackMode>('once');
+  const { play, playing, stop, stats, invalidate } = useAnimPlayback(docId, rate, loading || session.audio ? 'once' : mode, onStatus);
 
   useEffect(() => () => { pendingLoad.current = undefined; }, []);
 
@@ -447,7 +515,7 @@ export function AnimExControls({ docId, rate, onStatus }: {
   const basePose = useMemo(() => evaluatePreparedCamera(committed, frame), [committed, frame]);
   const pose = useMemo(() => track === committed && frame === displayFrame ? basePose : evaluatePreparedCamera(track, displayFrame),
     [track, committed, frame, displayFrame, basePose]);
-  useCameraPreview(docId, previewDocId === docId && keyframes.length > 0, pose);
+  useCameraPreview(docId, previewDocId === docId && keyframes.length > 0, pose, playing);
   const current = frame < frameCount ? keyframes.find(k => k.frame === frame) : undefined;
   const latest = () => getAnimSession(docId).keyframes;
   const seek = (target: number) => {
@@ -523,6 +591,7 @@ export function AnimExControls({ docId, rate, onStatus }: {
       if (!picked || pendingLoad.current !== token) return;
       const { samples, sampleRate } = decodePcm16Wav(new Uint8Array(picked.buffer));
       stop();
+      setMode('once');
       update({
         lipPins: undefined,
         audio: { name: picked.name, samples, sampleRate, draft: { offset: '0', start: '0', end: String(samples.length / sampleRate) } },
@@ -588,7 +657,7 @@ export function AnimExControls({ docId, rate, onStatus }: {
         <label className="ex-row">
           <span>カメラプレビュー</span>
           <input type="checkbox" aria-label="カメラプレビュー" checked={previewDocId === docId}
-            onChange={(event) => setPreviewDocId(event.target.checked ? docId : undefined)} />
+            onChange={(event) => { invalidate(); setPreviewDocId(event.target.checked ? docId : undefined); }} />
         </label>
         <CameraEditor key={`${docId}:${frame}:${Boolean(current)}`} pose={basePose} current={current}
           candidate={draft && effective.find(k => k.frame === displayFrame)} enabled={frameCount > 0}
@@ -648,11 +717,25 @@ export function AnimExControls({ docId, rate, onStatus }: {
             }}
             onBlur={normalizeAudioDraft} />
         ))}
+        <label className="ex-row" data-audio-keyboard-scope="" onKeyDown={guardAudioKeys}>
+          <span>再生モード</span>
+          <select aria-label="再生モード" value={audio || loading ? 'once' : mode} disabled={!!audio || loading}
+            style={{ minHeight: 44 }} onChange={event => { stop(); setMode(event.target.value as PlaybackMode); }}>
+            <option value="once">1回</option>
+            <option value="loop">ループ</option>
+            <option value="pingpong">往復</option>
+          </select>
+        </label>
         <div className="ex-row">
           <button type="button" className="ex-btn" disabled={playing || loading || !frameCount}
             onClick={() => { cancelDrag.current?.(); normalizeAudioDraft(); void play(); }}>再生</button>
           <button type="button" className="ex-btn" disabled={!playing} onClick={stop}>停止</button>
         </div>
+        <output className="ex-status" aria-label="再生キャッシュ統計" aria-live="off">
+          ヒット {stats.hits} / ミス {stats.misses} / {Math.round(100 * (stats.hits / (stats.hits + stats.misses || 1)))}%
+        </output>
+        <button type="button" className="ex-btn" style={{ minHeight: 44 }} disabled={!playing}
+          onClick={invalidate}>キャッシュをクリア</button>
         <button type="button" className="ex-btn" data-audio-keyboard-scope="" aria-expanded={audioOpen}
           aria-controls={audioId} id={audioId + '-toggle'} style={{ minHeight: 44, whiteSpace: 'normal' }}
           onKeyDown={guardAudioKeys}
@@ -682,6 +765,7 @@ export function AnimExControls({ docId, rate, onStatus }: {
           <button type="button" className="ex-btn" disabled={!frameCount}
             onClick={() => void exportTimesheetCsvFile()}>CSVシート</button>
         </div>
+        <XdtsCheck />
       </div>
     </>
   );

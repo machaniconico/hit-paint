@@ -154,6 +154,13 @@ export interface AnimationSliceDeps {
   recover: (patch: Partial<AnimationState>) => void;
 }
 
+// Identify the exact synchronous publication, without scanning cloned pixels
+// or treating unrelated edits made by nested subscribers as a frame advance.
+let publishing: Pick<AnimationState, 'doc' | 'timeline' | 'rev'> | undefined;
+export function isFramePublication(state: AnimationState) {
+  return publishing?.timeline === state.timeline && publishing.doc === state.doc && publishing.rev === state.rev;
+}
+
 export const createAnimationSlice = (
   set: AnimationSet,
   get: AnimationGet,
@@ -190,7 +197,7 @@ export const createAnimationSlice = (
     const savedTimeline = snapshotCurrentTimelineFrame(timeline, doc);
     const currentIndex = clampTimelineIndex(savedTimeline, index);
     const layers = cloneLayerSnapshots(savedTimeline.frames[currentIndex].layers);
-    deps.recover({
+    const patch = {
       doc: {
         ...doc,
         layers,
@@ -201,7 +208,11 @@ export const createAnimationSlice = (
         currentIndex,
       },
       rev: get().rev + 1,
-    });
+    };
+    const outer = publishing;
+    publishing = patch;
+    try { deps.recover(patch); }
+    finally { publishing = outer; }
   },
   insertTweenFrames: (index, count, easing) => {
     const state = get();

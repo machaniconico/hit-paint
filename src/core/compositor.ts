@@ -414,7 +414,7 @@ export function blendBuffer(
  * Remaining partial-alpha pixels use the same arithmetic as compositeBuffer so
  * rounding stays identical.
  */
-function compositeNormalFullOpacity(
+export function compositeNormalFullOpacity(
   out: Uint8ClampedArray,
   src: Uint8ClampedArray,
 ): void {

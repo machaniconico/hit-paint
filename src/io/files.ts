@@ -6,7 +6,14 @@ interface FileServices {
   downloadText(text: string, type: string, filename: string): void;
 }
 
+export interface SizedFile {
+  name: string;
+  size: number;
+  read(maxBytes: number): Promise<ArrayBuffer>;
+}
+
 interface FilePicker {
+  pickFileHandle?(accept: string): Promise<SizedFile | null>;
   pickFile(accept: string): Promise<PickedFile | null>;
 }
 
@@ -61,4 +68,10 @@ export function pickFile(accept: string): Promise<PickedFile | null> {
   if (filePicker) return filePicker.pickFile(accept);
   if (!loadFilePicker) return Promise.reject(new Error('ブラウザ専用です。'));
   return loadFilePicker().then((picker) => picker.pickFile(accept));
+}
+
+export async function pickFileHandle(accept: string): Promise<SizedFile | null> {
+  const picker = filePicker ?? await loadFilePicker?.();
+  if (!picker?.pickFileHandle) throw new Error('ファイルを選択できません。');
+  return picker.pickFileHandle(accept);
 }
