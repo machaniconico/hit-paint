@@ -1,4 +1,5 @@
 import { lazy, useId, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { LipPins, LipSyncSettings, MouthShape } from '../../domain/anim/lip-sync';
 import { AudioSyncController, type AudioClipSpec, type AudioClockHost } from '../../domain/anim/audio-sync';
 import {
   cameraPoseToMatrix, evaluatePreparedCamera, prepareCameraTrack, invertMat2D,
@@ -14,7 +15,13 @@ import type { Viewport } from '../../types';
 import { resolveCameraPreviewViewport } from '../viewport-zoom';
 import { LazyPart } from '../LazyPart';
 
+const AudioWaveformLipSyncPanel = lazy(() => import('./AudioWaveformLipSyncPanel'));
 const KeyframeGraphEditor = lazy(() => import('./KeyframeGraphEditor'));
+
+function guardAudioKeys(e: React.KeyboardEvent) {
+  if (e.key === 'Tab' || ((e.ctrlKey || e.metaKey) && !e.shiftKey && /^[so]$/i.test(e.key))) return;
+  e.stopPropagation();
+}
 
 interface AudioDraft {
   offset: string;
@@ -32,6 +39,8 @@ interface LoadedAudio {
 interface AnimSessionState {
   keyframes: readonly CameraKeyframe[];
   audio?: LoadedAudio;
+  lipSettings?: LipSyncSettings;
+  lipPins?: LipPins;
 }
 
 const sessions = new Map<string, AnimSessionState>();
@@ -400,15 +409,33 @@ export function AnimExControls({ docId, rate, onStatus }: {
 
   useEffect(() => () => { pendingLoad.current = undefined; }, []);
 
-  const update = (patch: Partial<AnimSessionState>) => {
-    const next = { ...getAnimSession(docId), ...patch };
-    if (next.keyframes.length || next.audio) sessions.set(docId, next);
+  type Patch = Partial<AnimSessionState>;
+  const update = (patch: Patch | ((current: AnimSessionState) => Patch)) => {
+    if (useStore.getState().doc.id !== docId) return;
+    const current = getAnimSession(docId);
+    const next = { ...current, ...(typeof patch === 'function' ? patch(current) : patch) };
+    if (next.keyframes.length || next.audio || next.lipSettings || next.lipPins?.size) sessions.set(docId, next);
     else sessions.delete(docId);
     setSession(getAnimSession(docId));
   };
   const { keyframes, audio } = session;
   const [open, setOpen] = useState(false);
   const graphId = useId();
+  const audioId = useId();
+  const [audioOpen, setAudioOpen] = useState(false);
+  const pin = (index?: number, shape?: MouthShape) => {
+    const { doc, timeline } = useStore.getState();
+    if (doc.id !== docId || !audio || getAnimSession(docId).audio?.samples !== audio.samples ||
+        timeline.frames.length !== frameCount || (index !== undefined && clampCameraFrame(index, frameCount) !== index)) return false;
+    update(current => {
+      const lipPins = new Map(current.lipPins);
+      if (index === undefined) lipPins.clear();
+      else if (shape) lipPins.set(index, shape);
+      else lipPins.delete(index);
+      return { lipPins };
+    });
+    return true;
+  };
   const cancelDrag = useRef<() => void>();
   const [draft, setDraft] = useState<{ result: EditResult; target: number | null }>();
   const [notice, setNotice] = useState('');
@@ -424,11 +451,12 @@ export function AnimExControls({ docId, rate, onStatus }: {
   const current = frame < frameCount ? keyframes.find(k => k.frame === frame) : undefined;
   const latest = () => getAnimSession(docId).keyframes;
   const seek = (target: number) => {
-    stop();
     const state = useStore.getState();
     if (state.doc.id !== docId || clampCameraFrame(target, state.timeline.frames.length) !== target) return false;
+    stop();
     if (state.timeline.currentIndex !== target) gotoAnimFrame(target);
-    const ok = useStore.getState().timeline.currentIndex === target;
+    const after = useStore.getState();
+    const ok = after.doc.id === docId && after.timeline.currentIndex === target;
     setNotice(ok ? '' : 'コマを移動できませんでした');
     return ok;
   };
@@ -496,6 +524,7 @@ export function AnimExControls({ docId, rate, onStatus }: {
       const { samples, sampleRate } = decodePcm16Wav(new Uint8Array(picked.buffer));
       stop();
       update({
+        lipPins: undefined,
         audio: { name: picked.name, samples, sampleRate, draft: { offset: '0', start: '0', end: String(samples.length / sampleRate) } },
       });
       onStatus(`WAV読込完了 (${picked.name})`);
@@ -608,9 +637,9 @@ export function AnimExControls({ docId, rate, onStatus }: {
         <div className="ex-row">
           <button type="button" className="ex-btn" disabled={loading} onClick={() => void load()}>{loading ? 'WAV読込中…' : 'WAV読込'}</button>
           <button type="button" className="ex-btn" disabled={!audio || loading}
-            onClick={() => { stop(); update({ audio: undefined }); onStatus('音声を解除しました'); }}>音声解除</button>
+            onClick={() => { stop(); update({ audio: undefined, lipPins: undefined }); onStatus('音声を解除しました'); }}>音声解除</button>
         </div>
-        {audio && <div className="ex-status">{audio.name}</div>}
+        {audio && <div className="ex-status" style={{ overflowWrap: 'anywhere' }}>{audio.name}</div>}
         {audio && audioFields && audioFields.map(({ id, ...field }) => (
           <NumberDraft key={id} {...field} value={audio.draft[id]}
             onChange={(value) => {
@@ -624,6 +653,26 @@ export function AnimExControls({ docId, rate, onStatus }: {
             onClick={() => { cancelDrag.current?.(); normalizeAudioDraft(); void play(); }}>再生</button>
           <button type="button" className="ex-btn" disabled={!playing} onClick={stop}>停止</button>
         </div>
+        <button type="button" className="ex-btn" data-audio-keyboard-scope="" aria-expanded={audioOpen}
+          aria-controls={audioId} id={audioId + '-toggle'} style={{ minHeight: 44, whiteSpace: 'normal' }}
+          onKeyDown={guardAudioKeys}
+          onClick={e => {
+            if (audioOpen) e.currentTarget.focus();
+            setAudioOpen(!audioOpen);
+          }}>
+          <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12" fill="none"
+            style={{ verticalAlign: 'middle', marginInlineEnd: 4 }} stroke="currentColor" strokeWidth="1.5">
+            <path d={audioOpen ? 'M2 4l4 4 4-4' : 'M4 2l4 4-4 4'} />
+          </svg>波形・リップシンク</button>
+        <section id={audioId} hidden={!audioOpen} aria-labelledby={audioId + '-toggle'}
+          data-audio-keyboard-scope="" onKeyDown={guardAudioKeys}>
+          {audioOpen && <LazyPart fallback={<div role="status" aria-busy="true">波形・リップシンクを読み込み中…</div>}>
+            <AudioWaveformLipSyncPanel clip={getAnimAudioClip(audio)} rate={rate} count={frameCount} frame={frame}
+              settings={session.lipSettings} pins={session.lipPins} pin={pin}
+              configure={lipSettings => update({ lipSettings })}
+              seek={target => { cancelDrag.current?.(); return seek(target); }} />
+          </LazyPart>}
+        </section>
       </div>
       <div className="ex-card">
         <h4>タイムシート書出</h4>
