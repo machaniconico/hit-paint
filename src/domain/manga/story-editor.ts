@@ -13,7 +13,10 @@ export interface StoryEntry {
   readonly layerId: string;
   readonly layerName: string;
   readonly text: string;
+  readonly kind: 'text' | 'balloon';
   readonly vertical: boolean;
+  readonly verticalValue?: boolean;
+  readonly fontFamily?: string;
 }
 
 export function extractStoryEntries(book: PaintBook): StoryEntry[] {
@@ -30,6 +33,9 @@ export function extractStoryEntries(book: PaintBook): StoryEntry[] {
         layerId: layer.id,
         layerName: layer.name,
         text: data.text,
+        kind: layer.balloonData ? 'balloon' : 'text',
+        fontFamily: data.fontFamily,
+        verticalValue: data.vertical,
         vertical: Boolean(data.vertical),
       });
     }
@@ -37,11 +43,21 @@ export function extractStoryEntries(book: PaintBook): StoryEntry[] {
   return entries;
 }
 
+export function storyEntryValues(entry: StoryEntry) {
+  return { kind: entry.kind, text: entry.text, vertical: entry.verticalValue, fontFamily: entry.fontFamily };
+}
+
+type StoryValues = ReturnType<typeof storyEntryValues>;
+export function sameStoryEntryValues(a: StoryValues, b: StoryValues) {
+  return a.kind === b.kind && a.text === b.text && a.vertical === b.vertical && a.fontFamily === b.fontFamily;
+}
+
 export interface StoryEditPatch {
   readonly pageId: string;
   readonly layerId: string;
-  readonly text: string;
+  readonly text?: string;
   readonly vertical?: boolean;
+  readonly fontFamily?: string | null;
 }
 
 export const storyEntryKey = (pageId: string, layerId: string): string => JSON.stringify([pageId, layerId]);
@@ -69,19 +85,22 @@ export function applyStoryEdits(
       if (!data) return layer;
       const patch = editMap.get(storyEntryKey(page.id, layer.id));
       if (!patch) return layer;
-      const nextVertical = patch.vertical ?? data.vertical;
-      if (data.text === patch.text && data.vertical === nextVertical) {
-        return layer;
-      }
+      const text = patch.text ?? data.text;
+      const vertical = patch.vertical ?? data.vertical;
+      const fontFamily = patch.fontFamily === null
+        ? (layer.balloonData ? 'sans-serif' : undefined)
+        : patch.fontFamily?.trim() ? patch.fontFamily : data.fontFamily;
+      if (data.text === text && data.vertical === vertical && data.fontFamily === fontFamily) return layer;
       pageChanged = true;
       updatedCount += 1;
       const updated: Layer = { ...layer };
       if (layer.balloonData) {
-        updated.balloonData = { ...layer.balloonData, text: patch.text, vertical: patch.vertical ?? layer.balloonData.vertical };
+        updated.balloonData = { ...layer.balloonData, text, vertical: vertical ?? false, fontFamily: fontFamily ?? 'sans-serif' };
       } else if (layer.textData) {
         updated.textData = copyTextData(layer.textData, {
-          text: patch.text,
-          ...(nextVertical !== undefined && { vertical: nextVertical }),
+          text,
+          ...(vertical !== data.vertical && { vertical }),
+          ...(fontFamily !== data.fontFamily && { fontFamily }),
         });
       }
       if (rasterize) updated.pixels = rasterize(updated, page.width, page.height);
@@ -117,5 +136,10 @@ export function replaceStoryText(
       });
     }
   }
+  return applyStoryEdits(book, patches, rasterize);
+}
+
+export function applyStoryFontFamily(book: PaintBook, family: string | null, rasterize?: StoryRasterizer) {
+  const patches = extractStoryEntries(book).map(({ pageId, layerId }) => ({ pageId, layerId, fontFamily: family }));
   return applyStoryEdits(book, patches, rasterize);
 }

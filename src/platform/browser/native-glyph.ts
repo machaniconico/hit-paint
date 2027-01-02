@@ -1,3 +1,4 @@
+import { cssFamily, GLYPH_FAMILIES } from './font-family-css';
 import type { NativeGlyphBitmap } from '../../types';
 
 /**
@@ -17,17 +18,8 @@ import type { NativeGlyphBitmap } from '../../types';
  * 日本語を含むローカルシステムフォントの優先スタック。
  * どれも無い環境ではブラウザ既定の sans-serif にフォールバックする。
  */
-const FONT_STACK = [
-  '"Hiragino Sans"',
-  '"Hiragino Kaku Gothic ProN"',
-  '"Yu Gothic"',
-  'YuGothic',
-  'Meiryo',
-  '"Noto Sans CJK JP"',
-  '"Noto Sans JP"',
-  '"MS Gothic"',
-  'sans-serif',
-].join(', ');
+const FONT_STACK = GLYPH_FAMILIES.map(name => name.includes(' ') ? cssFamily(name) : name).join(', ');
+type GlyphStyle = Readonly<{ fontFamily?: string; bold?: boolean; italic?: boolean }>;
 
 /** スクラッチ canvas / 出力ビットマップの 1 辺の上限(暴発防止)。 */
 const MAX_GLYPH_DIMENSION = 1024;
@@ -102,6 +94,7 @@ export function rasterizeNativeGlyph(
   char: string,
   targetWidth: number,
   targetHeight: number,
+  style?: GlyphStyle,
 ): NativeGlyphBitmap | null {
   if (!isRenderableCharacter(char)) return null;
   if (!Number.isFinite(targetWidth) || !Number.isFinite(targetHeight)) return null;
@@ -116,9 +109,13 @@ export function rasterizeNativeGlyph(
   const scratchWidth = Math.max(1, Math.round(width * shrink));
   const scratchHeight = Math.max(1, Math.round(height * shrink));
 
-  const cacheKey = `${scratchWidth}x${scratchHeight}:${char}`;
+  const token = cssFamily(style?.fontFamily);
+  const bold = !!style?.bold, italic = !!style?.italic;
+  const cacheKey = token || bold || italic
+    ? 's:' + JSON.stringify([scratchWidth, scratchHeight, char, token, bold, italic])
+    : `${scratchWidth}x${scratchHeight}:${char}`;
   const cachedScratch = scratchAlphaCache.get(cacheKey);
-  const alpha = cachedScratch ?? rasterizeScratchAlpha(char, scratchWidth, scratchHeight);
+  const alpha = cachedScratch ?? rasterizeScratchAlpha(char, scratchWidth, scratchHeight, token, bold, italic);
   if (!alpha) return null;
   if (!cachedScratch) cacheScratchAlpha(cacheKey, alpha);
 
@@ -142,7 +139,8 @@ export function rasterizeNativeGlyph(
 }
 
 /** 実際に scratch canvas へ描画し、alpha カバレッジ(0..255, row-major)を得る。 */
-function rasterizeScratchAlpha(char: string, width: number, height: number): Uint8ClampedArray | null {
+function rasterizeScratchAlpha(char: string, width: number, height: number,
+  token: string | null, bold: boolean, italic: boolean): Uint8ClampedArray | null {
   const context = getScratchContext();
   if (!context || !scratchCanvas) return null;
 
@@ -154,7 +152,7 @@ function rasterizeScratchAlpha(char: string, width: number, height: number): Uin
 
     // セルに収まる正方形相当の文字サイズ。CJK はほぼ正方形なので短辺基準。
     const fontPx = Math.max(1, Math.floor(Math.min(width, height) * 0.92));
-    context.font = `${fontPx}px ${FONT_STACK}`;
+    context.font = `${italic ? 'italic ' : ''}${bold ? 'bold ' : ''}${fontPx}px ${token ? token + ', ' : ''}${FONT_STACK}`;
     context.textAlign = 'center';
     context.textBaseline = 'middle';
     context.fillStyle = '#ffffff';
@@ -174,9 +172,13 @@ function rasterizeScratchAlpha(char: string, width: number, height: number): Uin
 
 function cacheScratchAlpha(key: string, alpha: Uint8ClampedArray): void {
   if (scratchAlphaCache.size >= MAX_CACHE_ENTRIES || cachedAlphaBytes + alpha.byteLength > MAX_CACHED_ALPHA_BYTES) {
-    scratchAlphaCache.clear();
-    cachedAlphaBytes = 0;
+    clearGlyphCache();
   }
   scratchAlphaCache.set(key, alpha);
   cachedAlphaBytes += alpha.byteLength;
+}
+
+export function clearGlyphCache() {
+  scratchAlphaCache.clear();
+  cachedAlphaBytes = 0;
 }

@@ -1,3 +1,5 @@
+import { CustomFontControls, FontOptions } from './CustomFontControls';
+import { useJapaneseFontCatalog } from './useJapaneseFontCatalog';
 import { JapaneseTypesetControls } from './JapaneseTypesetControls';
 import { SelectionOptions } from './SelectionOptions';
 import { lazy, useId, useMemo, useState, type ReactNode } from 'react';
@@ -241,6 +243,7 @@ export default function ToolPropertyPanel({ dock = 'left' }: { dock?: DockSide }
   const activeLayer = s.doc.layers.find((layer) => layer.id === s.doc.activeLayerId);
   const typesetHelp = useId();
   const activeTextData = activeLayer?.textData;
+  const fonts = useJapaneseFontCatalog(dock === 'left' && !!activeTextData);
   const activeShapeData = activeLayer?.shapeData;
   const activeVectorData = activeLayer?.vectorData;
   const canCommitPenFill = Boolean(s.penPath && s.penPath.closed && s.penPath.points.length >= 3);
@@ -578,6 +581,23 @@ export default function ToolPropertyPanel({ dock = 'left' }: { dock?: DockSide }
                   onChange={(e) => s.updateActiveTextLayer({ color: hexToRgba(e.target.value) })}
                 />
               </label>
+              <div className="font-controls">
+                <label>書体
+                  <select aria-label="書体" title={activeTextData.fontFamily || '既定'} value={activeTextData.fontFamily ?? ''}
+                    onChange={e => s.updateActiveTextLayer({ fontFamily: e.target.value || undefined })}>
+                    <option value="">既定</option>
+                    <FontOptions fonts={fonts} value={activeTextData.fontFamily} />
+                  </select>
+                </label>
+                {activeTextData.fontFamily && <span>{activeTextData.fontFamily}</span>}
+                <div className="font-actions">
+                  <label className="check"><input type="checkbox" checked={!!activeTextData.bold}
+                    onChange={e => s.updateActiveTextLayer({ bold: e.target.checked })} />太字</label>
+                  <label className="check"><input type="checkbox" checked={!!activeTextData.italic}
+                    onChange={e => s.updateActiveTextLayer({ italic: e.target.checked })} />斜体</label>
+                </div>
+                <CustomFontControls fonts={fonts} />
+              </div>
               <label>整列
                 <select
                   value={activeTextData.align ?? 'left'}

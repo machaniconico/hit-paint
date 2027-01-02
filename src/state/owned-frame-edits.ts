@@ -1,4 +1,3 @@
-import { japaneseEqual } from '../domain/manga/japanese-options';
 import type { AppState, LayerEditDataSnapshot } from './app-state';
 import type { DirtyRect } from './dirty-rect-hint';
 import { createRasterLayer, findLayer, layerIndex } from '../core/document';
@@ -8,7 +7,7 @@ import type { TextLayerData } from '../text/text-layer';
 import type { Layer, LayerId, PaintBook, PaintDocument } from '../types';
 import {
   cloneLayerSnapshot, cloneShapeData, cloneTextLayerData, cloneVectorLayerData,
-  layerContentEquals, pixelsEqual, validActiveLayerId, withLayerPatch,
+  layerContentEquals, validActiveLayerId, withLayerPatch,
 } from './layer-snapshots';
 import {
   sameDimensions, type FrameOwner, type GetAppState, type MaskViews, type PageHistory, type SetAppState,
@@ -321,10 +320,7 @@ export function createOwnedFrameEdits(
               const layer = current[j];
               const undo = direction === 'undo';
               const expected = undo ? change.after : change.before;
-              if (direction && (layer.textData?.text !== expected.textData?.text
-                || !japaneseEqual(layer.textData?.japaneseTypeset, expected.textData?.japaneseTypeset)
-                || layer.balloonData?.text !== expected.balloonData?.text
-                || !pixelsEqual(layer.pixels, expected.pixels))) continue;
+              if (direction && !layerContentEquals(layer, { ...layer, ...expected })) continue;
               if (next === current) next = current.slice();
               next[j] = { ...layer, ...snapshot(undo ? change.before : change.after) };
             }
