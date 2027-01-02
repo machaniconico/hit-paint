@@ -17,6 +17,8 @@ const expectedStoreExports = [
 ];
 
 const expectedStateKeys = [
+  "softProof", "softProofPreview", "setSoftProofSettings", "setSoftProofFlags", "toggleSoftProof",
+  "setSoftProofCustomIcc", "publishSoftProofPreview",
   "viewport", "tool", "brush", "brushPresets", "symmetry", "dynamics", "primary", "secondary", "liquifyMode",
   "swatches", "setTool", "setBrush", "importSutBrush", "applyBrushPreset",
   "specialRuler", "perspSnapOn", "setSpecialRulerSpec", "setSpecialRulerEnabled", "setPerspSnapOn",

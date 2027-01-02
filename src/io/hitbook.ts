@@ -1,3 +1,4 @@
+import { proofMetadata } from '../color/soft-proof-settings';
 import { checkLayerTextOptions } from './text-data';
 /**
  * `.hitbook` ZIP64 container codec (v3) with 256×256 content-addressed SHA-256 tiles,
@@ -41,6 +42,7 @@ export interface HitbookLayerRecord extends Omit<Layer, 'pixels' | 'mask'> {
 }
 
 export interface HitbookPageRecord {
+  readonly softProofSettings?: PaintDocument['softProofSettings'];
   readonly id: string;
   readonly name: string;
   readonly width: number;
@@ -411,6 +413,7 @@ export function serializeHitbook(
       savedSelections: page.savedSelections?.map(channel => ({
         id: channel.id, name: channel.name, selectionTiles: tileSelection(channel),
       })),
+      ...proofMetadata(page.softProofSettings),
     };
 
     pageEntries.push({
@@ -602,6 +605,7 @@ export function deserializeHitbook(archive: Uint8Array): HitbookDeserializeResul
         activeLayerId: record.activeLayerId,
         selection,
         ...(savedSelections && { savedSelections }),
+        ...proofMetadata(record.softProofSettings),
       };
       validatePage(page, 'v2', isExtendedAdjustment);
       pages.push(page);

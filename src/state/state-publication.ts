@@ -1,3 +1,4 @@
+import { syncProofPreview } from './slices/soft-proof-slice';
 import type { StoreApi } from 'zustand';
 import type { Timeline } from '../anim/timeline';
 import { findLayer } from '../core/document';
@@ -154,6 +155,11 @@ export function setActiveDocument(
       const activePage = project.pages.find((page) => page.id === project.activePageId);
       if (!activePage) throw new Error('Missing active page');
       doc ??= activePage;
+      // Structural history snapshots may predate the current per-page preset.
+      if ((patch.pageSession ?? state.pageSession) === state.pageSession && doc.id === state.doc.id
+        && !patch.softProof && doc.softProofSettings !== state.doc.softProofSettings) {
+        doc = { ...doc, softProofSettings: state.doc.softProofSettings };
+      }
       if (doc !== activePage) {
         const { id } = doc;
         if (id !== activePage.id && project.pages.some((page) => page.id === id)) {
@@ -204,6 +210,9 @@ export function setActiveDocument(
     // setter receives a full replacement, then assigns it and notifies.
     // Derive from the actual public states, including any rendered mask preview.
     const assigned = deriveRevisions(replace ? { ...next } as AppState : { ...raw, ...next });
+    // A reentrant identity update above restores the entire earlier snapshot,
+    // including its proof session. Only actual patches derive a new preview.
+    syncProofPreview(getPublished(), assigned);
     if (!stamped && (doc !== state.doc || project !== state.project
       || WORKSPACE_REVISION_KEYS.some((key) => next[key] !== undefined && next[key] !== state[key]))) {
       sidecars.incrementWorkspaceRevision();

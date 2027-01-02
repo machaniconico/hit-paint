@@ -16,7 +16,39 @@ import type { ShapeSideRepair } from '../io/project';
 
 export type LayerEditDataSnapshot = HistoryEditSnapshot;
 
-export interface AppState extends ToolSlice, SelectionSlice, ClipboardSlice, AnimationSlice, LayerSlice, FilterSlice, RasterSlice, EditableLayerSlice, DocumentSlice, BookSlice, HistorySlice<LayerEditDataSnapshot> {
+import type { SoftProofSettings, SoftProofFlags, SoftProofSummary, SoftProofTarget } from '../types';
+import type { SoftProofIccProfile } from '../color/soft-proof-icc';
+
+export interface SoftProofState extends SoftProofSettings, SoftProofFlags {
+  readonly customIcc: SoftProofIccProfile | null
+  readonly customIccName: string | null
+  readonly revision: number
+}
+export interface SoftProofFrameKey {
+  readonly pageSession: number
+  readonly docId: string
+  readonly frameId: string | undefined
+  readonly rev: number
+  readonly previewRev: number
+  readonly proofRevision: number
+}
+export type SoftProofPreview =
+  | { readonly kind: 'off' }
+  | { readonly kind: 'pending' | 'unavailable'; readonly key: SoftProofFrameKey }
+  | { readonly kind: 'ready'; readonly key: SoftProofFrameKey
+      readonly target: SoftProofTarget; readonly summary: SoftProofSummary }
+
+export interface SoftProofSlice {
+  softProof: SoftProofState
+  softProofPreview: SoftProofPreview
+  setSoftProofSettings(patch: Partial<SoftProofSettings>): void
+  setSoftProofFlags(patch: Partial<SoftProofFlags>): void
+  toggleSoftProof(): void
+  setSoftProofCustomIcc(profile: SoftProofIccProfile | null): void
+  publishSoftProofPreview(preview: SoftProofPreview): void
+}
+
+export interface AppState extends SoftProofSlice, ToolSlice, SelectionSlice, ClipboardSlice, AnimationSlice, LayerSlice, FilterSlice, RasterSlice, EditableLayerSlice, DocumentSlice, BookSlice, HistorySlice<LayerEditDataSnapshot> {
   pageSession: number;
   /** bump to force canvas redraw after in-place pixel mutation */
   rev: number;

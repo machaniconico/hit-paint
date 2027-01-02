@@ -9,13 +9,8 @@
 // Color
 // ---------------------------------------------------------------------------
 
-/** Straight (non-premultiplied) 8-bit RGBA, channels 0-255. */
-export interface RGBA {
-  r: number;
-  g: number;
-  b: number;
-  a: number;
-}
+import type { RGBA } from './rgba';
+export type { RGBA } from './rgba';
 
 /** Hue 0-360, saturation/value 0-1. */
 export interface HSV {
@@ -398,7 +393,10 @@ export interface SavedSelection extends Selection {
   name: string;
 }
 
+export type * from './soft-proof';
+
 export interface PaintDocument {
+  softProofSettings?: import('./soft-proof').SoftProofSettings;
   id: string;
   name: string;
   width: number;

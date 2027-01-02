@@ -1,3 +1,4 @@
+import { createSoftProofSlice } from './slices/soft-proof-slice';
 import { createClipboardSlice } from './slices/clipboard-slice';
 import { createToolSlice } from './slices/tool-slice';
 import { createSelectionSlice, quickMask } from './slices/selection-slice';
@@ -111,6 +112,7 @@ const createAppState = (
   set: SetAppState, get: GetAppState, pageLifecycle: ReturnType<typeof createPageLifecycle>,
   { changeDocumentDimensions, removeAnimFrame }: ReturnType<typeof createGeometryHistory>,
 ): AppState => ({
+  ...createSoftProofSlice(set),
   ...createToolSlice(set, get),
   ...createSelectionSlice(set, get, frameOwner, prepareHistoryPublication, replaceOwnedLayer, layer => {
     const owner = frameOwner(get());

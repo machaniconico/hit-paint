@@ -891,3 +891,5 @@ export function exportPSDWithReport(
 ): PSDExportResult {
   return buildPsd(doc, opts);
 }
+
+export const exportDocumentAsCmykPSD = exportCmykPressPSD;
