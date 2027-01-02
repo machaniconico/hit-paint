@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'react';
 import { createPortal } from 'react-dom';
+import { isGraphKeyboardEvent } from './graph-keyboard-scope';
 import { useStore } from '../state/store';
 import { selectionBounds, transformSelectionMask, type SelectionTransformParams } from '../tools/selection-transform';
 import { screenToDoc } from './screen-to-doc';
@@ -64,7 +65,7 @@ function Transform({ sel, bounds, close }: {
   }
   useEffect(() => {
     function key(e: KeyboardEvent) {
-      if (e.isComposing || e.ctrlKey || e.metaKey) return;
+      if (e.isComposing || e.ctrlKey || e.metaKey || isGraphKeyboardEvent(e)) return;
       if (e.key === 'Escape') close();
       else if (e.key === 'Enter') {
         if (e.target instanceof HTMLButtonElement && e.target.type === 'button') return;

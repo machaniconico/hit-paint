@@ -1,0 +1,123 @@
+.keyframe-graph-editor {
+  min-width: 0;
+  container-type: inline-size;
+  margin-top: 6px;
+  color: var(--studio-text);
+  background: var(--studio-panel);
+  font: inherit;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.keyframe-graph-editor [role="tabpanel"],
+.keyframe-graph-editor .kg-grid-fields,
+.keyframe-graph-editor [role="tablist"] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+.keyframe-graph-editor [role="tablist"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-bottom: 6px;
+  gap: 3px;
+}
+.keyframe-graph-editor .kg-grid-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.keyframe-graph-editor .kg-field,
+.keyframe-graph-editor .kg-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px;
+}
+.keyframe-graph-editor .kg-field { align-items: flex-end; }
+.keyframe-graph-editor .kg-modes {
+  display: flex;
+  flex-wrap: wrap;
+  justify-self: start;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--studio-control-border);
+  border-radius: 4px;
+  background: var(--studio-bg);
+}
+.keyframe-graph-editor .kg-modes label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 5px;
+  min-height: 24px;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  box-sizing: border-box;
+  cursor: pointer;
+}
+.keyframe-graph-editor .kg-modes input {
+  flex: none;
+  margin: 0;
+  accent-color: var(--studio-accent);
+}
+.keyframe-graph-editor .kg-modes label:has(:checked) {
+  background: var(--studio-active-bg);
+  border-color: var(--studio-accent);
+}
+.keyframe-graph-editor .kg-field label { flex: 1 1 64px; min-width: 0; }
+.keyframe-graph-editor .kg-field span { color: var(--studio-warn); }
+.keyframe-graph-editor .kg-muted { color: var(--studio-muted); }
+.keyframe-graph-editor .kg-row > span { color: var(--studio-text); }
+.keyframe-graph-editor .kg-segment { border-top: 1px solid var(--studio-border); padding-top: 8px; }
+.keyframe-graph-editor :is(input[type="number"], select) {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  background: var(--studio-bg);
+  color: inherit;
+  padding: 3px;
+  box-sizing: border-box;
+}
+.keyframe-graph-editor input[type="number"] { text-align: right; font-variant-numeric: tabular-nums; }
+.keyframe-graph-editor :is(.ex-btn, input[type="number"], select) {
+  font-size: inherit;
+  border: 1px solid var(--studio-control-border);
+  max-width: 100%;
+  white-space: normal;
+  min-height: 28px;
+}
+.keyframe-graph-editor [role="tab"] { padding: 3px; }
+.keyframe-graph-editor [role="tab"][aria-selected="true"] {
+  background: var(--studio-active-bg);
+  border-color: var(--studio-accent);
+  box-shadow: inset 0 -2px var(--studio-accent);
+}
+.keyframe-graph-editor :disabled { color: var(--studio-muted); opacity: .72; }
+.keyframe-graph-editor input[aria-invalid="true"] { border-color: var(--studio-warn); }
+.keyframe-graph-editor :focus-visible { outline: 2px solid var(--studio-accent); outline-offset: 1px; }
+.keyframe-graph-editor svg {
+  display: block;
+  background: var(--studio-bg);
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 4px;
+  fill: var(--studio-text);
+  touch-action: pan-y;
+}
+.keyframe-graph-editor .kg-grid { fill: none; stroke: var(--studio-border); }
+.keyframe-graph-editor .kg-zero { stroke: var(--studio-muted); stroke-width: 1.5; }
+.keyframe-graph-editor .kg-curve { fill: none; stroke: var(--studio-accent); stroke-width: 2; }
+.keyframe-graph-editor .kg-ring { fill: var(--studio-bg); stroke: var(--studio-warn); stroke-width: 2; }
+.keyframe-graph-editor g[role="button"] { cursor: grab; touch-action: none; }
+.keyframe-graph-editor g[role="button"]:hover { fill: var(--studio-warn); }
+.keyframe-graph-editor g[role="button"]:active { cursor: grabbing; }
+.keyframe-graph-editor .kg-notice { min-height: 28px; }
+.keyframe-graph-editor [aria-live]:empty { display: none; }
+@container (min-width: 216px) {
+  .keyframe-graph-editor [role="tablist"] { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@media (pointer: coarse) {
+  .keyframe-graph-editor :is(.ex-btn, input[type="number"], select, .kg-modes label, .kg-notice) { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .keyframe-graph-editor * { transition: none; }
+}

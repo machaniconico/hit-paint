@@ -229,6 +229,8 @@ export function StudioShell({ children, showExDockByDefault = false }: StudioShe
         overlayDock: overlayDockRef.current,
       });
       if (!target) return;
+      if (target === 'overlayDock' && e.target instanceof Element &&
+        e.target.closest('[data-camera-editing="true"]')) return;
       e.preventDefault();
       markEscapeHandled(e);
       if (target === 'textInput') window.dispatchEvent(new Event(CANCEL_TEXT_INPUT_EVENT));

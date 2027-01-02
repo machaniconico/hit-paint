@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'react';
 import { createPortal } from 'react-dom';
+import { isGraphKeyboardEvent } from './graph-keyboard-scope';
 import { useStore } from '../state/store';
 import { editableRasterLayer } from '../state/slices/layer-slice';
 import { createMeshGrid, meshWarp, type MeshGrid } from '../tools/mesh-warp';
@@ -127,7 +128,7 @@ export default function MeshWarpOverlay({ mode, close }: Props) {
       if (gesture && element.hasPointerCapture?.(gesture.pointer)) element.releasePointerCapture(gesture.pointer);
     };
     const keyDown = (e: KeyboardEvent) => {
-      if (!isSpace(e) || e.isComposing || e.ctrlKey || e.metaKey) return;
+      if (!isSpace(e) || e.isComposing || e.ctrlKey || e.metaKey || isGraphKeyboardEvent(e)) return;
       if (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.matches('input, textarea, select'))) return;
       if (e.target instanceof HTMLButtonElement && !e.target.hasAttribute('data-mesh-handle')) return;
       space.current = true;
@@ -238,7 +239,7 @@ export default function MeshWarpOverlay({ mode, close }: Props) {
 
   useEffect(() => {
     function key(e: KeyboardEvent) {
-      if (e.isComposing || e.ctrlKey || e.metaKey) return;
+      if (e.isComposing || e.ctrlKey || e.metaKey || isGraphKeyboardEvent(e)) return;
       if (e.key === 'Escape') close();
       else if (e.key === 'Enter') {
         if (e.target instanceof HTMLSelectElement
