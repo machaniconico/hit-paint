@@ -2319,7 +2319,7 @@ it('M3-3-19 native CMYK PSD and destructive EX remain compatible', async () => {
     for (const command of ['CLIP保存', 'PNG書き出し']) {
       downloads.mockClear();
       await menuItem(ui, 'ファイル', command, true);
-      expect(downloads).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(downloads).toHaveBeenCalledTimes(1));
       formats.push(await blobBytes(downloads.mock.calls[0][0]));
     }
     return formats;
