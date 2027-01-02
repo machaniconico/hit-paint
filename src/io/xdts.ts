@@ -5,6 +5,10 @@
  * Pure/headless-safe (no DOM/platform imports).
  */
 import { resolveCelAtFrame, type TimelineV3 } from '../domain/anim/cel-bank';
+import { isRecord } from './xdts-input';
+import { validateSheet, type XdtsValidationOptions, type XdtsValidationResult } from './xdts-validation';
+
+export type { XdtsDiagnostic, XdtsValidationOptions, XdtsValidationResult } from './xdts-validation';
 
 export const XDTS_HEADER = 'exchangeDigitalTimeSheet Save Data\n';
 
@@ -30,10 +34,6 @@ export interface ParsedXdts {
   readonly name: string;
   readonly duration: number;
   readonly tracks: Array<{ trackNo: number; exposures: Array<{ frame: number; label: string }> }>;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function assertNonNegativeInteger(value: unknown, label: string): number {
@@ -73,6 +73,7 @@ export function exportXdts(timeline: TimelineV3, opts: XdtsExportOptions = {}): 
     timeTables: [{
       name: opts.name ?? '',
       duration,
+      timeTableHeaders: [{ fieldId: 0, names: timeline.tracks.map(track => track.name) }],
       fields: [{ fieldId: 0, tracks }],
     }],
     version: 5,
@@ -233,4 +234,8 @@ export function exportTimesheetCsv(timeline: TimelineV3): string {
     rows.push(cells.join(','));
   }
   return rows.join('\r\n');
+}
+
+export function validateXdts(input: unknown, options?: XdtsValidationOptions | null): XdtsValidationResult {
+  return validateSheet(input, XDTS_HEADER, options);
 }

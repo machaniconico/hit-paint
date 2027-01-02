@@ -19,6 +19,7 @@
     "src/types/**/*.ts",
     "src/core/**/*.ts",
     "src/domain/**/*.ts",
+    "src/io/xdts.ts",
     "src/state/**/*.ts",
     "src/render/stage-port.ts"
   ]

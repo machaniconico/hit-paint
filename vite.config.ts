@@ -246,6 +246,9 @@ export default defineConfig(({ command }) => {
     },
     test: {
       globals: true,
+      // Keep jsdom's internal storage event tasks outside the dock's fake browser clock.
+      poolMatchGlobs: [['**/test/acceptance/*-dock.test.ts', 'vmThreads']],
+      poolOptions: { vmThreads: { minThreads: 1, maxThreads: 2 } },
       environment: 'jsdom',
       // Acceptance tests read local assets with node:fs and import.meta.url.
       // Keep file URLs intact while retaining the jsdom environment.

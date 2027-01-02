@@ -1,3 +1,4 @@
+import { consumeDisplay, usePlaybackRevision } from './playback-display';
 import { proofActive, proofKey } from '../state/slices/soft-proof-slice';
 import type { SoftProofPreview } from '../state/app-state';
 import type { ProofSurface } from './proof-surface';
@@ -77,6 +78,7 @@ function writeCoverageRgba(
 }
 
 export function Canvas() {
+  const playbackRevision = usePlaybackRevision();
   const proof = useStore(s => s.softProof);
   const proofing = proofActive(proof);
   const factory = useRef<typeof ProofSurface>();
@@ -239,6 +241,11 @@ export function Canvas() {
 
   // Recomposite only when actual compositor inputs change (not on selection-only doc updates).
   useEffect(() => {
+    const state = useStore.getState();
+    if (state.doc.layers !== doc.layers || state.rev !== rev || state.pageSession !== pageSession
+      || state.doc.id !== doc.id || proofActive(state.softProof) !== proofing) return;
+    const stroke = getActiveStrokeForPreview();
+    const cached = consumeDisplay(state, proofing || state.isStroking || !!stroke);
     if (proofing) {
       gpuReadyRef.current = false;
       lastPresentation.current = null;
@@ -255,9 +262,8 @@ export function Canvas() {
     const dirtyHint = getDirtyRectHint(rev, doc);
     const dirtyRect = canReuse ? (dirtyHint?.tiles || pending?.rev !== rev ? dirtyHint : pending.rect) : null;
     lastPresentation.current = { presenter, docId: doc.id, pageSession, gpuCtxRev, rev };
-    const stroke = getActiveStrokeForPreview();
     const target = stroke?.engine.previewPatch ? stroke.layerId : doc.activeLayerId;
-    gpuReadyRef.current = presenter?.setDocument(doc, target, dirtyRect) ?? false;
+    gpuReadyRef.current = !cached && (presenter?.setDocument(doc, target, dirtyRect) ?? false);
     if (gpuReadyRef.current) {
       watercolor.committed(dirtyRect?.tiles ?? (dirtyRect ? [dirtyRect] : undefined));
       return;
@@ -268,11 +274,13 @@ export function Canvas() {
     off.height = doc.height;
     const octx = off.getContext('2d')!;
     // Only use the readback compositor after settling without a presenter.
-    octx.putImageData(presenter === null ? compositeAuto(doc, {
+    octx.putImageData(cached ? createCanvasImageData({
+      width: cached.width, height: cached.height, data: cached.rgba as Uint8ClampedArray<ArrayBuffer>, colorSpace: 'srgb',
+    }) : presenter === null ? compositeAuto(doc, {
       rev, pageSession, dirtyLayerId: dirtyHint ? doc.activeLayerId : null,
     }) : createCanvasImageData(composite(doc)), 0, 0);
     // The display effect runs after recomposition.
-  }, [proofing, doc.id, doc.width, doc.height, doc.layers, doc.activeLayerId, rev, presenter, gpuCtxRev, pageSession, frameId]);
+  }, [proofing, doc.id, doc.width, doc.height, doc.layers, doc.activeLayerId, rev, presenter, gpuCtxRev, pageSession, frameId, playbackRevision]);
 
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
@@ -484,7 +492,7 @@ export function Canvas() {
 
   // Live coverage updates bump previewRev only; redraw the overlay without
   // re-compositing the committed document (that effect depends on doc/rev).
-  useEffect(() => { draw(); }, [draw, isStroking, rev, previewRev, gestureRev, gpuCtxRev]);
+  useEffect(() => { draw(); }, [draw, isStroking, rev, previewRev, gestureRev, gpuCtxRev, playbackRevision]);
 
   useEffect(() => {
     const canvas = canvasRef.current;

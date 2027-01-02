@@ -1,17 +1,7 @@
 import type { PickedFile } from '../../types';
 
-/**
- * Open a native file-picker dialog filtered to `accept` (e.g. "image/png,image/jpeg").
- * Resolves with the selected file's ArrayBuffer and original filename, or null
- * if the user dismisses the dialog without choosing a file.
- *
- * The hidden <input> element is removed from the DOM after the interaction
- * completes.
- */
-export async function pickFile(
-  accept: string,
-): Promise<PickedFile | null> {
-  return new Promise((resolve, reject) => {
+function chooseFile(accept: string): Promise<File | null> {
+  return new Promise(resolve => {
     const input = document.createElement('input');
     input.type = 'file';
     input.accept = accept;
@@ -31,15 +21,12 @@ export async function pickFile(
       window.removeEventListener('focus', onWindowFocus);
       const file = input.files?.[0];
       cleanup();
-      if (!file) {
-        resolve(null);
-        return;
-      }
-      file
-        .arrayBuffer()
-        .then((buffer) => resolve({ buffer, name: file.name }))
-        // A genuine read failure is NOT a cancellation — surface it to the caller.
-        .catch((err) => reject(err instanceof Error ? err : new Error(String(err))));
+      resolve(file ?? null);
+    });
+    input.addEventListener('cancel', () => {
+      window.removeEventListener('focus', onWindowFocus);
+      cleanup();
+      resolve(null);
     });
 
     // If the user opens and then closes the picker without selecting anything,
@@ -62,4 +49,19 @@ export async function pickFile(
 
     input.click();
   });
+}
+
+export async function pickFile(accept: string): Promise<PickedFile | null> {
+  const file = await chooseFile(accept);
+  if (!file) return null;
+  try { return { buffer: await file.arrayBuffer(), name: file.name }; }
+  catch (err) { throw err instanceof Error ? err : new Error(String(err)); }
+}
+
+export async function pickFileHandle(accept: string) {
+  const file = await chooseFile(accept);
+  return file && {
+    name: file.name, size: file.size,
+    read: (maxBytes: number) => file.slice(0, maxBytes).arrayBuffer(),
+  };
 }
